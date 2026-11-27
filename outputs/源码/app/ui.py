@@ -1,0 +1,1434 @@
+# -*- coding: utf-8 -*-
+"""PyQt5 界面：批次选择、排版、预览、报表、导出与多窗口。"""
+from __future__ import annotations
+
+import queue
+import threading
+import traceback
+from collections import OrderedDict
+from pathlib import Path
+from typing import List, Optional
+
+from PIL import Image, ImageOps
+from PyQt5.QtCore import QRectF, QSize, Qt, QThread, QUrl, pyqtSignal
+from PyQt5.QtGui import (
+    QColor,
+    QDesktopServices,
+    QFont,
+    QFontMetrics,
+    QImage,
+    QPainter,
+    QPen,
+    QPixmap,
+    QTextDocument,
+)
+from PyQt5.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QSlider,
+    QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
+    QTextBrowser,
+    QToolTip,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .exporter import ExportCancelled, export_layout
+from .handoff import read_remaining_list, write_remaining_list
+from .models import ExportResult, ImageItem, LayoutResult, ScanResult
+from .packer import build_layout, add_fillers
+from .anytime import search_until_stopped
+from .report import build_report_html, write_report
+from .naming import natural_key
+from .scanner import SUPPORTED_EXTS, apply_exclusion, scan_files, scan_folder
+
+_WINDOWS: List["MainWindow"] = []
+
+PALETTE = [
+    "#8ab6e8", "#f5b26b", "#8fd694", "#ef8ba3", "#9b9ff0", "#f3d06a",
+    "#78cfc3", "#dd8f8f", "#a9c979", "#c39ce0", "#eca8c6", "#9ec7dd",
+]
+
+
+def _fmt_util(v: float) -> str:
+    return "%.1f%%" % (v * 100)
+
+
+class LayoutWorker(QThread):
+    progress = pyqtSignal(str)
+    improved = pyqtSignal(object)
+    done = pyqtSignal(object)
+    failed = pyqtSignal(str)
+
+    def __init__(self, scan: ScanResult, width_cm: float, length_cm: float, gap_cm: float,
+                 budget_sec: float = 3.0, single_roll: bool = False,
+                 continuous: bool = False):
+        super().__init__()
+        self.scan = scan
+        self.width_cm = width_cm
+        self.length_cm = length_cm
+        self.gap_cm = gap_cm
+        self.budget_sec = budget_sec
+        self.single_roll = single_roll
+        self.continuous = continuous
+        self.stop_event = threading.Event()
+
+    def run(self):
+        try:
+            if self.continuous:
+                errors = []
+                result = search_until_stopped(
+                    self.scan, self.width_cm, self.length_cm, self.gap_cm,
+                    self.single_roll, self.stop_event, on_best=self.improved.emit,
+                    on_progress=self.progress.emit, on_error=errors.append)
+                if errors:
+                    result.warnings.append('后续搜索失败，已保留之前的最佳方案：' + errors[0])
+            else:
+                result = build_layout(self.scan, self.width_cm, self.length_cm,
+                                      self.gap_cm, progress=self.progress.emit,
+                                      budget_sec=self.budget_sec,
+                                      single_roll=self.single_roll)
+        except Exception:  # noqa: BLE001
+            self.failed.emit(traceback.format_exc())
+        else:
+            self.done.emit(result)
+
+
+class ExportWorker(QThread):
+    progress = pyqtSignal(int, str)
+    done = pyqtSignal(object)
+    failed = pyqtSignal(str)
+    cancelled = pyqtSignal()
+
+    def __init__(self, layout: LayoutResult, scan: ScanResult, out_base: Path,
+                 compression: str):
+        super().__init__()
+        self.layout = layout
+        self.scan = scan
+        self.out_base = out_base
+        self.compression = compression
+        self.cancel_event = threading.Event()
+
+    def run(self):
+        try:
+            result = export_layout(
+                self.layout, self.out_base,
+                compression=self.compression,
+                progress=lambda f, m: self.progress.emit(int(f * 100), m),
+                cancel=self.cancel_event.is_set,
+            )
+            report_path = self.out_base.with_name(self.out_base.stem + "_排版报表.txt")
+            write_report(self.layout, report_path, self.scan, result)
+            result.report_path = report_path
+        except ExportCancelled:
+            self.cancelled.emit()
+        except Exception:  # noqa: BLE001
+            self.failed.emit(traceback.format_exc())
+        else:
+            self.done.emit(result)
+
+
+class MismatchDialog(QDialog):
+    """尺寸校验异常确认。"""
+
+    MODE_INCLUDE = 1
+    MODE_EXCLUDE = 2
+
+    def __init__(self, items: List[ImageItem], parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("尺寸校验异常")
+        self.resize(1020, 460)
+        self.mode: Optional[int] = None
+
+        layout = QVBoxLayout(self)
+        tip = QLabel(
+            "以下图稿的「文件名规格 + 10mm」与实际像素尺寸（150dpi）偏差超过 10mm。\n"
+            "按规则暂不排入，请确认处理方式：按实际尺寸排入，或本次排除这些图。"
+        )
+        tip.setWordWrap(True)
+        layout.addWidget(tip)
+
+        table = QTableWidget(len(items), 5)
+        table.setHorizontalHeaderLabels(["编号", "文件名", "命名规格", "实际尺寸", "偏差说明"])
+        table.verticalHeader().setVisible(False)
+        table.setEditTriggers(QTableWidget.NoEditTriggers)
+        table.setSelectionBehavior(QTableWidget.SelectRows)
+        table.setWordWrap(False)
+        table.setColumnWidth(0, 55)
+        table.setColumnWidth(1, 430)
+        table.setColumnWidth(2, 130)
+        table.setColumnWidth(3, 150)
+        table.setColumnWidth(4, 230)
+        for row, it in enumerate(items):
+            expected = sorted([(it.named_w_cm or 0) + 1.0, (it.named_h_cm or 0) + 1.0])
+            actual = sorted([it.actual_w_cm, it.actual_h_cm])
+            diff = "短边 %+.1fmm / 长边 %+.1fmm" % ((actual[0] - expected[0]) * 10,
+                                                   (actual[1] - expected[1]) * 10)
+            values = [str(it.index), it.filename, it.named_text, it.actual_text, diff]
+            for col, v in enumerate(values):
+                cell = QTableWidgetItem(v)
+                cell.setToolTip(it.filename if col == 1 else v)
+                table.setItem(row, col, cell)
+        layout.addWidget(table, 1)
+
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        b_inc = QPushButton("按实际尺寸排入")
+        b_exc = QPushButton("排除这些图")
+        b_cancel = QPushButton("取消")
+        b_inc.setObjectName("primary")
+        b_inc.clicked.connect(lambda: self._choose(self.MODE_INCLUDE))
+        b_exc.clicked.connect(lambda: self._choose(self.MODE_EXCLUDE))
+        b_cancel.clicked.connect(self.reject)
+        btns.addWidget(b_cancel)
+        btns.addWidget(b_exc)
+        btns.addWidget(b_inc)
+        layout.addLayout(btns)
+
+    def _choose(self, mode: int):
+        self.mode = mode
+        self.accept()
+
+
+class DetailDialog(QDialog):
+    """完整排版明细（比左侧报表更宽，便于核对）。"""
+
+    def __init__(self, layout: LayoutResult, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("排版明细")
+        self.resize(1180, 640)
+        v = QVBoxLayout(self)
+        tip = QLabel("坐标原点在卷面左上角；尺寸为放置后的含出血尺寸；↻ 表示旋转 90°。")
+        tip.setStyleSheet("color:#5b6676;")
+        v.addWidget(tip)
+        table = QTableWidget(0, 8)
+        table.setHorizontalHeaderLabels(
+            ["编号", "卷", "X(mm)", "Y(mm)", "放置尺寸(mm)", "旋转", "实际尺寸(mm)", "文件名"])
+        table.verticalHeader().setVisible(False)
+        table.setEditTriggers(QTableWidget.NoEditTriggers)
+        table.setSelectionBehavior(QTableWidget.SelectRows)
+        table.setWordWrap(False)
+        rows = []
+        for r in layout.rolls:
+            for p in r.placements_sorted():
+                rows.append((p, r))
+        table.setRowCount(len(rows))
+        widths = [55, 45, 70, 70, 120, 60, 120, 600]
+        for i, w in enumerate(widths):
+            table.setColumnWidth(i, w)
+        for row, (p, r) in enumerate(rows):
+            values = [str(p.item.index), str(r.index), "%.2f" % (p.x_cm * 10), "%.2f" % (p.y_cm * 10),
+                      "%.1f×%.1f" % (p.w_cm * 10, p.h_cm * 10), "90°" if p.rotated else "0°",
+                      "%.1f×%.1f" % (p.item.actual_w_cm * 10, p.item.actual_h_cm * 10),
+                      ("[补图] " if p.item.index in layout.filler_indices else "") + p.item.filename]
+            for col, val in enumerate(values):
+                cell = QTableWidgetItem(val)
+                if col == 7:
+                    cell.setToolTip(p.item.filename)
+                table.setItem(row, col, cell)
+        v.addWidget(table, 1)
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        close = QPushButton("关闭")
+        close.clicked.connect(self.accept)
+        btns.addWidget(close)
+        v.addLayout(btns)
+
+
+THUMB_BUCKETS = (96, 160, 256, 384, 512, 768, 1024, 1536, 2048, 3072)
+
+
+def _bucket_for(px: float) -> int:
+    """把需要的像素尺寸向上取到固定档位，便于缓存复用。"""
+    for b in THUMB_BUCKETS:
+        if b >= px:
+            return b
+    return THUMB_BUCKETS[-1]
+
+
+class _ThumbCache:
+    """缩略图 LRU 缓存（主线程持有 QPixmap）。"""
+
+    def __init__(self, budget_bytes: int = 256 * 1024 * 1024):
+        self.budget = budget_bytes
+        self._items: "OrderedDict[tuple, QPixmap]" = OrderedDict()
+        self._bytes = 0
+
+    def get(self, key) -> Optional[QPixmap]:
+        pix = self._items.get(key)
+        if pix is not None:
+            self._items.move_to_end(key)
+        return pix
+
+    def put(self, key, pix: QPixmap):
+        old = self._items.pop(key, None)
+        if old is not None:
+            self._bytes -= old.width() * old.height() * 4
+        self._items[key] = pix
+        self._bytes += pix.width() * pix.height() * 4
+        while self._bytes > self.budget and len(self._items) > 1:
+            _, evicted = self._items.popitem(last=False)
+            self._bytes -= evicted.width() * evicted.height() * 4
+
+    def clear(self):
+        self._items.clear()
+        self._bytes = 0
+
+
+class ThumbnailLoader(QThread):
+    """后台线程：按请求尺寸生成缩略图，不阻塞界面。"""
+
+    loaded = pyqtSignal(object, object)   # key, QImage 或 None
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._queue: "queue.Queue" = queue.Queue()
+        self._pending = set()
+        self._stop = threading.Event()
+
+    def request(self, key, path: Path, rotated: bool, size: int):
+        if key in self._pending:
+            return
+        self._pending.add(key)
+        self._queue.put((key, Path(path), rotated, size))
+
+    def stop(self):
+        self._stop.set()
+        self._queue.put(None)
+
+    def run(self):
+        while not self._stop.is_set():
+            item = self._queue.get()
+            if item is None:
+                break
+            key, path, rotated, size = item
+            image = None
+            try:
+                image = self._load(path, rotated, size)
+            except Exception:  # noqa: BLE001
+                image = None
+            self._pending.discard(key)
+            if not self._stop.is_set():
+                self.loaded.emit(key, image)
+
+    @staticmethod
+    def _load(path: Path, rotated: bool, size: int) -> QImage:
+        with Image.open(path) as im:
+            # JPEG 先按 1/2、1/4、1/8 抽样解码，显著降低大图缩略图耗时
+            if im.format == "JPEG":
+                box = (max(size, 64) * 2, max(size, 64) * 2)
+                im.draft("RGB", box)
+            im = ImageOps.exif_transpose(im)
+            if rotated:
+                im = im.transpose(Image.Transpose.ROTATE_90)
+            im = im.convert("RGB")
+            im.thumbnail((size, size), Image.Resampling.LANCZOS)
+            data = im.tobytes("raw", "RGB")
+            qimg = QImage(data, im.width, im.height, im.width * 3,
+                          QImage.Format_RGB888)
+            return qimg.copy()
+
+
+class PreviewCanvas(QWidget):
+    scaleChanged = pyqtSignal(float)
+
+    MIN_SCALE = 0.1      # px/cm（内部）
+    MAX_SCALE = 24.0
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.layout_result: Optional[LayoutResult] = None
+        self.scale = 0.8  # 每 cm 像素数（内部）
+        self.setMouseTracking(True)
+        self._hits = []
+        self._thumbs = _ThumbCache()
+        self._loader: Optional[ThumbnailLoader] = None
+        self._failed = set()
+        self._panning = False
+        self._pan_pos = None
+        self._off_x = 0.0      # 画布比卷面宽时，把卷面水平居中
+        self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+
+    # ---------- 缩略图 ----------
+    def _ensure_loader(self) -> ThumbnailLoader:
+        if self._loader is None:
+            self._loader = ThumbnailLoader(self)
+            self._loader.loaded.connect(self._on_thumb_loaded)
+            self._loader.start()
+        return self._loader
+
+    def _pixmap_for(self, pl, w_px: float, h_px: float) -> Optional[QPixmap]:
+        dpr = self.devicePixelRatioF()
+        bucket = _bucket_for(max(w_px, h_px) * dpr)
+        # 预览按实际卷料方向竖向摆放：屏幕上的宽高就是放置宽高，
+        # 因此只有排版时旋转 90° 的图稿才需要转置，与导出到布面的方向一致。
+        disp_rotated = pl.rotated
+        key = (str(pl.item.path), disp_rotated, bucket)
+        pix = self._thumbs.get(key)
+        if pix is not None or key in self._failed:
+            return pix
+        self._ensure_loader().request(key, pl.item.path, disp_rotated, bucket)
+        return None
+
+    def _on_thumb_loaded(self, key, image):
+        if image is None:
+            self._failed.add(key)
+            return
+        self._thumbs.put(key, QPixmap.fromImage(image))
+        self.update()
+
+    def shutdown(self):
+        if self._loader is not None:
+            self._loader.stop()
+            self._loader.wait(3000)
+            self._loader = None
+
+    def set_layout(self, layout: Optional[LayoutResult]):
+        if layout is None:
+            self._thumbs.clear()
+            self._failed.clear()
+        elif self.layout_result is None or layout.folder != self.layout_result.folder:
+            self._thumbs.clear()
+            self._failed.clear()
+        self.layout_result = layout
+        self._refresh_size()
+
+    def set_scale(self, scale: float):
+        new = max(self.MIN_SCALE, min(self.MAX_SCALE, scale))
+        if abs(new - self.scale) < 1e-9:
+            return
+        self.scale = new
+        self._refresh_size()
+        self.scaleChanged.emit(self.scale)
+
+    # ---------- 缩放与平移 ----------
+    def _scroll_area(self):
+        w = self.parentWidget()
+        while w is not None and not isinstance(w, QScrollArea):
+            w = w.parentWidget()
+        return w
+
+    def zoom_at(self, new_scale: float, pos):
+        """以 pos（画布坐标）为锚点缩放，保持该处内容不移动。"""
+        new = max(self.MIN_SCALE, min(self.MAX_SCALE, new_scale))
+        old = self.scale
+        if abs(new - old) < 1e-9:
+            return
+        sa = self._scroll_area()
+        if sa is None:
+            self.set_scale(new)
+            return
+        hbar = sa.horizontalScrollBar()
+        vbar = sa.verticalScrollBar()
+        anchor_x = pos.x() - hbar.value()
+        anchor_y = pos.y() - vbar.value()
+        cm_x = max(0.0, pos.x() - self._off_x) / old
+        cm_y = pos.y() / old
+        self.scale = new
+        self._refresh_size()
+        hbar.setValue(int(round(cm_x * new + self._off_x - anchor_x)))
+        vbar.setValue(int(round(cm_y * new - anchor_y)))
+        self.scaleChanged.emit(self.scale)
+
+    def wheelEvent(self, event):  # noqa: N802
+        delta = event.angleDelta().y()
+        if delta == 0:
+            return
+        factor = 1.18 ** (delta / 120.0)
+        self.zoom_at(self.scale * factor, event.pos())
+        event.accept()
+
+    def mousePressEvent(self, event):  # noqa: N802
+        if event.button() == Qt.LeftButton:
+            self._panning = True
+            self._pan_pos = event.pos()
+            self.setCursor(Qt.ClosedHandCursor)
+            QToolTip.hideText()
+            event.accept()
+
+    def mouseReleaseEvent(self, event):  # noqa: N802
+        if event.button() == Qt.LeftButton and self._panning:
+            self._panning = False
+            self.setCursor(Qt.ArrowCursor)
+            event.accept()
+
+    MARGIN = 18
+    HEADER_H = 26
+    ROLL_GAP = 22
+    GUTTER = 44          # 右侧卷长刻度文字预留
+
+    def _refresh_size(self):
+        if not self.layout_result or not self.layout_result.rolls:
+            self.resize(QSize(900, 520))
+            self.update()
+            return
+        rolls = self.layout_result.rolls
+        max_w = max(r.width_cm for r in rolls)
+        total_h = self.MARGIN * 2 + len(rolls) * self.HEADER_H \
+            + (len(rolls) - 1) * self.ROLL_GAP \
+            + sum(r.max_length_cm for r in rolls) * self.scale
+        # 最小宽度保证卷头标题与右侧刻度文字能完整显示；多余宽度用于水平居中
+        need = int(self.MARGIN * 2 + max_w * self.scale + self.GUTTER)
+        width = max(need, 600)
+        self._off_x = (width - need) / 2.0
+        self.resize(QSize(width, max(int(total_h), 300)))
+        self.update()
+
+    def fit_scale(self, avail_w: int, avail_h: int) -> float:
+        """按视口尺寸计算「适应窗口」的缩放：卷宽、整卷长度都完整可见。"""
+        if not self.layout_result or not self.layout_result.rolls:
+            return self.scale
+        rolls = self.layout_result.rolls
+        max_w = max(r.width_cm for r in rolls)
+        sum_len = sum(r.max_length_cm for r in rolls)
+        extra_h = self.MARGIN * 2 + len(rolls) * self.HEADER_H \
+            + (len(rolls) - 1) * self.ROLL_GAP + 12
+        sw = (avail_w - self.MARGIN * 2 - self.GUTTER) / max(max_w, 1.0)
+        sh = (avail_h - extra_h) / max(sum_len, 1.0)
+        return max(self.MIN_SCALE, min(self.MAX_SCALE, min(sw, sh)))
+
+    def sizeHint(self) -> QSize:
+        return self.size()
+
+    def _draw_empty(self, p: QPainter):
+        p.fillRect(self.rect(), QColor("#ffffff"))
+        p.setPen(QColor("#9aa4b2"))
+        f = QFont("Microsoft YaHei UI", 12)
+        p.setFont(f)
+        p.drawText(self.rect(), Qt.AlignCenter,
+                   "请选择批次文件夹，点击「开始排版」\n排版完成后这里显示整卷预览")
+
+    def paintEvent(self, event):  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.TextAntialiasing, True)
+        if not self.layout_result or not self.layout_result.rolls:
+            self._draw_empty(p)
+            return
+
+        p.fillRect(self.rect(), QColor("#ffffff"))
+        self._hits = []
+        margin = self.MARGIN
+        gutter = self.GUTTER
+        x0 = margin + self._off_x
+        y = margin
+        font_small = QFont("Microsoft YaHei UI", 8)
+        font_label = QFont("Microsoft YaHei UI", 8, QFont.Bold)
+        fm_label = QFontMetrics(font_label)
+        fm_small = QFontMetrics(font_small)
+
+        # 只渲染当前可见区域（滚动时不会加载整卷缩略图）
+        visible = QRectF(self.visibleRegion().boundingRect())
+        if visible.isEmpty():
+            visible = QRectF(event.rect())
+        visible = visible.adjusted(-4, -4, 4, 4)
+
+        # 卷料竖向摆放：卷宽横向，卷长沿竖直方向向下延伸
+        for roll in self.layout_result.rolls:
+            roll_w = roll.width_cm * self.scale
+            roll_h = roll.max_length_cm * self.scale
+            p.setFont(QFont("Microsoft YaHei UI", 10, QFont.Bold))
+            p.setPen(QColor("#1f2a37"))
+            header = "第 %d 卷　%d 张　卷内利用率 %s　用布 %.0f / %.0f mm" % (
+                roll.index, len(roll.placements), _fmt_util(roll.utilization_used),
+                roll.used_length_cm * 10.0, roll.max_length_cm * 10.0)
+            p.drawText(QRectF(x0, y, max(roll_w + gutter, 600), self.HEADER_H - 6),
+                       Qt.AlignLeft | Qt.AlignVCenter, header)
+
+            top = y + self.HEADER_H
+            p.fillRect(QRectF(x0, top, roll_w, roll_h), QColor("#fbfcfe"))
+            p.setPen(QPen(QColor("#c3cad6"), 1))
+            p.setBrush(Qt.NoBrush)
+            p.drawRect(QRectF(x0, top, roll_w, roll_h))
+
+            # 已用布面区域（卷长方向上端）
+            used_h = roll.used_length_cm * self.scale
+            p.fillRect(QRectF(x0, top, roll_w, used_h), QColor("#f0f4fb"))
+
+            # 每 1m（1000mm）刻度：沿卷长方向竖向排布，文字放在右侧留白
+            p.setFont(font_small)
+            step = 100.0
+            t = 0.0
+            while t <= roll.max_length_cm + 0.01:
+                py = top + t * self.scale
+                tick = 7 if (int(t) % 500 != 0) else 12
+                p.setPen(QPen(QColor("#b3bcc9"), 1))
+                p.drawLine(int(x0 + roll_w - tick), int(py), int(x0 + roll_w), int(py))
+                if int(t) % 500 == 0:
+                    p.setPen(QColor("#7a8595"))
+                    p.drawText(QRectF(x0 + roll_w + 3, py - 6, 55, 12),
+                               Qt.AlignLeft | Qt.AlignVCenter, "%dmm" % int(t * 10))
+                t += step
+
+            # 用布结束线（水平横线）
+            if roll.used_length_cm < roll.max_length_cm:
+                uy = top + used_h
+                pen = QPen(QColor("#2563eb"), 1, Qt.DashLine)
+                p.setPen(pen)
+                p.drawLine(int(x0), int(uy), int(x0 + roll_w), int(uy))
+
+            # 图稿块（只绘制可见区域；缩略图后台按需加载并缓存）
+            # 屏幕坐标与放置坐标一一对应：X=卷宽方向，Y=卷长方向（向下）。
+            for pl in roll.placements_sorted():
+                rx = x0 + pl.x_cm * self.scale
+                ry = top + pl.y_cm * self.scale
+                rw = pl.w_cm * self.scale
+                rh = pl.h_cm * self.scale
+                rect = QRectF(rx, ry, rw, rh)
+                self._hits.append((rect, pl, roll))
+                if rw < 1 or rh < 1 or not rect.intersects(visible):
+                    continue
+
+                pix = self._pixmap_for(pl, rw, rh)
+                if pix is not None:
+                    p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+                    p.drawPixmap(rect, pix, QRectF(pix.rect()))
+                else:
+                    color = QColor(PALETTE[(pl.item.index - 1) % len(PALETTE)])
+                    fill = QColor(color)
+                    fill.setAlpha(170)
+                    p.fillRect(rect, fill)
+
+                color = QColor(PALETTE[(pl.item.index - 1) % len(PALETTE)])
+                p.setPen(QPen(color.darker(150), 1))
+                p.setBrush(Qt.NoBrush)
+                p.drawRect(rect)
+
+                # 编号角标（保留标注，尽量少遮挡花型）
+                if rw > 20 and rh > 12:
+                    label = "#%d" % pl.item.index
+                    bw = min(fm_label.horizontalAdvance(label) + 8, rw - 4)
+                    bh = min(fm_label.height(), rh - 4)
+                    badge = QRectF(rx + 2, ry + 2, bw, bh)
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(QColor(255, 255, 255, 210))
+                    p.drawRoundedRect(badge, 3, 3)
+                    p.setBrush(Qt.NoBrush)
+                    p.setPen(QColor("#1b2430"))
+                    p.setFont(font_label)
+                    p.drawText(badge, Qt.AlignCenter, label)
+
+                # 放置尺寸 + 旋转标记（宽×高与屏幕上看到的方向一致）
+                text = "%.0f×%.0f mm" % (pl.w_cm * 10, pl.h_cm * 10)
+                if pl.rotated:
+                    text += " ↻"
+                sh = fm_small.height() + 1
+                if rh > sh + 10 and rw >= fm_small.horizontalAdvance(text) + 4:
+                    strip = QRectF(rx, ry + rh - sh, rw, sh)
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(QColor(255, 255, 255, 200))
+                    p.drawRect(strip)
+                    p.setBrush(Qt.NoBrush)
+                    p.setPen(QColor("#334155"))
+                    p.setFont(font_small)
+                    p.drawText(strip, Qt.AlignHCenter | Qt.AlignVCenter, text)
+
+            y = top + roll_h + self.ROLL_GAP
+
+        # 图例说明
+        p.setFont(font_small)
+        p.setPen(QColor("#7a8595"))
+        p.drawText(QRectF(x0, y - 4, 1200, 18), Qt.AlignLeft | Qt.AlignVCenter,
+                   "卷宽横向、卷长向下（0 在卷头）；蓝线 = 实际用布长度；↻ = 图稿旋转 90°；"
+                   "滚轮缩放、按住左键拖动平移")
+
+    def mouseMoveEvent(self, event):  # noqa: N802
+        if self._panning and self._pan_pos is not None:
+            d = event.pos() - self._pan_pos
+            self._pan_pos = event.pos()
+            sa = self._scroll_area()
+            if sa is not None:
+                sa.horizontalScrollBar().setValue(
+                    sa.horizontalScrollBar().value() - d.x())
+                sa.verticalScrollBar().setValue(
+                    sa.verticalScrollBar().value() - d.y())
+            return
+
+        pos = event.pos()
+        for rect, pl, roll in self._hits:
+            if rect.contains(pos.x(), pos.y()):
+                text = ("#%d  %s\n实际尺寸 %.2f×%.2f mm\n放置尺寸 %.2f×%.2f mm（%s）\n"
+                        "位置 X(卷宽)=%.2f mm, Y(卷长)=%.2f mm（第 %d 卷）\n文件：%s"
+                        % (pl.item.index, pl.item.named_text,
+                           pl.item.actual_w_cm * 10, pl.item.actual_h_cm * 10,
+                           pl.w_cm * 10, pl.h_cm * 10, "旋转90°" if pl.rotated else "未旋转",
+                           pl.x_cm * 10, pl.y_cm * 10, roll.index, pl.item.filename))
+                QToolTip.showText(event.globalPos(), text, self)
+                self.setCursor(Qt.PointingHandCursor)
+                return
+        self.setCursor(Qt.ArrowCursor)
+        QToolTip.hideText()
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.scan_result: Optional[ScanResult] = None
+        self.layout_result: Optional[LayoutResult] = None
+        self.export_result: Optional[ExportResult] = None
+        self.layout_worker: Optional[LayoutWorker] = None
+        self.export_worker: Optional[ExportWorker] = None
+        self._last_dir = str(Path.home())
+
+        self.setWindowTitle("图稿自动智能排版")
+        self.resize(1420, 920)
+        self.setMinimumSize(1020, 680)
+        self._build_ui()
+        self._apply_style()
+        _WINDOWS.append(self)
+
+    # ---------------- UI ----------------
+    def _build_ui(self):
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(12, 10, 12, 8)
+        root.setSpacing(8)
+
+        # 第一行：批次
+        row1 = QHBoxLayout()
+        row1.setSpacing(8)
+        self.btn_choose = QPushButton("选择批次文件夹…")
+        self.btn_choose.setMinimumWidth(150)
+        self.btn_choose.clicked.connect(self.choose_folder)
+        self.btn_choose_files = QPushButton("选择图稿文件…")
+        self.btn_choose_files.setMinimumWidth(126)
+        self.btn_choose_files.setToolTip("单选或多选 JPG/PNG 图稿；在文件对话框中按 Ctrl+A 可全选当前文件夹内的图稿")
+        self.btn_choose_files.clicked.connect(self.choose_files)
+        self.edit_path = QLineEdit()
+        self.edit_path.setReadOnly(True)
+        self.edit_path.setPlaceholderText("请选择批次文件夹，或直接选择一个/几个图稿文件")
+        row1.addWidget(self.btn_choose)
+        row1.addWidget(self.btn_choose_files)
+        row1.addWidget(self.edit_path, 1)
+        self.btn_import_rest = QPushButton("导入剩余清单…")
+        self.btn_import_rest.setMinimumWidth(126)
+        self.btn_import_rest.setToolTip("选择上一卷导出的剩余清单（csv/txt），作为本卷的批次接着排")
+        self.btn_import_rest.clicked.connect(self.import_remaining)
+        row1.addWidget(self.btn_import_rest)
+        self.btn_fill = QPushButton("上传补图…")
+        self.btn_fill.setToolTip("选择可参与印刷的图稿，只填入当前卷内空档")
+        self.btn_fill.setEnabled(False)
+        self.btn_fill.clicked.connect(self.upload_fillers)
+        row1.addWidget(self.btn_fill)
+        root.addLayout(row1)
+
+        # 第二行：参数与操作
+        row2 = QHBoxLayout()
+        row2.setSpacing(6)
+        row2.addWidget(QLabel("卷宽"))
+        self.combo_width = QComboBox()
+        self.combo_width.addItems(["1440 mm", "1620 mm"])
+        self.combo_width.setEditable(True)
+        self.combo_width.setFixedWidth(100)
+        row2.addWidget(self.combo_width)
+        row2.addWidget(QLabel("卷长"))
+        self.spin_length = QDoubleSpinBox()
+        self.spin_length.setRange(100.0, 200000.0)
+        self.spin_length.setDecimals(0)
+        self.spin_length.setSingleStep(1000.0)
+        self.spin_length.setValue(30000.0)
+        self.spin_length.setSuffix(" mm")
+        self.spin_length.setFixedWidth(114)
+        self.spin_length.setToolTip("卷长可自由填写（单位 mm，支持 10000、28500 等整值）。"
+                                    "程序会在该长度内挑选图稿子集把这一卷排满，其余进入下一卷")
+        row2.addWidget(self.spin_length)
+        row2.addWidget(QLabel("图间距"))
+        self.spin_gap = QDoubleSpinBox()
+        self.spin_gap.setRange(0.0, 20.0)
+        self.spin_gap.setSingleStep(0.5)
+        self.spin_gap.setDecimals(1)
+        self.spin_gap.setValue(3.0)
+        self.spin_gap.setSuffix(" mm")
+        self.spin_gap.setFixedWidth(86)
+        row2.addWidget(self.spin_gap)
+        row2.addWidget(QLabel("搜索预算"))
+        self.combo_budget = QComboBox()
+        self.combo_budget.addItems(["持续搜索", "关闭", "3 秒", "5 秒", "10 秒", "20 秒", "60 秒"])
+        self.combo_budget.setCurrentText("持续搜索")
+        self.combo_budget.setFixedWidth(90)
+        self.combo_budget.setToolTip("持续搜索会不断尝试新方案；点击停止后完成当前轮并保留最优结果。其他选项的实际耗时可能超过所选时间。")
+        row2.addWidget(self.combo_budget)
+        self.chk_single = QCheckBox("单卷模式")
+        self.chk_single.setChecked(True)
+        self.chk_single.setToolTip("勾选：只把当前这一卷排满，排不下的图稿列入未排清单，"
+                                   "导出后可留给下一卷布料接着排")
+        row2.addWidget(self.chk_single)
+        row2.addWidget(QLabel("压缩"))
+        self.combo_comp = QComboBox()
+        self.combo_comp.addItems(["LZW 无损（推荐）", "无压缩（兼容性最好）", "ZIP 无损"])
+        self.combo_comp.setFixedWidth(150)
+        self.combo_comp.setToolTip("LZW/ZIP 为无损压缩，不改变图稿颜色；无压缩兼容性最好但文件最大")
+        row2.addWidget(self.combo_comp)
+        row2.addStretch(1)
+        self.btn_start = QPushButton("开始排版")
+        self.btn_start.setObjectName("primary")
+        self.btn_start.setMinimumWidth(96)
+        self.btn_start.clicked.connect(self.start_layout)
+        self.btn_stop_layout = QPushButton("停止并采用最优")
+        self.btn_stop_layout.setVisible(False)
+        self.btn_stop_layout.clicked.connect(self.stop_layout)
+        self.btn_export = QPushButton("导出 TIFF…")
+        self.btn_export.setMinimumWidth(104)
+        self.btn_export.setEnabled(False)
+        self.btn_export.clicked.connect(self.export_tiff)
+        self.btn_export_rest = QPushButton("导出剩余清单…")
+        self.btn_export_rest.setMinimumWidth(126)
+        self.btn_export_rest.setEnabled(False)
+        self.btn_export_rest.setToolTip("把本卷没排进的图稿导出成清单，下一卷用「导入剩余清单」接着排")
+        self.btn_export_rest.clicked.connect(self.export_remaining)
+        self.btn_new = QPushButton("新建窗口")
+        self.btn_new.setMinimumWidth(82)
+        self.btn_new.clicked.connect(self.open_new_window)
+        row2.addWidget(self.btn_start)
+        row2.addWidget(self.btn_stop_layout)
+        row2.addWidget(self.btn_export)
+        row2.addWidget(self.btn_export_rest)
+        row2.addWidget(self.btn_new)
+        root.addLayout(row2)
+
+        # 主体
+        splitter = QSplitter(Qt.Horizontal)
+        splitter.setChildrenCollapsible(False)
+        self.splitter = splitter
+        left = QWidget()
+        left_layout = QVBoxLayout(left)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.setSpacing(6)
+        self.info_label = QLabel("尚未选择批次")
+        self.info_label.setWordWrap(True)
+        self.info_label.setObjectName("infoLabel")
+        left_layout.addWidget(self.info_label)
+        self.report_view = QTextBrowser()
+        self.report_view.setOpenExternalLinks(False)
+        self.report_view.setFrameShape(QFrame.NoFrame)
+        left_layout.addWidget(self.report_view, 1)
+        left.setMinimumWidth(360)
+        left.setMaximumWidth(1100)
+
+        right = QWidget()
+        right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.setSpacing(4)
+
+        zoom_row = QHBoxLayout()
+        zoom_row.addWidget(QLabel("缩放"))
+        self.slider_zoom = QSlider(Qt.Horizontal)
+        self.slider_zoom.setRange(1, 240)   # 0.1–24.0 px/cm（内部）
+        self.slider_zoom.setValue(8)
+        self.slider_zoom.setFixedWidth(220)
+        self.slider_zoom.setToolTip("可调 0.01–2.4 px/mm；预览区滚轮也可缩放")
+        self.slider_zoom.valueChanged.connect(self._on_zoom)
+        zoom_row.addWidget(self.slider_zoom)
+        self.lbl_zoom = QLabel("0.08 px/mm")
+        self.lbl_zoom.setMinimumWidth(72)
+        zoom_row.addWidget(self.lbl_zoom)
+        self.btn_fit = QPushButton("适应窗口")
+        self.btn_fit.clicked.connect(self._fit_preview)
+        zoom_row.addWidget(self.btn_fit)
+        self.btn_detail = QPushButton("排版明细…")
+        self.btn_detail.setEnabled(False)
+        self.btn_detail.clicked.connect(self.show_detail)
+        zoom_row.addWidget(self.btn_detail)
+        zoom_row.addStretch(1)
+        self.lbl_layout_stat = QLabel("")
+        self.lbl_layout_stat.setObjectName("statLabel")
+        zoom_row.addWidget(self.lbl_layout_stat)
+        right_layout.addLayout(zoom_row)
+
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(False)
+        self.scroll.setFrameShape(QFrame.NoFrame)
+        self.scroll.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        self.canvas = PreviewCanvas()
+        self.canvas.scaleChanged.connect(self._sync_zoom)
+        self.scroll.setWidget(self.canvas)
+        right_layout.addWidget(self.scroll, 1)
+
+        splitter.addWidget(left)
+        splitter.addWidget(right)
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([600, 820])
+        root.addWidget(splitter, 1)
+
+        # 底部
+        bottom = QHBoxLayout()
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self.progress.setTextVisible(True)
+        self.progress.setFixedHeight(18)
+        self.progress.setVisible(False)
+        self.lbl_status = QLabel("就绪：尺寸按 像素 ÷ 150dpi × 25.4 计算 mm（含出血）")
+        self.lbl_status.setObjectName("statusLabel")
+        bottom.addWidget(self.lbl_status, 1)
+        self.btn_cancel = QPushButton("取消导出")
+        self.btn_cancel.setVisible(False)
+        self.btn_cancel.clicked.connect(self._cancel_export)
+        bottom.addWidget(self.btn_cancel)
+        bottom.addWidget(self.progress)
+        root.addLayout(bottom)
+
+    def _apply_style(self):
+        self.setStyleSheet("""
+        QMainWindow { background: #f4f6f9; }
+        QLabel { color: #263244; }
+        QLabel#infoLabel { background:#ffffff; border:1px solid #e0e5ec; border-radius:6px;
+                           padding:8px 10px; font-size:10pt; }
+        QLabel#statLabel { color:#2563eb; font-weight:bold; }
+        QLabel#statusLabel { color:#5b6676; }
+        QTextBrowser { background:#ffffff; border:1px solid #e0e5ec; border-radius:6px; padding:4px; }
+        QLineEdit { background:#ffffff; border:1px solid #cfd6e0; border-radius:4px; padding:5px 8px; }
+        QComboBox, QDoubleSpinBox { background:#ffffff; border:1px solid #cfd6e0; border-radius:4px;
+                                    padding:3px 6px; min-height:22px; }
+        QPushButton { background:#ffffff; border:1px solid #c7cfdb; border-radius:4px;
+                      padding:5px 14px; min-height:22px; }
+        QPushButton:hover { background:#edf3fc; border-color:#9bb8e4; }
+        QPushButton:disabled { color:#a0a8b4; background:#f4f5f7; border-color:#e0e3e8; }
+        QPushButton#primary { background:#2563eb; color:#ffffff; border:1px solid #2563eb;
+                              font-weight:bold; }
+        QPushButton#primary:hover { background:#1d4ed8; }
+        QPushButton#primary:disabled { background:#a9c1f2; border-color:#a9c1f2; color:#ffffff; }
+        QScrollArea { background:#ffffff; border:1px solid #e0e5ec; border-radius:6px; }
+        QProgressBar { border:1px solid #d6dce5; border-radius:3px; background:#ffffff;
+                       text-align:center; font-size:8pt; }
+        QProgressBar::chunk { background:#2563eb; border-radius:2px; }
+        QSplitter::handle { background:#e6eaf0; width:5px; }
+        """)
+
+    # ---------------- 批次 ----------------
+    def choose_folder(self):
+        folder = QFileDialog.getExistingDirectory(
+            self, "选择批次文件夹", self._last_dir,
+            QFileDialog.ShowDirsOnly | QFileDialog.DontResolveSymlinks)
+        if not folder:
+            return
+        self._last_dir = folder
+        self.load_folder(folder)
+
+    def load_folder(self, folder: str):
+        try:
+            scan = scan_folder(Path(folder))
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.critical(self, "读取失败", str(exc))
+            return
+        self._load_scan(scan, str(scan.folder))
+
+    def choose_files(self):
+        """手动挑选一个或几个图稿文件（Ctrl+A 可全选当前文件夹内的图稿）。"""
+        files, _ = QFileDialog.getOpenFileNames(
+            self, "选择图稿文件（可多选，Ctrl+A 全选）", self._last_dir,
+            "图稿文件 (*.jpg *.jpeg *.png);;所有文件 (*.*)")
+        if not files:
+            return
+        picked = [Path(f) for f in files]
+        valid = [p for p in picked if p.suffix.lower() in SUPPORTED_EXTS]
+        skipped = len(picked) - len(valid)
+        if not valid:
+            QMessageBox.warning(self, "无法排版",
+                                "所选文件中没有 JPG/PNG 图稿，请重新选择。")
+            return
+        unique: List[Path] = []
+        seen = set()
+        for path in valid:
+            key = path.resolve()
+            if key not in seen:
+                seen.add(key)
+                unique.append(key)
+        unique.sort(key=lambda p: natural_key(p.name))
+        self._last_dir = str(unique[0].parent)
+
+        scan = scan_files(unique, label="手动选择", source="来自手动选择")
+        if skipped:
+            scan.warnings.append("已忽略 %d 个非 JPG/PNG 文件。" % skipped)
+        if not scan.items:
+            QMessageBox.warning(self, "读取失败",
+                                "所选图稿都无法读取，详见提示信息。")
+            return
+        dirs = {p.parent for p in unique}
+        if len(dirs) == 1:
+            label = "%s（手动选择 %d 张）" % (next(iter(dirs)), len(scan.items))
+        else:
+            label = "手动选择 %d 张（来自 %d 个文件夹）" % (len(scan.items), len(dirs))
+        self._load_scan(scan, label)
+
+    def import_remaining(self):
+        """导入上一卷的剩余清单，作为本卷的批次接着排。"""
+        path, _ = QFileDialog.getOpenFileName(
+            self, "导入剩余清单", self._last_dir,
+            "剩余清单 (*.csv *.txt);;所有文件 (*.*)")
+        if not path:
+            return
+        paths = read_remaining_list(Path(path))
+        if not paths:
+            QMessageBox.warning(
+                self, "导入失败",
+                "清单里没有读到可用的图稿路径。\n"
+                "请确认使用的是本程序导出的剩余清单，且图稿文件没有被移动或删除。")
+            return
+        self._last_dir = str(Path(path).parent)
+        scan = scan_files(paths)
+        if not scan.items:
+            QMessageBox.warning(self, "导入失败",
+                                "清单中的图稿文件都不存在或无法读取，请检查图稿是否被移动。")
+            return
+        self._load_scan(scan, "%s（剩余清单：%s）" % (scan.folder, Path(path).name))
+
+    def _load_scan(self, scan: ScanResult, path_label: str):
+        self.scan_result = scan
+        self.layout_result = None
+        self.export_result = None
+        self.canvas.set_layout(None)
+        self.btn_export.setEnabled(False)
+        self.btn_export_rest.setEnabled(False)
+        self.btn_detail.setEnabled(False)
+        self.btn_fill.setEnabled(False)
+        self.lbl_layout_stat.setText("")
+        self.edit_path.setText(path_label)
+        self.setWindowTitle("图稿自动智能排版 - %s" % scan.folder.name)
+        self.progress.setVisible(False)
+        self.progress.setValue(0)
+        self.lbl_status.setText("已读取 %d 个图稿，点击「开始排版」" % len(scan.items))
+        self.info_label.setText(self._info_text(scan))
+        scan_html = self._scan_html(scan)
+        self.report_view.setHtml(scan_html)
+        self._fit_report_panel(scan_html)
+
+    def _info_text(self, scan: ScanResult) -> str:
+        mismatch = len([i for i in scan.items if i.mismatch])
+        parts = ["<b>批次：</b>%s" % scan.folder.name,
+                 "<b>图稿：</b>%d 张" % len(scan.items)]
+        if scan.expected_count is not None:
+            parts.append("<b>标注：</b>%d 张" % scan.expected_count)
+        if mismatch:
+            parts.append("<span style='color:#c0392b'><b>尺寸异常：</b>%d 张</span>" % mismatch)
+        return "　".join(parts)
+
+    def _scan_html(self, scan: ScanResult) -> str:
+        rows = "".join(
+            "<tr><td style='padding:3px 6px;'>#%d</td><td style='padding:3px 6px;'>%s</td>"
+            "<td style='padding:3px 6px;'>%.1f×%.1f</td><td style='padding:3px 6px;'>%s</td></tr>"
+            % (i.index, i.filename, i.actual_w_cm * 10, i.actual_h_cm * 10, i.named_text)
+            for i in scan.items)
+        warns = "".join("<li>%s</li>" % w for w in scan.warnings) or "<li>无</li>"
+        return ("<html><body style='font-family:Microsoft YaHei UI;font-size:9.5pt;'>"
+                "<h3>批次信息</h3>"
+                "<p>文件夹：%s<br>%s</p>"
+                "<h3>图稿清单</h3>"
+                "<table cellspacing='0' cellpadding='0' style='border-collapse:collapse;'>"
+                "<tr style='background:#f2f4f7;'><th style='padding:4px 6px;'>编号</th>"
+                "<th style='padding:4px 6px;'>文件名</th><th style='padding:4px 6px;'>实际尺寸(mm)</th>"
+                "<th style='padding:4px 6px;'>命名规格</th></tr>%s</table>"
+                "<h3>提示</h3><ul>%s</ul>"
+                "<p style='color:#7a8595;'>尺寸依据：实际像素 ÷ 文件 DPI × 2.54，要求 150dpi。</p>"
+                "</body></html>"
+                % (scan.folder, scan.folder_note, rows, warns))
+
+    def _fit_report_panel(self, html: str):
+        """上传图稿后把左侧清单区加宽到能完整显示文件名，仍可拖动分隔条与横向滚动。"""
+        doc = QTextDocument()
+        doc.setDefaultFont(self.report_view.font())
+        doc.setHtml(html)
+        doc.setTextWidth(-1)
+        need = int(doc.idealWidth()) + 30   # 边框、内边距与竖向滚动条
+        sizes = self.splitter.sizes()
+        total = sum(sizes) if sizes else self.width()
+        if total <= 0:
+            return
+        left = max(430, min(need, 1100, total - 460))
+        self.splitter.setSizes([left, total - left])
+
+    # ---------------- 排版 ----------------
+    def start_layout(self):
+        if self.layout_worker is not None and self.layout_worker.isRunning():
+            return
+        if self.scan_result is None:
+            QMessageBox.information(self, "提示", "请先选择批次文件夹或图稿文件。")
+            return
+        mismatches = self.scan_result.mismatch_items
+        if mismatches:
+            dlg = MismatchDialog(mismatches, self)
+            if dlg.exec_() != QDialog.Accepted or dlg.mode is None:
+                return
+            apply_exclusion(self.scan_result, dlg.mode == MismatchDialog.MODE_EXCLUDE)
+        else:
+            apply_exclusion(self.scan_result, False)
+
+        width = float(self.combo_width.currentText().split()[0]) / 10.0
+        length = self.spin_length.value() / 10.0
+        gap = self.spin_gap.value() / 10.0
+        budget_text = self.combo_budget.currentText()
+        continuous = budget_text == "持续搜索"
+        budget = 0.0 if budget_text == "关闭" else (3.0 if continuous else float(budget_text.split()[0]))
+
+        self._set_busy(True, "正在排版…")
+        self.progress.setVisible(True)
+        self.progress.setRange(0, 0)
+        self.layout_worker = LayoutWorker(self.scan_result, width, length, gap, budget,
+                                          single_roll=self.chk_single.isChecked(), continuous=continuous)
+        self.btn_stop_layout.setVisible(continuous)
+        self.btn_stop_layout.setEnabled(True)
+        self.layout_worker.progress.connect(self.lbl_status.setText)
+        self.layout_worker.improved.connect(self._layout_preview)
+        self.layout_worker.done.connect(self._layout_done)
+        self.layout_worker.failed.connect(self._layout_failed)
+        self.layout_worker.start()
+
+    def stop_layout(self):
+        if self.layout_worker is not None and self.layout_worker.isRunning():
+            self.layout_worker.stop_event.set()
+            self.btn_stop_layout.setEnabled(False)
+            self.lbl_status.setText('正在完成当前轮，随后采用最佳方案…')
+
+    def _layout_preview(self, layout: LayoutResult):
+        self.layout_result = layout
+        self.canvas.set_layout(layout)
+        self.report_view.setHtml(build_report_html(layout, self.scan_result))
+        self._update_info_after_layout(layout)
+        self.lbl_layout_stat.setText('持续搜索　当前最优：%d 张　用布 %.0f mm　利用率 %.1f%%　未排 %d 张'
+                                     % (layout.packed_count, layout.total_used_length_cm * 10,
+                                        layout.overall_utilization * 100, len(layout.unplaced)))
+
+    def _layout_done(self, layout: LayoutResult):
+        self.btn_stop_layout.setVisible(False)
+        self._set_busy(False)
+        self.progress.setVisible(False)
+        self.progress.setRange(0, 100)
+        self.layout_result = layout
+        self.export_result = None
+        self.canvas.set_layout(layout)
+        self.btn_export.setEnabled(True)
+        self.btn_export_rest.setEnabled(bool(layout.unplaced))
+        self.btn_detail.setEnabled(True)
+        self.btn_fill.setEnabled(bool(layout.rolls) and layout.overall_utilization < 0.95)
+        self.report_view.setHtml(build_report_html(layout, self.scan_result))
+        total_util = layout.overall_utilization * 100
+        if layout.single_roll:
+            self.lbl_layout_stat.setText(
+                "单卷模式　本卷 %d 张　用布 %.0f mm　利用率 %.1f%%　未排 %d 张　%.1f 秒"
+                % (layout.packed_count, layout.total_used_length_cm * 10.0,
+                   total_util, len(layout.unplaced), layout.elapsed_sec))
+        else:
+            self.lbl_layout_stat.setText(
+                "共 %d 卷　实际用布 %.0f mm　利用率 %.1f%%　%.1f 秒　试排 %d 种"
+                % (len(layout.rolls), layout.total_used_length_cm * 10.0,
+                   total_util, layout.elapsed_sec, layout.search_trials))
+        self.lbl_status.setText("排版完成：%d 张已排入，%d 张未排入"
+                                % (layout.packed_count, len(layout.unplaced)))
+        self._update_info_after_layout(layout)
+        self._post_layout_checks(layout)
+
+    def _update_info_after_layout(self, layout: LayoutResult):
+        bound = ""
+        if layout.rolls:
+            interior_ratio = (layout.interior_free_area_cm2 /
+                              max(1.0, layout.roll_width_cm * layout.total_used_length_cm))
+            bound = ("　<b>卷内空档：</b>%.2f㎡（%.1f%%）　<b>卷尾剩余：</b>%.0f mm"
+                     % (layout.interior_free_area_cm2 / 10000.0, interior_ratio * 100,
+                        layout.tail_length_cm * 10.0))
+        self.info_label.setText(
+            "%s　<span style='color:#2563eb'><b>卷数：</b>%d</span>　"
+            "<b>已排：</b>%d 张　<b>未排：</b>%d 张　<b>综合利用率：</b>%s%s"
+            % (self._info_text(self.scan_result), len(layout.rolls),
+               layout.packed_count, len(layout.unplaced),
+               _fmt_util(layout.overall_utilization), bound))
+
+    def _layout_failed(self, msg: str):
+        self.btn_stop_layout.setVisible(False)
+        self._set_busy(False)
+        self.progress.setVisible(False)
+        self.progress.setRange(0, 100)
+        self.lbl_status.setText("排版失败")
+        QMessageBox.critical(self, "排版失败", msg[-4000:])
+
+    def _post_layout_checks(self, layout: LayoutResult):
+        # 卷内空档只做状态栏提示，不再弹「利用率低于 95%」的模态框：
+        # 卷尾剩余本来就不是图间空洞，且低利用率往往由卷宽与图宽组合决定。
+        if layout.low_utilization_rolls:
+            ratio = (layout.interior_free_area_cm2 /
+                     max(1.0, layout.roll_width_cm * layout.total_used_length_cm))
+            self.lbl_status.setText(
+                "%s　卷内空档 %.2f㎡（%.1f%%）；卷尾剩余 %.0f mm（不计入利用率，详见左侧报表）"
+                % (self.lbl_status.text(), layout.interior_free_area_cm2 / 10000.0,
+                   ratio * 100, layout.tail_length_cm * 10.0))
+
+        if layout.count_mismatch:
+            QMessageBox.warning(
+                self, "张数核对不一致",
+                "文件夹名标注 %d 张，本次已排入原图 %d 张，相差 %d 张。\n\n"
+                "请查看报表中的「未排入清单 / 已排除清单」，确认是否漏图或多图。"
+                % (layout.expected_count, layout.packed_count - layout.filler_packed_count,
+                   abs(layout.expected_count - (layout.packed_count - layout.filler_packed_count))))
+
+    def upload_fillers(self):
+        if self.layout_result is None or self.layout_result.overall_utilization >= 0.95:
+            return
+        paths, _ = QFileDialog.getOpenFileNames(self, "选择补图", self._last_dir,
+                                               "图稿 (*.jpg *.jpeg *.png)")
+        if not paths:
+            return
+        existing = {i.path.resolve() for i in self.layout_result.items}
+        unique = []
+        for name in paths:
+            path = Path(name).resolve()
+            if path not in existing:
+                unique.append(path)
+                existing.add(path)
+        if not unique:
+            QMessageBox.information(self, "补图", "所选文件已在当前排版中。")
+            return
+        scan = scan_files(unique, label="补图")
+        if scan.warnings:
+            QMessageBox.warning(self, "补图读取提示", "\n".join(scan.warnings))
+        if not scan.items:
+            return
+        if scan.mismatch_items:
+            dlg = MismatchDialog(scan.mismatch_items, self)
+            if dlg.exec_() != QDialog.Accepted or dlg.mode is None:
+                return
+            apply_exclusion(scan, dlg.mode == MismatchDialog.MODE_EXCLUDE)
+        items = [i for i in scan.items if not i.excluded]
+        next_index = max((i.index for i in self.layout_result.items), default=0) + 1
+        for offset, item in enumerate(items):
+            item.index = next_index + offset
+        if not items:
+            return
+        self._last_dir = str(unique[0].parent)
+        self._previous_fill_count = self.layout_result.filler_packed_count
+        result = add_fillers(self.layout_result, items)
+        self._layout_done(result)
+        QMessageBox.information(self, "补图结果", "本次选择 %d 张，成功排入 %d 张；未排入补图可在报表中查看。" %
+                                (len(items), result.filler_packed_count - self._previous_fill_count))
+
+    # ---------------- 剩余清单 ----------------
+    def export_remaining(self):
+        """把本卷未排入的图稿导出成清单，供下一卷布料时导入接着排。"""
+        if self.layout_result is None:
+            QMessageBox.information(self, "提示", "请先完成排版。")
+            return
+        if not self.layout_result.unplaced:
+            QMessageBox.information(self, "提示", "本卷没有未排入的图稿，无需导出剩余清单。")
+            return
+        default_path = self._default_output_dir() / (
+            "%s_剩余清单.csv" % self.scan_result.folder.name)
+        path, _ = QFileDialog.getSaveFileName(
+            self, "导出剩余清单", str(default_path),
+            "剩余清单 (*.csv);;文本文件 (*.txt)")
+        if not path:
+            return
+        out = Path(path)
+        if out.suffix.lower() not in (".csv", ".txt"):
+            out = out.with_suffix(".csv")
+        try:
+            n = write_remaining_list(self.layout_result, out)
+        except OSError as exc:
+            QMessageBox.critical(self, "导出失败", "写入清单失败：%s" % exc)
+            return
+        self.lbl_status.setText("剩余清单已导出：%d 张 -> %s" % (n, out))
+        QMessageBox.information(
+            self, "剩余清单已导出",
+            "已把本卷未排入的 %d 张图稿写入：\n%s\n\n"
+            "下一卷布料：点击「导入剩余清单…」选择该文件，即可接着排这一卷。" % (n, out))
+
+    # ---------------- 导出 ----------------
+    def export_tiff(self):
+        if self.layout_result is None:
+            QMessageBox.information(self, "提示", "请先完成排版。")
+            return
+        if self.export_worker is not None and self.export_worker.isRunning():
+            return
+
+        default_dir = self._default_output_dir()
+        default_path = default_dir / ("%s_排版.tif" % self.scan_result.folder.name)
+        path, _ = QFileDialog.getSaveFileName(
+            self, "导出 150dpi TIFF", str(default_path), "TIFF 图像 (*.tif *.tiff)")
+        if not path:
+            return
+        out_base = Path(path)
+        if out_base.suffix.lower() not in (".tif", ".tiff"):
+            out_base = out_base.with_suffix(".tif")
+        stem = out_base.with_suffix("")
+        existing = list(stem.parent.glob(stem.name + "_卷*段.tif"))
+        if out_base.exists() or existing:
+            ret = QMessageBox.question(
+                self, "确认覆盖",
+                "目标位置已存在同名导出文件（可能包含分段文件），继续将覆盖它们。\n是否继续？",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if ret != QMessageBox.Yes:
+                return
+            for p in existing:
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+
+        comp_index = self.combo_comp.currentIndex()
+        compression = ("lzw", "none", "zip")[comp_index]
+        self._set_busy(True, "正在导出 TIFF…")
+        self.progress.setVisible(True)
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self.btn_cancel.setVisible(True)
+        self.export_worker = ExportWorker(self.layout_result, self.scan_result,
+                                          stem, compression)
+        self.export_worker.progress.connect(self._export_progress)
+        self.export_worker.done.connect(self._export_done)
+        self.export_worker.failed.connect(self._export_failed)
+        self.export_worker.cancelled.connect(self._export_cancelled)
+        self.export_worker.start()
+
+    def _default_output_dir(self) -> Path:
+        if self.scan_result is not None:
+            candidate = self.scan_result.folder / "排版输出"
+            try:
+                candidate.mkdir(parents=True, exist_ok=True)
+                test = candidate / ".write_test"
+                test.write_text("ok", encoding="utf-8")
+                test.unlink()
+                return candidate
+            except OSError:
+                pass
+        desktop = Path.home() / "Desktop"
+        return desktop if desktop.is_dir() else Path.home()
+
+    def _export_progress(self, pct: int, msg: str):
+        self.progress.setValue(pct)
+        self.lbl_status.setText(msg)
+
+    def _export_done(self, result: ExportResult):
+        self._set_busy(False)
+        self.progress.setVisible(False)
+        self.btn_cancel.setVisible(False)
+        self.export_result = result
+        self.report_view.setHtml(build_report_html(self.layout_result, self.scan_result, result))
+        total = sum(f.size_bytes for f in result.files)
+        self.lbl_status.setText("导出完成：%d 个文件，共 %.2f GB"
+                                % (len(result.files), total / 1e9))
+
+        lines = ["已导出 %d 个文件，共 %.2f GB：" % (len(result.files), total / 1e9)]
+        for f in result.files:
+            lines.append("  %s（%d×%d，%.2f GB）%s"
+                         % (f.path.name, f.width_px, f.height_px, f.size_bytes / 1e9,
+                            "  ※切割线经过图稿" if f.cut_through_image else ""))
+        if result.warnings:
+            lines.append("")
+            lines.append("分段说明：")
+            lines.extend("  • " + w for w in result.warnings)
+        lines.append("")
+        lines.append("报表：%s" % (result.report_path.name if result.report_path else ""))
+
+        box = QMessageBox(self)
+        box.setWindowTitle("导出完成")
+        box.setIcon(QMessageBox.Information)
+        box.setText("TIFF 导出完成")
+        box.setInformativeText("\n".join(lines))
+        open_btn = box.addButton("打开输出文件夹", QMessageBox.ActionRole)
+        box.addButton("关闭", QMessageBox.AcceptRole)
+        box.exec_()
+        if box.clickedButton() is open_btn and result.files:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(result.files[0].path.parent)))
+
+    def _export_failed(self, msg: str):
+        self._set_busy(False)
+        self.progress.setVisible(False)
+        self.btn_cancel.setVisible(False)
+        self.lbl_status.setText("导出失败")
+        QMessageBox.critical(self, "导出失败", msg[-4000:])
+
+    def _export_cancelled(self):
+        self._set_busy(False)
+        self.progress.setVisible(False)
+        self.btn_cancel.setVisible(False)
+        self.lbl_status.setText("已取消导出")
+
+    def _cancel_export(self):
+        if self.export_worker is not None:
+            self.export_worker.cancel_event.set()
+            self.btn_cancel.setEnabled(False)
+            self.lbl_status.setText("正在取消导出，请稍候…")
+
+    # ---------------- 其它 ----------------
+    def _set_busy(self, busy: bool, status: Optional[str] = None):
+        self.btn_choose.setEnabled(not busy)
+        self.btn_choose_files.setEnabled(not busy)
+        self.btn_import_rest.setEnabled(not busy)
+        self.btn_fill.setEnabled(not busy and self.layout_result is not None and bool(self.layout_result.rolls) and self.layout_result.overall_utilization < 0.95)
+        self.btn_start.setEnabled(not busy)
+        self.btn_export.setEnabled((not busy) and self.layout_result is not None)
+        self.btn_export_rest.setEnabled(
+            (not busy) and self.layout_result is not None
+            and bool(self.layout_result.unplaced))
+        self.btn_new.setEnabled(True)
+        self.combo_width.setEnabled(not busy)
+        self.spin_length.setEnabled(not busy)
+        self.spin_gap.setEnabled(not busy)
+        self.chk_single.setEnabled(not busy)
+        self.combo_budget.setEnabled(not busy)
+        self.combo_comp.setEnabled(not busy)
+        if status:
+            self.lbl_status.setText(status)
+
+    def _on_zoom(self, value: int):
+        self.canvas.set_scale(value / 10.0)
+        self._sync_zoom(self.canvas.scale)
+
+    def _sync_zoom(self, scale: float):
+        self.lbl_zoom.setText("%.2f px/mm" % (scale / 10.0))
+        v = int(round(scale * 10))
+        if self.slider_zoom.value() != v:
+            self.slider_zoom.blockSignals(True)
+            self.slider_zoom.setValue(v)
+            self.slider_zoom.blockSignals(False)
+
+    def _fit_preview(self):
+        if not self.layout_result or not self.layout_result.rolls:
+            return
+        vp = self.scroll.viewport()
+        self.canvas.set_scale(self.canvas.fit_scale(max(400, vp.width() - 24),
+                                                   max(300, vp.height() - 24)))
+
+    def show_detail(self):
+        if self.layout_result is None:
+            return
+        DetailDialog(self.layout_result, self).exec_()
+
+    def open_new_window(self):
+        win = MainWindow()
+        win.move(self.x() + 40, self.y() + 40)
+        win.show()
+        return win
+
+    def closeEvent(self, event):  # noqa: N802
+        if self.export_worker is not None and self.export_worker.isRunning():
+            ret = QMessageBox.question(self, "正在导出", "导出尚未完成，确定停止并退出？",
+                                       QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if ret != QMessageBox.Yes:
+                event.ignore()
+                return
+            self.export_worker.cancel_event.set()
+            self.export_worker.wait(8000)
+        if self.layout_worker is not None and self.layout_worker.isRunning():
+            self.layout_worker.stop_event.set()
+            self.lbl_status.setText('正在完成当前轮并停止排版，请稍后关闭窗口。')
+            event.ignore()
+            return
+        self.canvas.shutdown()
+        if self in _WINDOWS:
+            _WINDOWS.remove(self)
+        event.accept()

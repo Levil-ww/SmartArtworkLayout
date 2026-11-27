@@ -1,0 +1,7 @@
+PyQt5==5.15.11
+Pillow==12.3.0
+numpy==2.5.3
+tifffile==2026.11.16
+imagecodecs==2026.11.11
+
+ortools==9.15.6755

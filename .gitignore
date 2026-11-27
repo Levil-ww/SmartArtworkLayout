@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.venv/
+.idea/
+.pytest_cache/
+build/
+dist/
+*.log
+outputs/程序*/
+work/out*/
+work/test_batch/
