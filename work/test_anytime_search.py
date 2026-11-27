@@ -20,6 +20,20 @@ class Result:
 
 
 class AnytimeTests(unittest.TestCase):
+    def test_default_time_limit_is_150_seconds(self):
+        clock = [0]
+        calls = []
+        def build(*args, **kwargs):
+            calls.append(1)
+            clock[0] += 30
+            return Result(10, 1, 10, [], [1])
+        result = search_until_stopped(ScanResult(Path('.'), [1], None, ''),
+                                      144, 3000, .3, True, threading.Event(),
+                                      build=build, stagnant_rounds=20,
+                                      clock=lambda: clock[0])
+        self.assertEqual(len(calls), 5)
+        self.assertEqual(result.elapsed_sec, 150)
+
     def test_stops_automatically_after_stagnation_and_keeps_best(self):
         calls, messages = [], []
         def build(*args, **kwargs):

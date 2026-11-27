@@ -21,7 +21,6 @@ class AnytimeUiTests(unittest.TestCase):
         layout = build_layout(scan, 144, 3000, .3, budget_sec=0, single_roll=True)
         original = ui.search_until_stopped
         def fake_search(scan, width, length, gap, single, stop, **kw):
-            kw['on_best'](layout)
             return layout
         ui.search_until_stopped = fake_search
         window = ui.MainWindow()
@@ -43,7 +42,6 @@ class AnytimeUiTests(unittest.TestCase):
         layout = build_layout(scan, 144, 3000, .3, budget_sec=0, single_roll=True)
         original = ui.search_until_stopped
         def fake_search(scan, width, length, gap, single, stop, **kw):
-            kw['on_best'](layout)
             stop.wait(5)
             return layout
         ui.search_until_stopped = fake_search
@@ -54,8 +52,7 @@ class AnytimeUiTests(unittest.TestCase):
             window.start_layout()
             loop = QEventLoop()
             def poll():
-                if window.layout_result is not None:
-                    self.assertTrue(window.layout_worker.isRunning())
+                if window.layout_worker.isRunning():
                     window.stop_layout()
                     loop.quit()
             timer = QTimer()

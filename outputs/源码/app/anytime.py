@@ -9,7 +9,7 @@ from .packer import build_layout
 
 def search_until_stopped(scan, width, length, gap, single_roll, stop_event,
                          build=build_layout, on_best=None, on_progress=None,
-                         on_error=None, stagnant_rounds=4, max_search_sec=120,
+                         on_error=None, stagnant_rounds=4, max_search_sec=150,
                          clock=time.monotonic):
     started = clock()
     best = None

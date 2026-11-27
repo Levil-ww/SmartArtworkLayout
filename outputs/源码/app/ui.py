@@ -71,7 +71,6 @@ def _fmt_util(v: float) -> str:
 
 class LayoutWorker(QThread):
     progress = pyqtSignal(str)
-    improved = pyqtSignal(object)
     done = pyqtSignal(object)
     failed = pyqtSignal(str)
 
@@ -94,7 +93,7 @@ class LayoutWorker(QThread):
                 errors = []
                 result = search_until_stopped(
                     self.scan, self.width_cm, self.length_cm, self.gap_cm,
-                    self.single_roll, self.stop_event, on_best=self.improved.emit,
+                    self.single_roll, self.stop_event,
                     on_progress=self.progress.emit, on_error=errors.append)
                 if errors:
                     result.warnings.append('后续搜索失败，已保留之前的最佳方案：' + errors[0])
@@ -762,7 +761,7 @@ class MainWindow(QMainWindow):
         self.combo_budget.addItems(["自动搜索", "关闭", "3 秒", "5 秒", "10 秒", "20 秒", "60 秒"])
         self.combo_budget.setCurrentText("自动搜索")
         self.combo_budget.setFixedWidth(90)
-        self.combo_budget.setToolTip("自动搜索会反复试排；连续 4 轮未改进或搜索达到 120 秒后，完成当前轮并自动采用最佳方案。也可提前停止。")
+        self.combo_budget.setToolTip("自动搜索会反复试排；连续 4 轮未改进或搜索达到 150 秒后，完成当前轮并自动采用最佳方案。也可提前停止。")
         row2.addWidget(self.combo_budget)
         self.chk_single = QCheckBox("单卷模式")
         self.chk_single.setChecked(True)
@@ -1085,7 +1084,6 @@ class MainWindow(QMainWindow):
         self.btn_stop_layout.setVisible(continuous)
         self.btn_stop_layout.setEnabled(True)
         self.layout_worker.progress.connect(self.lbl_status.setText)
-        self.layout_worker.improved.connect(self._layout_preview)
         self.layout_worker.done.connect(self._layout_done)
         self.layout_worker.failed.connect(self._layout_failed)
         self.layout_worker.start()
@@ -1095,15 +1093,6 @@ class MainWindow(QMainWindow):
             self.layout_worker.stop_event.set()
             self.btn_stop_layout.setEnabled(False)
             self.lbl_status.setText('正在完成当前轮，随后采用最佳方案…')
-
-    def _layout_preview(self, layout: LayoutResult):
-        self.layout_result = layout
-        self.canvas.set_layout(layout)
-        self.report_view.setHtml(build_report_html(layout, self.scan_result))
-        self._update_info_after_layout(layout)
-        self.lbl_layout_stat.setText('自动搜索　当前最优：%d 张　用布 %.0f mm　利用率 %.1f%%　未排 %d 张'
-                                     % (layout.packed_count, layout.total_used_length_cm * 10,
-                                        layout.overall_utilization * 100, len(layout.unplaced)))
 
     def _layout_done(self, layout: LayoutResult):
         self.btn_stop_layout.setVisible(False)
