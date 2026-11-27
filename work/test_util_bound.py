@@ -22,7 +22,8 @@ class BoundTests(unittest.TestCase):
   self.assertLess(area/geom,.95)
  def test_report_explains_bound_for_small_single_image(self):
   a=item(1,10,10);r=build_layout(ScanResult(Path('.'),[a],None,''),144,3000,.3,budget_sec=0,single_roll=True)
-  self.assertAlmostEqual(r.utilization_upper_bound,10/144)
-  self.assertIn('理论利用率上界',build_report_text(r))
-  self.assertIn('无法达到 95%',build_report_html(r))
+  self.assertAlmostEqual(r.reachable_utilization,10/144)
+  self.assertIn('有效排布宽度',build_report_text(r))
+  self.assertIn('参考有效宽度占比',build_report_text(r))
+  self.assertIn('参考有效宽度占比',build_report_html(r))
 if __name__=='__main__':unittest.main()

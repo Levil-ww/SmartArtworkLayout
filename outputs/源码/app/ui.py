@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import List, Optional
 
 from PIL import Image, ImageOps
-from PyQt5.QtCore import QRectF, QSize, Qt, QThread, QUrl, pyqtSignal
+from PyQt5.QtCore import QRectF, QSize, Qt, QThread, QTimer, QUrl, pyqtSignal
 from PyQt5.QtGui import (
     QColor,
     QDesktopServices,
@@ -69,6 +69,9 @@ def _fmt_util(v: float) -> str:
     return "%.1f%%" % (v * 100)
 
 
+from .pages import build_pages, page_lengths
+
+
 class LayoutWorker(QThread):
     progress = pyqtSignal(str)
     done = pyqtSignal(object)
@@ -76,7 +79,7 @@ class LayoutWorker(QThread):
 
     def __init__(self, scan: ScanResult, width_cm: float, length_cm: float, gap_cm: float,
                  budget_sec: float = 3.0, single_roll: bool = False,
-                 continuous: bool = False):
+                 continuous: bool = False, page_sizes=None):
         super().__init__()
         self.scan = scan
         self.width_cm = width_cm
@@ -85,11 +88,16 @@ class LayoutWorker(QThread):
         self.budget_sec = budget_sec
         self.single_roll = single_roll
         self.continuous = continuous
+        self.page_sizes = page_sizes
         self.stop_event = threading.Event()
 
     def run(self):
         try:
-            if self.continuous:
+            if self.page_sizes is not None:
+                result = build_pages(self.scan, self.width_cm, self.length_cm, self.gap_cm,
+                                     self.page_sizes, budget_sec=150.0 if self.continuous else self.budget_sec,
+                                     progress=self.progress.emit, stop_event=self.stop_event)
+            elif self.continuous:
                 errors = []
                 result = search_until_stopped(
                     self.scan, self.width_cm, self.length_cm, self.gap_cm,
@@ -480,7 +488,7 @@ class PreviewCanvas(QWidget):
         max_w = max(r.width_cm for r in rolls)
         total_h = self.MARGIN * 2 + len(rolls) * self.HEADER_H \
             + (len(rolls) - 1) * self.ROLL_GAP \
-            + sum(r.max_length_cm for r in rolls) * self.scale
+            + sum((r.max_length_cm if self.layout_result.page_mode else r.used_length_cm) for r in rolls) * self.scale
         # 最小宽度保证卷头标题与右侧刻度文字能完整显示；多余宽度用于水平居中
         need = int(self.MARGIN * 2 + max_w * self.scale + self.GUTTER)
         width = max(need, 600)
@@ -488,13 +496,20 @@ class PreviewCanvas(QWidget):
         self.resize(QSize(width, max(int(total_h), 300)))
         self.update()
 
-    def fit_scale(self, avail_w: int, avail_h: int) -> float:
-        """按视口尺寸计算「适应窗口」的缩放：卷宽、整卷长度都完整可见。"""
+    def fit_scale(self, avail_w: int, avail_h: int, used_only: bool = True) -> float:
+        """按视口尺寸计算「适应窗口」的缩放。
+
+        used_only=True 时只按实际用布长度（多卷为各卷用布之和）适配，
+        卷尾未使用的空白不占视图，避免把 30m 卷长算进去显得排得松。
+        """
         if not self.layout_result or not self.layout_result.rolls:
             return self.scale
         rolls = self.layout_result.rolls
         max_w = max(r.width_cm for r in rolls)
-        sum_len = sum(r.max_length_cm for r in rolls)
+        if used_only and not self.layout_result.page_mode:
+            sum_len = sum(r.used_length_cm for r in rolls)
+        else:
+            sum_len = sum(r.max_length_cm for r in rolls)
         extra_h = self.MARGIN * 2 + len(rolls) * self.HEADER_H \
             + (len(rolls) - 1) * self.ROLL_GAP + 12
         sw = (avail_w - self.MARGIN * 2 - self.GUTTER) / max(max_w, 1.0)
@@ -538,14 +553,19 @@ class PreviewCanvas(QWidget):
         visible = visible.adjusted(-4, -4, 4, 4)
 
         # 卷料竖向摆放：卷宽横向，卷长沿竖直方向向下延伸
+        # 预览只铺到实际用布长度，卷尾未用空白不画出来，避免误判排得松。
         for roll in self.layout_result.rolls:
             roll_w = roll.width_cm * self.scale
-            roll_h = roll.max_length_cm * self.scale
+            roll_h = (roll.max_length_cm if self.layout_result.page_mode else roll.used_length_cm) * self.scale
             p.setFont(QFont("Microsoft YaHei UI", 10, QFont.Bold))
             p.setPen(QColor("#1f2a37"))
-            header = "第 %d 卷　%d 张　卷内利用率 %s　用布 %.0f / %.0f mm" % (
+            header = "第 %d 卷　%d 张　卷内利用率 %s　用布 %.0f mm（卷长上限 %.0f mm）" % (
                 roll.index, len(roll.placements), _fmt_util(roll.utilization_used),
                 roll.used_length_cm * 10.0, roll.max_length_cm * 10.0)
+            if self.layout_result.page_mode:
+                header = "第 %d 页　%d 张　页面利用率 %s　实际用布利用率 %s　页面长度 %.0f mm" % (
+                    roll.index, len(roll.placements), _fmt_util(roll.utilization_full),
+                    _fmt_util(roll.utilization_used), roll.max_length_cm * 10)
             p.drawText(QRectF(x0, y, max(roll_w + gutter, 600), self.HEADER_H - 6),
                        Qt.AlignLeft | Qt.AlignVCenter, header)
 
@@ -563,7 +583,7 @@ class PreviewCanvas(QWidget):
             p.setFont(font_small)
             step = 100.0
             t = 0.0
-            while t <= roll.max_length_cm + 0.01:
+            while t <= roll.used_length_cm + 0.01:
                 py = top + t * self.scale
                 tick = 7 if (int(t) % 500 != 0) else 12
                 p.setPen(QPen(QColor("#b3bcc9"), 1))
@@ -800,6 +820,35 @@ class MainWindow(QMainWindow):
         row2.addWidget(self.btn_export_rest)
         row2.addWidget(self.btn_new)
         root.addLayout(row2)
+        page_row = QHBoxLayout()
+        self.chk_pages = QCheckBox("多页模式")
+        self.chk_pages.setToolTip("把当前一卷划分为多个长度可分别设置的页面")
+        self.edit_pages = QLineEdit()
+        self.edit_pages.setPlaceholderText("页长（毫米）：单值重复，多值用逗号分隔；余长自动成页")
+        self.edit_pages.setEnabled(False)
+        self.chk_pages.toggled.connect(self.edit_pages.setEnabled)
+        self.chk_pages.toggled.connect(lambda checked: self.chk_single.setEnabled(not checked))
+        page_row.addWidget(self.chk_pages)
+        page_row.addWidget(QLabel("各页长度"))
+        page_row.addWidget(self.edit_pages)
+        self.lbl_pages = QLabel("")
+        page_row.addWidget(self.lbl_pages)
+        def update_page_summary(*_):
+            if not self.chk_pages.isChecked():
+                self.lbl_pages.setText("")
+                return
+            try:
+                raw = self.edit_pages.text().strip().replace("，", ",")
+                sizes = [float(v.strip()) / 10.0 for v in raw.split(",")] if raw else []
+                pages = page_lengths(self.spin_length.value() / 10.0, sizes)
+                preview = "、".join("%.0f" % (x * 10) for x in pages[:6])
+                self.lbl_pages.setText("%d 页：%s%s mm" % (len(pages), preview, "…" if len(pages) > 6 else ""))
+            except (ValueError, OverflowError):
+                self.lbl_pages.setText("页面长度无效")
+        self.chk_pages.toggled.connect(update_page_summary)
+        self.edit_pages.textChanged.connect(update_page_summary)
+        self.spin_length.valueChanged.connect(update_page_summary)
+        root.addLayout(page_row)
 
         # 主体
         splitter = QSplitter(Qt.Horizontal)
@@ -838,6 +887,7 @@ class MainWindow(QMainWindow):
         self.lbl_zoom.setMinimumWidth(72)
         zoom_row.addWidget(self.lbl_zoom)
         self.btn_fit = QPushButton("适应窗口")
+        self.btn_fit.setToolTip("按实际用布长度适应视图（卷尾未用空白不计入）")
         self.btn_fit.clicked.connect(self._fit_preview)
         zoom_row.addWidget(self.btn_fit)
         self.btn_detail = QPushButton("排版明细…")
@@ -1072,6 +1122,15 @@ class MainWindow(QMainWindow):
         width = float(self.combo_width.currentText().split()[0]) / 10.0
         length = self.spin_length.value() / 10.0
         gap = self.spin_gap.value() / 10.0
+        page_sizes = None
+        if self.chk_pages.isChecked():
+            try:
+                raw = self.edit_pages.text().strip().replace("，", ",")
+                page_sizes = [float(v.strip()) / 10.0 for v in raw.split(",")] if raw else []
+                page_lengths(length, page_sizes)
+            except (ValueError, OverflowError):
+                QMessageBox.warning(self, "页面长度无效", "请填写以逗号分隔的正数（毫米），总和不能超过卷长，页面数不超过 1000。")
+                return
         budget_text = self.combo_budget.currentText()
         continuous = budget_text == "自动搜索"
         budget = 0.0 if budget_text == "关闭" else (3.0 if continuous else float(budget_text.split()[0]))
@@ -1080,7 +1139,7 @@ class MainWindow(QMainWindow):
         self.progress.setVisible(True)
         self.progress.setRange(0, 0)
         self.layout_worker = LayoutWorker(self.scan_result, width, length, gap, budget,
-                                          single_roll=self.chk_single.isChecked(), continuous=continuous)
+                                          single_roll=self.chk_single.isChecked(), continuous=continuous, page_sizes=page_sizes)
         self.btn_stop_layout.setVisible(continuous)
         self.btn_stop_layout.setEnabled(True)
         self.layout_worker.progress.connect(self.lbl_status.setText)
@@ -1105,10 +1164,14 @@ class MainWindow(QMainWindow):
         self.btn_export.setEnabled(True)
         self.btn_export_rest.setEnabled(bool(layout.unplaced))
         self.btn_detail.setEnabled(True)
-        self.btn_fill.setEnabled(bool(layout.rolls) and layout.overall_utilization < 0.95)
+        self.btn_fill.setEnabled(not layout.page_mode and bool(layout.rolls) and layout.overall_utilization < 0.95)
         self.report_view.setHtml(build_report_html(layout, self.scan_result))
         total_util = layout.overall_utilization * 100
-        if layout.single_roll:
+        if layout.page_mode:
+            page_util = layout.packed_area_cm2 / max(1.0, layout.roll_width_cm * layout.roll_length_cm)
+            self.lbl_layout_stat.setText("共 %d 页　整卷利用率 %.1f%%　未排 %d 张　%.1f 秒　试排 %d 种" % (
+                len(layout.rolls), page_util * 100, len(layout.unplaced), layout.elapsed_sec, layout.search_trials))
+        elif layout.single_roll:
             self.lbl_layout_stat.setText(
                 "单卷模式　本卷 %d 张　用布 %.0f mm　利用率 %.1f%%　未排 %d 张　%.1f 秒"
                 % (layout.packed_count, layout.total_used_length_cm * 10.0,
@@ -1122,6 +1185,9 @@ class MainWindow(QMainWindow):
                                 % (layout.packed_count, len(layout.unplaced)))
         self._update_info_after_layout(layout)
         self._post_layout_checks(layout)
+        # 排版完成后自动按「实际用布长度」适应视图（不等整卷 30m），
+        # 避免卷尾空白让用户误以为利用率低；延迟到布局刷新后再缩放。
+        QTimer.singleShot(0, self._fit_preview)
 
     def _update_info_after_layout(self, layout: LayoutResult):
         bound = ""
@@ -1131,6 +1197,10 @@ class MainWindow(QMainWindow):
             bound = ("　<b>卷内空档：</b>%.2f㎡（%.1f%%）　<b>卷尾剩余：</b>%.0f mm"
                      % (layout.interior_free_area_cm2 / 10000.0, interior_ratio * 100,
                         layout.tail_length_cm * 10.0))
+        if layout.page_mode:
+            util = layout.packed_area_cm2 / max(1.0, layout.roll_width_cm * layout.roll_length_cm)
+            self.info_label.setText("%s　<b>页数：</b>%d　<b>已排：</b>%d 张　<b>未排：</b>%d 张　<b>整卷页面利用率：</b>%s" % (self._info_text(self.scan_result), len(layout.rolls), layout.packed_count, len(layout.unplaced), _fmt_util(util)))
+            return
         self.info_label.setText(
             "%s　<span style='color:#2563eb'><b>卷数：</b>%d</span>　"
             "<b>已排：</b>%d 张　<b>未排：</b>%d 张　<b>综合利用率：</b>%s%s"
@@ -1254,6 +1324,7 @@ class MainWindow(QMainWindow):
             out_base = out_base.with_suffix(".tif")
         stem = out_base.with_suffix("")
         existing = list(stem.parent.glob(stem.name + "_卷*段.tif"))
+        existing += list(stem.parent.glob(stem.name + "_第*页-第*段.tif"))
         if out_base.exists() or existing:
             ret = QMessageBox.question(
                 self, "确认覆盖",
@@ -1357,7 +1428,7 @@ class MainWindow(QMainWindow):
         self.btn_choose.setEnabled(not busy)
         self.btn_choose_files.setEnabled(not busy)
         self.btn_import_rest.setEnabled(not busy)
-        self.btn_fill.setEnabled(not busy and self.layout_result is not None and bool(self.layout_result.rolls) and self.layout_result.overall_utilization < 0.95)
+        self.btn_fill.setEnabled(not busy and self.layout_result is not None and not self.layout_result.page_mode and bool(self.layout_result.rolls) and self.layout_result.overall_utilization < 0.95)
         self.btn_start.setEnabled(not busy)
         self.btn_export.setEnabled((not busy) and self.layout_result is not None)
         self.btn_export_rest.setEnabled(
@@ -1367,7 +1438,9 @@ class MainWindow(QMainWindow):
         self.combo_width.setEnabled(not busy)
         self.spin_length.setEnabled(not busy)
         self.spin_gap.setEnabled(not busy)
-        self.chk_single.setEnabled(not busy)
+        self.chk_single.setEnabled(not busy and not self.chk_pages.isChecked())
+        self.chk_pages.setEnabled(not busy)
+        self.edit_pages.setEnabled(not busy and self.chk_pages.isChecked())
         self.combo_budget.setEnabled(not busy)
         self.combo_comp.setEnabled(not busy)
         if status:
@@ -1391,6 +1464,9 @@ class MainWindow(QMainWindow):
         vp = self.scroll.viewport()
         self.canvas.set_scale(self.canvas.fit_scale(max(400, vp.width() - 24),
                                                    max(300, vp.height() - 24)))
+        # 自动跳到卷首，让视图正好只显示实际用布的那一段
+        self.scroll.verticalScrollBar().setValue(0)
+        self.scroll.horizontalScrollBar().setValue(0)
 
     def show_detail(self):
         if self.layout_result is None:

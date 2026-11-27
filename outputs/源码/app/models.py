@@ -203,6 +203,7 @@ class LayoutResult:
     geom_bound_length_cm: float = 0.0
     search_trials: int = 0
     single_roll: bool = False      # 单卷模式：只排当前这一卷，其余进入未排清单
+    page_mode: bool = False
     filler_indices: List[int] = field(default_factory=list)
     original_utilization: Optional[float] = None
 
@@ -232,6 +233,105 @@ class LayoutResult:
         if len(self.rolls) != 1 or self.geom_bound_length_cm <= 0:
             return None
         return min(1.0, self.area_bound_length_cm / self.geom_bound_length_cm)
+
+    @property
+    def effective_width_cm(self) -> float:
+        """本卷按高度平均的排布宽度（cm）。
+
+        逐 1cm 高度切片取该高度上最右侧图块的边界，按高度平均，
+        反映整卷实际用到的宽度水平；比「纯面积 100%」更贴近实际。
+        """
+        if not self.rolls or self.roll_width_cm <= 0:
+            return 0.0
+        W = self.roll_width_cm
+        acc = 0.0
+        total_h = 0.0
+        for r in self.rolls:
+            H = r.used_length_cm
+            if H <= 0:
+                continue
+            placements = r.placements
+            y = 0.0
+            step = 1.0
+            acc_r = 0.0
+            while y < H:
+                ym = y + step / 2.0
+                right = max((p.x_cm + p.w_cm for p in placements
+                             if p.y_cm <= ym < p.y_cm + p.h_cm), default=0.0)
+                acc_r += min(W, right) * min(step, H - y)
+                y += step
+            acc += acc_r
+            total_h += H
+        return (acc / total_h) if total_h > 0 else 0.0
+
+    @property
+    def max_fillable_hole_cm(self) -> float:
+        """卷内空档中「最宽可容纳图稿」的短边尺寸（cm）。
+
+        取各空档矩形短边的最大值；小于本批最窄图时，说明这些空档
+        任何一张图都放不进，不是排法没优化。
+        """
+        best = 0.0
+        for r in self.rolls:
+            for (_x, _y, w, h) in r.interior_free_rects_cm:
+                best = max(best, min(w, h))
+        return best
+
+    @property
+    def largest_hole_cm(self) -> tuple:
+        """面积最大的卷内空档 (w, h)（cm）。"""
+        best = (0.0, 0.0)
+        best_area = 0.0
+        for r in self.rolls:
+            for (_x, _y, w, h) in r.interior_free_rects_cm:
+                if w * h > best_area:
+                    best_area = w * h
+                    best = (w, h)
+        return best
+
+    @property
+    def fillable_hole_area_cm2(self) -> float:
+        """真正能放进本批图稿的空档面积（cm²）。
+
+        同时检查空档的宽和高能否容纳某张图的某个朝向，
+        只按最窄边判断会高估可回填面积。
+        """
+        sizes = set()
+        for r in self.rolls:
+            for p in r.placements:
+                a, b = round(p.item.actual_w_cm, 1), round(p.item.actual_h_cm, 1)
+                sizes.add((a, b))
+                sizes.add((b, a))
+        if not sizes:
+            return 0.0
+        total = 0.0
+        for r in self.rolls:
+            for (_x, _y, w, h) in r.interior_free_rects_cm:
+                if any(sw <= w + 1e-6 and sh <= h + 1e-6 for sw, sh in sizes):
+                    total += w * h
+        return total
+
+    @property
+    def hole_area_cm2(self) -> float:
+        return sum(w * h for r in self.rolls for (_x, _y, w, h) in r.interior_free_rects_cm)
+
+
+    @property
+    def min_artwork_side_cm(self) -> float:
+        """本批已排图稿的最窄边（cm）。"""
+        Sides = [min(p.w_cm, p.h_cm) for r in self.rolls for p in r.placements]
+        return min(Sides) if Sides else 0.0
+
+    @property
+    def reachable_utilization(self) -> Optional[float]:
+        """参考有效宽度占比 = 有效排布宽度 ÷ 卷宽（仅为参考，非可达值）。"""
+        if not self.rolls or self.roll_width_cm <= 0:
+            return None
+        eff = self.effective_width_cm
+        if eff <= 0:
+            return None
+        # 上限不应低于当前实际利用率（个别布局的右边条分布较碎时取实际值）
+        return min(1.0, max(self.overall_utilization, eff / self.roll_width_cm))
 
     @property
     def overall_utilization(self) -> float:

@@ -213,7 +213,8 @@ def export_layout(layout: LayoutResult, out_base: Path,
     for roll in layout.rolls:
         if not roll.placements:
             continue
-        used_rows = _roll_used_rows(roll)
+        used_rows = (int(round(roll.max_length_cm * PX_PER_CM))
+                     if layout.page_mode else _roll_used_rows(roll))
         segs = _plan_segments(roll, used_rows, max_rows)
         plans.append((roll, segs, used_rows))
         total_rows += used_rows
@@ -236,7 +237,9 @@ def export_layout(layout: LayoutResult, out_base: Path,
 
     for roll, segs, used_rows in plans:
         for si, (s0, s1, cut_through) in enumerate(segs, start=1):
-            if total_segments == 1:
+            if layout.page_mode:
+                path = out_base.with_name("%s_第%d页-第%d段.tif" % (out_base.name, roll.index, si))
+            elif total_segments == 1:
                 path = out_base.with_name(out_base.name + ".tif")
             else:
                 path = out_base.with_name(
