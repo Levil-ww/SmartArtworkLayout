@@ -1,14 +1,22 @@
-﻿# Build a portable Windows app folder: ..\程序\AutoLayoutTool.exe (+ _internal)
-# Usage: powershell -ExecutionPolicy Bypass -File .\build_exe.ps1
+﻿# Build a portable app under 程序版本/01-最新版本.
+# Usage: powershell -ExecutionPolicy Bypass -File .\build_exe.ps1 -VersionName NAME
+param([string]$VersionName = (Get-Date -Format "yyyyMMdd-HHmmss"))
 $ErrorActionPreference = "Stop"
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $here
+if ($VersionName -notmatch '^[\p{L}\p{N}_-]+$') { throw "Invalid version name" }
+$root = Split-Path -Parent (Split-Path -Parent $here)
+$target = Join-Path (Split-Path -Parent $here) "程序版本\01-最新版本\程序-$VersionName"
+$build = Join-Path $root "work\build-$VersionName"
+if ((Test-Path -LiteralPath $target) -or (Test-Path -LiteralPath $build)) { throw "Version or build directory exists" }
+New-Item -ItemType Directory -Force -Path $build | Out-Null
 
 python -m pip install -r requirements.txt
 $ortoolsLibs = python -c "import os,ortools; print(os.path.join(os.path.dirname(ortools.__file__), '.libs', '*.dll'))"
 if ($LASTEXITCODE -ne 0 -or -not $ortoolsLibs) { throw "Cannot locate OR-Tools native libraries" }
 python -m PyInstaller --noconfirm --clean --windowed `
   --name "AutoLayoutTool" `
+  --distpath "$target" --workpath "$build\work" --specpath "$build" `
   --collect-submodules imagecodecs `
   --add-binary "$ortoolsLibs;ortools/.libs" `
   --runtime-hook "preload_ortools_hook.py" `
@@ -18,7 +26,4 @@ python -m PyInstaller --noconfirm --clean --windowed `
   main.py
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller build failed" }
 
-$target = Join-Path (Split-Path -Parent $here) "程序"
-New-Item -ItemType Directory -Force -Path $target | Out-Null
-Copy-Item "dist\AutoLayoutTool\*" $target -Recurse -Force
-Write-Host "Built: $target\AutoLayoutTool.exe"
+Write-Host "Built: $target\AutoLayoutTool\AutoLayoutTool.exe"
