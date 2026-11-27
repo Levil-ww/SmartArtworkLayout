@@ -759,6 +759,44 @@ def _exchange_remaining(roll: _PackResult, remaining: List[_ItemRect],
     return best
 
 
+def _exchange_neighborhood(roll: _PackResult, remaining: List[_ItemRect],
+                           W: int, L: int, gap: int, budget_sec: float) -> _PackResult:
+    """拆出相邻图稿，与未排图一起试排；只接受面积或张数的提升。"""
+    deadline = time.monotonic() + max(0.0, budget_sec)
+    best = roll
+    while time.monotonic() < deadline:
+        placed_ids = {id(p.item) for p in best.placements}
+        missing = [r for r in remaining if id(r.item) not in placed_ids]
+        if not missing:
+            break
+        improved = False
+        for anchor in sorted(best.placements, key=lambda p: p.w * p.h):
+            neighbors = sorted((p for p in best.placements if p is not anchor),
+                               key=lambda p: abs((p.y + p.h / 2) - (anchor.y + anchor.h / 2)))
+            for count in (2, 3, 4):
+                if time.monotonic() >= deadline or len(neighbors) < count - 1:
+                    break
+                removed = [anchor] + neighbors[:count - 1]
+                ids = {id(p) for p in removed}
+                fixed = [p for p in best.placements if id(p) not in ids]
+                pool = missing + [_ItemRect(p.item, cm_to_units(p.item.actual_w_cm),
+                                            cm_to_units(p.item.actual_h_cm)) for p in removed]
+                if fixed:
+                    trial = _fill_remaining(_PackResult(fixed, [], [], best.used_height), pool, W, L, gap)
+                else:
+                    trial = _pack_once(W, best.used_height, gap,
+                                       sorted(pool, key=lambda r: -(r.w * r.h)), "bssf")
+                if (trial.packed_area, len(trial.placements)) > (best.packed_area, len(best.placements)):
+                    best = trial
+                    improved = True
+                    break
+            if improved or time.monotonic() >= deadline:
+                break
+        if not improved:
+            break
+    return best
+
+
 def _pack_lanes_once(order: List[_ItemRect], W: int, L: int, gap: int,
                      lanes: Sequence[int]) -> Optional[_PackResult]:
     lane_x: List[int] = []
@@ -2038,11 +2076,11 @@ def _improve_shift_right(roll: _PackResult, W: int, L: int, gap: int,
                 # 没有邻居要一起重排，单 blocker 右移不会产生新空间
                 continue
 
-            removed_ids = {id(p) for p in neighbors} | {id(blocker)}
+            removed_ids = {id(p) for p in neighbors}
             removed_rects = [
                 _ItemRect(p.item, cm_to_units(p.item.actual_w_cm),
                           cm_to_units(p.item.actual_h_cm))
-                for p in neighbors + [blocker]
+                for p in neighbors
             ]
             shifted_x_map = {id(blocker): new_x}
 
@@ -2216,6 +2254,8 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
             if budget_sec > 0:
                 packed = _exchange_remaining(packed, remaining_rects, W, L, gap,
                                              min(3.0, budget_sec * 0.4))
+                packed = _exchange_neighborhood(packed, remaining_rects, W, L, gap,
+                                                min(3.0, budget_sec * 0.4))
         placements = [
             Placement(
                 item=p.item,
