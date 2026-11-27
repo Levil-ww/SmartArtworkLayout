@@ -1,8 +1,8 @@
-# 项目协作指南（草稿）
+﻿# 项目协作指南（草稿）
 
 ## 目录结构
 - `outputs/源码/`：Python 程序入口、依赖和打包脚本；`app/` 为程序模块。
-- `outputs/程序/`：打包后的程序目录；`outputs/源码/build/` 和 `dist/` 为构建相关目录。
+- `outputs/程序版本/`：分类保存的打包程序目录；新版本放入 `01-最新版本/`，保留各版本完整运行目录，不覆盖现有版本，并更新 `版本目录说明.md`。`outputs/源码/build/` 和 `dist/` 为构建相关目录。
 - `work/`：测试、诊断和基准脚本，以及测试数据和输出。
 - `outputs/使用说明.md`：使用说明。项目级 `README` 和 `package.json` 未发现。
 
@@ -10,7 +10,7 @@
 在 `outputs/源码/` 下：
 - 安装依赖：`python -m pip install -r requirements.txt`
 - 启动：`python main.py`，或在 Windows 中运行 `run.bat`。
-- Windows 打包：`powershell -ExecutionPolicy Bypass -File .\build_exe.ps1`。脚本使用 PyInstaller，其安装方式和版本待确认；脚本会覆盖复制到 `outputs/程序/`。
+- Windows 打包：`powershell -ExecutionPolicy Bypass -File .\build_exe.ps1`。脚本使用 PyInstaller；默认按时间生成独立版本目录，也可通过 `-VersionName` 指定名称，目标已存在时停止。
 
 ## 测试命令
 - 在 `outputs/源码/` 下执行 `python main.py --selftest`：入口内置自检，涉及命名解析、TIFF 读写和界面创建。
