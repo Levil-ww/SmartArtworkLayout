@@ -6,14 +6,14 @@ hiddenimports += collect_submodules('imagecodecs')
 
 
 a = Analysis(
-    ['F:/AutoLayoutOffline/auto-layout-tool/outputs/源码/main.py'],
+    ['main.py'],
     pathex=[],
-    binaries=[],
+    binaries=[('F:/AutoLayoutOffline/auto-layout-tool/outputs/源码/.venv/Lib/site-packages/ortools/.libs/*.dll', 'ortools/.libs')],
     datas=[],
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
-    runtime_hooks=[],
+    runtime_hooks=['preload_ortools_hook.py'],
     excludes=['tkinter', 'matplotlib', 'pytest'],
     noarchive=False,
     optimize=0,
