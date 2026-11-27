@@ -14,6 +14,28 @@ import app.ui as ui
 
 
 class AnytimeUiTests(unittest.TestCase):
+    def test_automatic_completion_enables_export(self):
+        app = QApplication.instance() or QApplication([])
+        item = ImageItem(1, Path('x.jpg'), 'x.jpg', 1, 1, 150, 150, 'RGB', 60, 60)
+        scan = ScanResult(Path('.'), [item], None, '')
+        layout = build_layout(scan, 144, 3000, .3, budget_sec=0, single_roll=True)
+        original = ui.search_until_stopped
+        def fake_search(scan, width, length, gap, single, stop, **kw):
+            kw['on_best'](layout)
+            return layout
+        ui.search_until_stopped = fake_search
+        window = ui.MainWindow()
+        try:
+            window.scan_result = scan
+            window.start_layout()
+            self.assertTrue(window.layout_worker.wait(3000))
+            app.processEvents()
+            self.assertIs(window.layout_result, layout)
+            self.assertTrue(window.btn_export.isEnabled())
+        finally:
+            ui.search_until_stopped = original
+            window.close()
+
     def test_preview_stop_and_result(self):
         app = QApplication.instance() or QApplication([])
         item = ImageItem(1, Path('x.jpg'), 'x.jpg', 1, 1, 150, 150, 'RGB', 60, 60)
@@ -28,7 +50,7 @@ class AnytimeUiTests(unittest.TestCase):
         window = ui.MainWindow()
         try:
             window.scan_result = scan
-            self.assertEqual(window.combo_budget.currentText(), '持续搜索')
+            self.assertEqual(window.combo_budget.currentText(), '自动搜索')
             window.start_layout()
             loop = QEventLoop()
             def poll():

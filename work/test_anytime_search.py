@@ -20,6 +20,33 @@ class Result:
 
 
 class AnytimeTests(unittest.TestCase):
+    def test_stops_automatically_after_stagnation_and_keeps_best(self):
+        calls, messages = [], []
+        def build(*args, **kwargs):
+            calls.append(1)
+            return Result(20 if len(calls) == 2 else 10, 1, 10, [], [1])
+        result = search_until_stopped(ScanResult(Path('.'), [1], None, ''),
+                                      144, 3000, .3, True, threading.Event(),
+                                      build=build, on_progress=messages.append,
+                                      stagnant_rounds=3, max_search_sec=120)
+        self.assertEqual(len(calls), 5)
+        self.assertEqual(result.packed_area_cm2, 20)
+        self.assertTrue(any('自动结束' in m for m in messages))
+
+    def test_time_limit_checked_after_current_round(self):
+        clock = [0]
+        calls = []
+        def build(*args, **kwargs):
+            calls.append(1)
+            clock[0] += 15
+            return Result(10, 1, 10, [], [1])
+        result = search_until_stopped(ScanResult(Path('.'), [1], None, ''),
+                                      144, 3000, .3, True, threading.Event(),
+                                      build=build, stagnant_rounds=5,
+                                      max_search_sec=20, clock=lambda: clock[0])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(result.elapsed_sec, 30)
+
     def test_keeps_best_and_runs_until_stop(self):
         stop = threading.Event()
         seen, previews = [], []

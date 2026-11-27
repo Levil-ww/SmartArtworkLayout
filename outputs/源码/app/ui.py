@@ -759,10 +759,10 @@ class MainWindow(QMainWindow):
         row2.addWidget(self.spin_gap)
         row2.addWidget(QLabel("搜索预算"))
         self.combo_budget = QComboBox()
-        self.combo_budget.addItems(["持续搜索", "关闭", "3 秒", "5 秒", "10 秒", "20 秒", "60 秒"])
-        self.combo_budget.setCurrentText("持续搜索")
+        self.combo_budget.addItems(["自动搜索", "关闭", "3 秒", "5 秒", "10 秒", "20 秒", "60 秒"])
+        self.combo_budget.setCurrentText("自动搜索")
         self.combo_budget.setFixedWidth(90)
-        self.combo_budget.setToolTip("持续搜索会不断尝试新方案；点击停止后完成当前轮并保留最优结果。其他选项的实际耗时可能超过所选时间。")
+        self.combo_budget.setToolTip("自动搜索会反复试排；连续 4 轮未改进或搜索达到 120 秒后，完成当前轮并自动采用最佳方案。也可提前停止。")
         row2.addWidget(self.combo_budget)
         self.chk_single = QCheckBox("单卷模式")
         self.chk_single.setChecked(True)
@@ -1074,7 +1074,7 @@ class MainWindow(QMainWindow):
         length = self.spin_length.value() / 10.0
         gap = self.spin_gap.value() / 10.0
         budget_text = self.combo_budget.currentText()
-        continuous = budget_text == "持续搜索"
+        continuous = budget_text == "自动搜索"
         budget = 0.0 if budget_text == "关闭" else (3.0 if continuous else float(budget_text.split()[0]))
 
         self._set_busy(True, "正在排版…")
@@ -1101,7 +1101,7 @@ class MainWindow(QMainWindow):
         self.canvas.set_layout(layout)
         self.report_view.setHtml(build_report_html(layout, self.scan_result))
         self._update_info_after_layout(layout)
-        self.lbl_layout_stat.setText('持续搜索　当前最优：%d 张　用布 %.0f mm　利用率 %.1f%%　未排 %d 张'
+        self.lbl_layout_stat.setText('自动搜索　当前最优：%d 张　用布 %.0f mm　利用率 %.1f%%　未排 %d 张'
                                      % (layout.packed_count, layout.total_used_length_cm * 10,
                                         layout.overall_utilization * 100, len(layout.unplaced)))
 
