@@ -936,7 +936,7 @@ class MainWindow(QMainWindow):
         left_layout.setSpacing(6)
 
         list_head = QHBoxLayout()
-        list_head.setContentsMargins(0, 0, 0, 0)
+        list_head.setContentsMargins(0, 0, 8, 0)
         list_title = QLabel("图稿清单")
         list_title.setObjectName("sectionLabel")
         list_head.addWidget(list_title)
@@ -948,18 +948,19 @@ class MainWindow(QMainWindow):
 
         self.art_table = QTableWidget(0, 5)
         self.art_table.setHorizontalHeaderLabels(
-            ["编号", "文件名", "实际尺寸(mm)", "命名规格", "状态"])
+            ["编号", "文件名", "尺寸(mm)", "命名规格", "状态"])
         self.art_table.verticalHeader().setVisible(False)
         self.art_table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.art_table.setSelectionBehavior(QTableWidget.SelectRows)
         self.art_table.setWordWrap(False)
         self.art_table.setAlternatingRowColors(True)
-        self.art_table.setShowGrid(False)
+        self.art_table.setShowGrid(True)
         header = self.art_table.horizontalHeader()
         header.setSectionResizeMode(1, QHeaderView.Stretch)
+        header.setMinimumHeight(28)
         self.art_table.setColumnWidth(0, 38)
-        self.art_table.setColumnWidth(2, 94)
-        self.art_table.setColumnWidth(3, 72)
+        self.art_table.setColumnWidth(2, 110)
+        self.art_table.setColumnWidth(3, 66)
         self.art_table.setColumnWidth(4, 52)
         left_layout.addWidget(self.art_table, 1)
         left.setMinimumWidth(300)
@@ -1089,11 +1090,11 @@ class MainWindow(QMainWindow):
         QLabel#sectionLabel { color:#263244; font-weight:bold; font-size:10pt; }
         QLabel#listSummaryLabel { color:#5b6676; }
         QTableWidget { background:#ffffff; border:1px solid #e0e5ec; border-radius:6px;
-                       gridline-color:#eef1f5; alternate-background-color:#f7f9fc;
+                       gridline-color:#edf1f6; alternate-background-color:#f7f9fc;
                        selection-background-color:#dbe8fb; selection-color:#1f2b3d; }
-        QTableWidget::item { padding:2px 6px; }
+        QTableWidget::item { padding:3px 6px; }
         QHeaderView::section { background:#f2f4f7; color:#4a5566; border:none;
-                               border-bottom:1px solid #d6dce5; padding:4px 6px; font-weight:bold; }
+                               border-bottom:1px solid #dfe4ec; padding:5px 6px; font-weight:bold; }
         QTextBrowser { background:#ffffff; border:1px solid #e0e5ec; border-radius:6px; padding:6px 8px; }
         QFrame#previewCard { background:#ffffff; border:1px solid #e0e5ec; border-radius:6px; }
         QLineEdit { background:#ffffff; border:1px solid #cfd6e0; border-radius:4px; padding:5px 8px; }
