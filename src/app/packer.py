@@ -1923,6 +1923,103 @@ def _improve_long_small(roll: _PackResult, W: int, L: int, gap: int,
     return best
 
 
+def _is_long_strip(w: int, h: int, W: int) -> bool:
+    mx, mn = max(w, h), min(w, h)
+    return mn > 0 and mx >= 2 * mn and mx >= W * 0.65
+
+
+def _improve_combine_long_gap(roll: _PackResult, W: int, L: int, gap: int,
+                              budget_sec: float,
+                              long_only: bool = True) -> _PackResult:
+    """把已放置的图挪到内部空档中（长条竖放 / 任意图旋转放入），压实后若用布
+    严格变短则保留。
+
+    与随机改良（interior/fill/long_small）互补：它们靠大量试排撞组合，低预算
+    （如多页模式每页预算被摊薄）下几乎撞不到；本步确定性地挑最大的内部空档，
+    把已放置他处的合适图挪进去，若能让本卷用布变短则接受。
+
+    只接受用布严格变短的改动：已放置图集合不变时，用布高度不变则总空白
+    （宽×高−已排面积）恒定，挪动空白不省布料，故不做等长挪动，避免无意义
+    地重排且绝不会让结果退化。不挪动未排图、不改变页/卷间的图稿分配，因此
+    不会影响后续页或后续填充。
+
+    参数 long_only：True 只考虑长条（改良链，专做方块旁塞长条）；False 考虑
+    任何已放置图（收尾抛光，捕捉更多缩短机会）。
+    """
+    if budget_sec <= 0 or len(roll.placements) < 2:
+        return roll
+    deadline = time.monotonic() + budget_sec
+    best = roll
+    current = list(roll.placements)
+    best_h = max((q.y + q.h for q in current), default=0)
+
+    def legal(ps: List[_Packed]) -> Optional[int]:
+        h = max((q.y + q.h for q in ps), default=0)
+        if h > L:
+            return None
+        for i, a in enumerate(ps):
+            if a.x < 0 or a.y < 0 or a.x + a.w > W:
+                return None
+            for b in ps[i + 1:]:
+                if not (a.x + a.w + gap <= b.x or b.x + b.w + gap <= a.x or
+                        a.y + a.h + gap <= b.y or b.y + b.h + gap <= a.y):
+                    return None
+        return h
+
+    def is_right_margin(fx: int, fw: int) -> bool:
+        return (units_to_cm(fx) + units_to_cm(fw) >= units_to_cm(W) - 0.5
+                and units_to_cm(fw) < 6)
+
+    stale = 0
+    while time.monotonic() < deadline and stale < 10:
+        h_cur = max((q.y + q.h for q in current), default=0)
+        if h_cur <= 0:
+            break
+        free = _free_from_placed(current, W, h_cur, gap)
+        gaps = [f for f in free
+                if (units_to_cm(f[2]) * units_to_cm(f[3]) >= 500
+                    and units_to_cm(f[2]) >= 15 and units_to_cm(f[3]) >= 15
+                    and not is_right_margin(f[0], f[2]))]
+        gaps.sort(key=lambda f: -(f[2] * f[3]))
+        if not gaps:
+            break
+        improved = False
+        for gx, gy, gw, gh in gaps[:12]:
+            if time.monotonic() >= deadline:
+                break
+            cands = []
+            for q in current:
+                if long_only and not _is_long_strip(q.w, q.h, W):
+                    continue
+                for w, h, rot in ((q.w, q.h, False), (q.h, q.w, True)):
+                    zw, zh, xo, yo = _zone_for(w, h, W, L, gap)
+                    if zw <= gw and zh <= gh:
+                        cands.append((-(w * h), q, w, h, rot, zw, zh, xo, yo))
+                        break
+            cands.sort()
+            for _, obj, w, h, rot, zw, zh, xo, yo in cands[:8]:
+                trial = [q for q in current if q is not obj]
+                trial.append(_Packed(obj.item, int(round(gx + xo)),
+                                     int(round(gy + yo)), w, h, rot))
+                trial = _compact(trial, W, L, gap)
+                nh = legal(trial)
+                if nh is None or nh >= best_h:  # 只接受严格变短，绝不退化
+                    continue
+                current = trial
+                best_h = nh
+                improved = True
+                break
+            if improved:
+                break
+        if improved:
+            best = _PackResult(current, _free_from_placed(current, W, L, gap),
+                               list(roll.unplaced), best_h)
+            stale = 0
+        else:
+            stale += 1
+    return best
+
+
 def _improve_shift_right(roll: _PackResult, W: int, L: int, gap: int,
                          budget_sec: float) -> _PackResult:
     """右移长图腾出空档；把周围相关图一起撤出来重排，反复迭代直到无改进。
@@ -2238,6 +2335,8 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
             packed = _improve_interior(packed, W, L, gap, phase_budget)
             packed = _improve_fill(packed, W, L, gap, phase_budget)
             packed = _improve_long_small(packed, W, L, gap, min(10.0, budget_sec * 0.5))
+            packed = _improve_combine_long_gap(packed, W, L, gap,
+                                               min(1.5, max(0.15, budget_sec * 0.2)))
             if budget_sec >= 20 and 2 <= len(packed.placements) <= 60:
                 try:
                     from ortools.sat.python import cp_model as _constraint_solver  # noqa: F401
@@ -2256,6 +2355,11 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
                                              min(3.0, budget_sec * 0.4))
                 packed = _exchange_neighborhood(packed, remaining_rects, W, L, gap,
                                                 min(3.0, budget_sec * 0.4))
+            # 收尾抛光：此时卷内图稿集合已定，再用任意图确定性找一次能缩短用布的
+            # 挪空组合（只接受严格变短，绝不退化）。
+            packed = _improve_combine_long_gap(packed, W, L, gap,
+                                               min(1.0, budget_sec * 0.15),
+                                               long_only=False)
         placements = [
             Placement(
                 item=p.item,
