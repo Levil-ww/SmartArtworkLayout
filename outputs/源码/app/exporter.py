@@ -116,7 +116,7 @@ def _find_gap_cut(roll: RollLayout, lo: int, hi: int) -> Optional[int]:
     return None
 
 
-def _plan_segments(roll: RollLayout, used_rows: int, max_rows: int):
+def _plan_segments(roll: RollLayout, used_rows: int, max_rows: int, avoid_cut: bool = False):
     segs: List[Tuple[int, int, bool]] = []
     start = 0
     while start < used_rows:
@@ -128,12 +128,14 @@ def _plan_segments(roll: RollLayout, used_rows: int, max_rows: int):
         # 只在靠近上限的区域找空档，避免为了找空档把本段切得过短
         slack = int(min(GAP_SEARCH_SLACK_CM * PX_PER_CM, max_rows * 0.15))
         min_len = max(1, int(max_rows * 0.5))
-        lo = max(start + min_len, limit - slack)
+        lo = start if avoid_cut else max(start + min_len, limit - slack)
         cut = _find_gap_cut(roll, lo, limit)
         if cut is not None and cut > start:
             segs.append((start, cut, False))
             start = cut
         else:
+            if avoid_cut:
+                raise ValueError("文件大小限制内无法避开图稿分段，请缩短页长或调整排版。")
             segs.append((start, limit, True))
             start = limit
     return segs
@@ -211,11 +213,11 @@ def export_layout(layout: LayoutResult, out_base: Path,
     plans = []          # (roll, [(start,end,cut_through)], used_rows)
     total_rows = 0
     for roll in layout.rolls:
-        if not roll.placements:
+        if not roll.placements and not layout.page_mode:
             continue
         used_rows = (int(round(roll.max_length_cm * PX_PER_CM))
                      if layout.page_mode else _roll_used_rows(roll))
-        segs = _plan_segments(roll, used_rows, max_rows)
+        segs = _plan_segments(roll, used_rows, max_rows, avoid_cut=layout.page_mode)
         plans.append((roll, segs, used_rows))
         total_rows += used_rows
 

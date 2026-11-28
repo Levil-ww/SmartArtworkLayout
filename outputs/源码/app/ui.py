@@ -69,7 +69,7 @@ def _fmt_util(v: float) -> str:
     return "%.1f%%" % (v * 100)
 
 
-from .pages import build_pages, page_lengths
+from .pages import build_fixed_pages
 
 
 class LayoutWorker(QThread):
@@ -79,7 +79,7 @@ class LayoutWorker(QThread):
 
     def __init__(self, scan: ScanResult, width_cm: float, length_cm: float, gap_cm: float,
                  budget_sec: float = 3.0, single_roll: bool = False,
-                 continuous: bool = False, page_sizes=None):
+                 continuous: bool = False, page_mode: bool = False):
         super().__init__()
         self.scan = scan
         self.width_cm = width_cm
@@ -88,25 +88,22 @@ class LayoutWorker(QThread):
         self.budget_sec = budget_sec
         self.single_roll = single_roll
         self.continuous = continuous
-        self.page_sizes = page_sizes
+        self.page_mode = page_mode
         self.stop_event = threading.Event()
 
     def run(self):
         try:
-            if self.page_sizes is not None:
-                result = build_pages(self.scan, self.width_cm, self.length_cm, self.gap_cm,
-                                     self.page_sizes, budget_sec=150.0 if self.continuous else self.budget_sec,
-                                     progress=self.progress.emit, stop_event=self.stop_event)
-            elif self.continuous:
+            if self.continuous:
                 errors = []
                 result = search_until_stopped(
                     self.scan, self.width_cm, self.length_cm, self.gap_cm,
-                    self.single_roll, self.stop_event,
-                    on_progress=self.progress.emit, on_error=errors.append)
+                    False if self.page_mode else self.single_roll, self.stop_event,
+                    build=build_fixed_pages if self.page_mode else build_layout, on_progress=self.progress.emit, on_error=errors.append)
                 if errors:
                     result.warnings.append('后续搜索失败，已保留之前的最佳方案：' + errors[0])
             else:
-                result = build_layout(self.scan, self.width_cm, self.length_cm,
+                builder = build_fixed_pages if self.page_mode else build_layout
+                result = builder(self.scan, self.width_cm, self.length_cm,
                                       self.gap_cm, progress=self.progress.emit,
                                       budget_sec=self.budget_sec,
                                       single_roll=self.single_roll)
@@ -822,32 +819,11 @@ class MainWindow(QMainWindow):
         root.addLayout(row2)
         page_row = QHBoxLayout()
         self.chk_pages = QCheckBox("多页模式")
-        self.chk_pages.setToolTip("把当前一卷划分为多个长度可分别设置的页面")
-        self.edit_pages = QLineEdit()
-        self.edit_pages.setPlaceholderText("页长（毫米）：单值重复，多值用逗号分隔；余长自动成页")
-        self.edit_pages.setEnabled(False)
-        self.chk_pages.toggled.connect(self.edit_pages.setEnabled)
+        self.chk_pages.setToolTip("以卷长作为每页长度上限，自动逐页排入全部图稿")
         self.chk_pages.toggled.connect(lambda checked: self.chk_single.setEnabled(not checked))
         page_row.addWidget(self.chk_pages)
-        page_row.addWidget(QLabel("各页长度"))
-        page_row.addWidget(self.edit_pages)
-        self.lbl_pages = QLabel("")
-        page_row.addWidget(self.lbl_pages)
-        def update_page_summary(*_):
-            if not self.chk_pages.isChecked():
-                self.lbl_pages.setText("")
-                return
-            try:
-                raw = self.edit_pages.text().strip().replace("，", ",")
-                sizes = [float(v.strip()) / 10.0 for v in raw.split(",")] if raw else []
-                pages = page_lengths(self.spin_length.value() / 10.0, sizes)
-                preview = "、".join("%.0f" % (x * 10) for x in pages[:6])
-                self.lbl_pages.setText("%d 页：%s%s mm" % (len(pages), preview, "…" if len(pages) > 6 else ""))
-            except (ValueError, OverflowError):
-                self.lbl_pages.setText("页面长度无效")
-        self.chk_pages.toggled.connect(update_page_summary)
-        self.edit_pages.textChanged.connect(update_page_summary)
-        self.spin_length.valueChanged.connect(update_page_summary)
+        page_row.addWidget(QLabel("勾选后，卷长即每页长度；剩余图稿自动排入下一页"))
+        page_row.addStretch(1)
         root.addLayout(page_row)
 
         # 主体
@@ -1122,15 +1098,6 @@ class MainWindow(QMainWindow):
         width = float(self.combo_width.currentText().split()[0]) / 10.0
         length = self.spin_length.value() / 10.0
         gap = self.spin_gap.value() / 10.0
-        page_sizes = None
-        if self.chk_pages.isChecked():
-            try:
-                raw = self.edit_pages.text().strip().replace("，", ",")
-                page_sizes = [float(v.strip()) / 10.0 for v in raw.split(",")] if raw else []
-                page_lengths(length, page_sizes)
-            except (ValueError, OverflowError):
-                QMessageBox.warning(self, "页面长度无效", "请填写以逗号分隔的正数（毫米），总和不能超过卷长，页面数不超过 1000。")
-                return
         budget_text = self.combo_budget.currentText()
         continuous = budget_text == "自动搜索"
         budget = 0.0 if budget_text == "关闭" else (3.0 if continuous else float(budget_text.split()[0]))
@@ -1139,7 +1106,7 @@ class MainWindow(QMainWindow):
         self.progress.setVisible(True)
         self.progress.setRange(0, 0)
         self.layout_worker = LayoutWorker(self.scan_result, width, length, gap, budget,
-                                          single_roll=self.chk_single.isChecked(), continuous=continuous, page_sizes=page_sizes)
+                                          single_roll=self.chk_single.isChecked(), continuous=continuous, page_mode=self.chk_pages.isChecked())
         self.btn_stop_layout.setVisible(continuous)
         self.btn_stop_layout.setEnabled(True)
         self.layout_worker.progress.connect(self.lbl_status.setText)
@@ -1168,7 +1135,7 @@ class MainWindow(QMainWindow):
         self.report_view.setHtml(build_report_html(layout, self.scan_result))
         total_util = layout.overall_utilization * 100
         if layout.page_mode:
-            page_util = layout.packed_area_cm2 / max(1.0, layout.roll_width_cm * layout.roll_length_cm)
+            page_util = layout.packed_area_cm2 / max(1.0, layout.roll_width_cm * sum(r.max_length_cm for r in layout.rolls))
             self.lbl_layout_stat.setText("共 %d 页　整卷利用率 %.1f%%　未排 %d 张　%.1f 秒　试排 %d 种" % (
                 len(layout.rolls), page_util * 100, len(layout.unplaced), layout.elapsed_sec, layout.search_trials))
         elif layout.single_roll:
@@ -1198,7 +1165,7 @@ class MainWindow(QMainWindow):
                      % (layout.interior_free_area_cm2 / 10000.0, interior_ratio * 100,
                         layout.tail_length_cm * 10.0))
         if layout.page_mode:
-            util = layout.packed_area_cm2 / max(1.0, layout.roll_width_cm * layout.roll_length_cm)
+            util = layout.packed_area_cm2 / max(1.0, layout.roll_width_cm * sum(r.max_length_cm for r in layout.rolls))
             self.info_label.setText("%s　<b>页数：</b>%d　<b>已排：</b>%d 张　<b>未排：</b>%d 张　<b>整卷页面利用率：</b>%s" % (self._info_text(self.scan_result), len(layout.rolls), layout.packed_count, len(layout.unplaced), _fmt_util(util)))
             return
         self.info_label.setText(
@@ -1440,7 +1407,6 @@ class MainWindow(QMainWindow):
         self.spin_gap.setEnabled(not busy)
         self.chk_single.setEnabled(not busy and not self.chk_pages.isChecked())
         self.chk_pages.setEnabled(not busy)
-        self.edit_pages.setEnabled(not busy and self.chk_pages.isChecked())
         self.combo_budget.setEnabled(not busy)
         self.combo_comp.setEnabled(not busy)
         if status:

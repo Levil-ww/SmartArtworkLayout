@@ -67,7 +67,7 @@ def build_report_text(layout: LayoutResult, scan: Optional[ScanResult] = None,
     add("  已排除：  %d 张" % len(layout.excluded))
     add(("  页数：    %d 页" if layout.page_mode else "  卷数：    %d 卷") % len(layout.rolls))
     if layout.page_mode:
-        add("  整卷页面利用率：%s" % _fmt_util(layout.packed_area_cm2 / max(1.0, layout.roll_width_cm * layout.roll_length_cm)))
+        add("  整卷页面利用率：%s" % _fmt_util(layout.packed_area_cm2 / max(1.0, layout.roll_width_cm * sum(r.max_length_cm for r in layout.rolls))))
     add("  综合利用率（按实际用布）：%s" % _fmt_util(layout.overall_utilization))
     upper = layout.reachable_utilization
     if upper is not None:
@@ -232,7 +232,7 @@ def build_report_html(layout: LayoutResult, scan: Optional[ScanResult] = None,
     ]
     if layout.page_mode:
         summary_rows[3] = ("页数", "%d 页" % len(layout.rolls))
-        summary_rows.append(("整卷页面利用率", _fmt_util(layout.packed_area_cm2 / max(1.0, layout.roll_width_cm * layout.roll_length_cm))))
+        summary_rows.append(("整卷页面利用率", _fmt_util(layout.packed_area_cm2 / max(1.0, layout.roll_width_cm * sum(r.max_length_cm for r in layout.rolls)))))
     reach = layout.reachable_utilization
     if reach is not None:
         reach_text = "%s（有效排布宽度 %s / %s；占卷宽，仅为参考、非可达值）" % (

@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """一卷内不同长度页面的整卷候选搜索。"""
+import math
 from itertools import permutations
 import time
 
@@ -79,3 +80,80 @@ def build_pages(scan, width_cm, total_cm, gap_cm, lengths_cm, budget_sec=3.0, pr
                         excluded=excluded, suggestions=[], expected_count=scan.expected_count,
                         warnings=[], roll_width_cm=width_cm, roll_length_cm=total_cm, gap_cm=gap_cm,
                         elapsed_sec=time.monotonic() - start, search_trials=trials, page_mode=True)
+
+
+def paginate_layout(layout, lengths_cm):
+    """将已经排好的卷按上限切页，保留图稿相对位置并避开所有图稿。"""
+    from dataclasses import replace
+    if not lengths_cm or any(not math.isfinite(v) or v <= 0 for v in lengths_cm):
+        raise ValueError('请输入大于零的页面长度。')
+    if len(layout.rolls) != 1:
+        raise ValueError('分页需要一卷的排版结果。')
+    roll = layout.rolls[0]
+    end = cm_to_units(roll.used_length_cm)
+    intervals = [(cm_to_units(p.y_cm), cm_to_units(p.bottom_cm), p) for p in roll.placements]
+    lengths = [cm_to_units(v) for v in lengths_cm]
+    if any(v <= 0 for v in lengths):
+        raise ValueError('页面长度过小。')
+    pages = []
+    start = 0
+    while start < end:
+        length = lengths[min(len(pages), len(lengths)-1)]
+        limit = min(end, start + length)
+        if limit < end:
+            candidates = {limit}
+            candidates.update(a for a, b, _ in intervals if start < a <= limit)
+            candidates.update(b for a, b, _ in intervals if start < b <= limit)
+            feasible = [c for c in candidates if not any(a < c < b for a, b, _ in intervals)]
+            if not feasible:
+                raise ValueError('第 %d 页在指定长度内没有可避开图稿的分页位置，请增大页面长度。' % (len(pages) + 1))
+            limit = max(feasible)
+        page_items = [replace(p, y_cm=units_to_cm(a - start)) for a, b, p in intervals if a >= start and b <= limit]
+        page_len = units_to_cm(limit - start)
+        pages.append(RollLayout(len(pages)+1, roll.width_cm, page_len, page_items,
+                                _free_regions_cm(page_items, roll.width_cm, page_len), page_len))
+        if len(pages) > 1000:
+            raise ValueError('分页数量超过 1000，请增大页面长度。')
+        start = limit
+    return replace(layout, rolls=pages, page_mode=True, suggestions=[])
+
+
+def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec=3.0, single_roll=False):
+    """逐页排满并继续处理剩余图稿，页长作为每页容量。"""
+    from dataclasses import replace
+    from .packer import build_layout
+    if not math.isfinite(page_cm) or page_cm <= 0 or width_cm <= 0:
+        raise ValueError('卷宽和页长必须大于零。')
+    started = time.monotonic()
+    excluded = [i for i in scan.items if i.excluded]
+    pending = [i for i in scan.items if not i.excluded]
+    oversized = [i for i in pending if not ((i.actual_w_cm <= width_cm and i.actual_h_cm <= page_cm) or
+                                             (i.actual_h_cm <= width_cm and i.actual_w_cm <= page_cm))]
+    oversized_ids = {id(i) for i in oversized}
+    pending = [i for i in pending if id(i) not in oversized_ids]
+    estimated_pages = max(1, math.ceil(sum(i.area_cm2 for i in pending) / (width_cm * page_cm)))
+    per_page_budget = max(0.0, budget_sec) / estimated_pages
+    pages = []
+    trials = 0
+    while pending:
+        if progress:
+            progress('正在排第 %d 页，剩余 %d 张' % (len(pages) + 1, len(pending)))
+        current = build_layout(replace(scan, items=pending), width_cm, page_cm, gap_cm,
+                               budget_sec=per_page_budget, single_roll=True)
+        if not current.rolls or not current.rolls[0].placements:
+            break
+        page = replace(current.rolls[0], index=len(pages) + 1)
+        pages.append(page)
+        trials += current.search_trials
+        placed = {p.item.index for p in page.placements}
+        pending = [item for item in pending if item.index not in placed]
+    if pages:
+        pages[-1] = replace(pages[-1], max_length_cm=pages[-1].used_length_cm)
+    unplaced = [i for i in scan.items if not i.excluded and (id(i) in oversized_ids or i in pending)]
+    warnings = ['图稿超出页面尺寸，无法排入：%s' % i.filename for i in oversized]
+    warnings += ['未能排入任何页面：%s' % i.filename for i in pending]
+    return LayoutResult(folder=scan.folder, items=scan.items, rolls=pages, unplaced=unplaced,
+                        excluded=excluded, suggestions=[], expected_count=scan.expected_count,
+                        warnings=warnings, roll_width_cm=width_cm, roll_length_cm=page_cm,
+                        gap_cm=gap_cm, elapsed_sec=time.monotonic()-started,
+                        search_trials=trials, page_mode=True)
