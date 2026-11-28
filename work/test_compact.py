@@ -1,6 +1,6 @@
 import sys,unittest
 from pathlib import Path
-sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'outputs'/'源码'))
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'src'))
 from app.models import ImageItem, ScanResult, cm_to_units as u
 from app.packer import _Packed, _compact, _PackResult, _improve_interior, build_layout, _interior_search_budget
 

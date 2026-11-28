@@ -1,7 +1,7 @@
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'outputs' / '源码'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from app.models import ImageItem, cm_to_units as u
 from app import packer
 from app.packer import _ItemRect, _Packed, _PackResult

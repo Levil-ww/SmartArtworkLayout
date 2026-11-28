@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 
 os.environ['QT_QPA_PLATFORM'] = 'offscreen'
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'outputs' / '源码'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from ortools.sat.python import cp_model  # load native dependencies before Qt
 from PyQt5.QtCore import QEventLoop, QTimer
 from PyQt5.QtWidgets import QApplication

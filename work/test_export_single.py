@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "outputs" / "源码"))
+sys.path.insert(0, str(ROOT / "src"))
 
 from app.exporter import export_layout
 from app.packer import build_layout

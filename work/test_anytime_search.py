@@ -4,7 +4,7 @@ import unittest
 from dataclasses import dataclass
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'outputs' / '源码'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from app.anytime import search_until_stopped
 from app.models import ScanResult
 

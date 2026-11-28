@@ -2,7 +2,7 @@ import os, sys, tempfile
 from pathlib import Path
 from unittest.mock import patch
 os.environ['QT_QPA_PLATFORM'] = 'offscreen'
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'outputs' / '源码'))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from PIL import Image
 from PyQt5.QtWidgets import QApplication, QFileDialog, QMessageBox
 from app.models import ImageItem, ScanResult, RollLayout, Placement, LayoutResult

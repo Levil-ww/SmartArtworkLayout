@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 
 faulthandler.enable()
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "outputs" / "源码"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from PyQt5.QtCore import QTimer
 from PyQt5.QtWidgets import QApplication, QMainWindow, QScrollArea

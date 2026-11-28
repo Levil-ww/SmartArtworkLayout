@@ -5,8 +5,8 @@ $ErrorActionPreference = "Stop"
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $here
 if ($VersionName -notmatch '^[\p{L}\p{N}_-]+$') { throw "Invalid version name" }
-$root = Split-Path -Parent (Split-Path -Parent $here)
-$target = Join-Path (Split-Path -Parent $here) "程序版本\01-最新版本\程序-$VersionName"
+$root = Split-Path -Parent $here
+$target = Join-Path $root "outputs\程序版本\01-最新版本\程序-$VersionName"
 $build = Join-Path $root "work\build-$VersionName"
 if ((Test-Path -LiteralPath $target) -or (Test-Path -LiteralPath $build)) { throw "Version or build directory exists" }
 New-Item -ItemType Directory -Force -Path $build | Out-Null
