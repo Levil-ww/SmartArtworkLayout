@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import List, Optional
 
 from PIL import Image, ImageOps
-from PyQt5.QtCore import QRectF, QSize, Qt, QThread, QTimer, QUrl, pyqtSignal
+from PyQt5.QtCore import QRectF, QSize, Qt, QThread, QUrl, pyqtSignal
 from PyQt5.QtGui import (
     QColor,
     QDesktopServices,
@@ -37,9 +37,7 @@ from PyQt5.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
-    QSlider,
     QSplitter,
-    QTabBar,
     QTableWidget,
     QTableWidgetItem,
     QTextBrowser,
@@ -349,20 +347,23 @@ class ThumbnailLoader(QThread):
 
 
 class PreviewCanvas(QWidget):
-    scaleChanged = pyqtSignal(float)
     selectionChanged = pyqtSignal(int)
 
     MIN_SCALE = 0.1      # px/cm（内部）
     MAX_SCALE = 24.0
+    DEFAULT_SCALE = 4.5  # px/cm，即 0.45 px/mm，预览默认显示比例
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.layout_result: Optional[LayoutResult] = None
-        self.scale = 0.8  # 每 cm 像素数（内部）
+        self.scale = self.DEFAULT_SCALE  # 每 cm 像素数（内部）
         self.setMouseTracking(True)
         self._hits = []
         self.select_printed_mode = False
         self.selected_printed = set()
+        self._rubber_origin = None   # 框选起点（画布坐标）
+        self._rubber_current = None  # 框选终点（画布坐标）
+        self._rubber_subtract = False
         self._thumbs = _ThumbCache()
         self._loader: Optional[ThumbnailLoader] = None
         self._failed = set()
@@ -408,6 +409,8 @@ class PreviewCanvas(QWidget):
     def set_layout(self, layout: Optional[LayoutResult]):
         self.select_printed_mode = False
         self.selected_printed.clear()
+        self._rubber_origin = None
+        self._rubber_current = None
         self.selectionChanged.emit(0)
         if layout is None:
             self._thumbs.clear()
@@ -424,7 +427,6 @@ class PreviewCanvas(QWidget):
             return
         self.scale = new
         self._refresh_size()
-        self.scaleChanged.emit(self.scale)
 
     # ---------- 缩放与平移 ----------
     def _scroll_area(self):
@@ -453,7 +455,6 @@ class PreviewCanvas(QWidget):
         self._refresh_size()
         hbar.setValue(int(round(cm_x * new + self._off_x - anchor_x)))
         vbar.setValue(int(round(cm_y * new - anchor_y)))
-        self.scaleChanged.emit(self.scale)
 
     def wheelEvent(self, event):  # noqa: N802
         delta = event.angleDelta().y()
@@ -466,16 +467,13 @@ class PreviewCanvas(QWidget):
     def mousePressEvent(self, event):  # noqa: N802
         if event.button() == Qt.LeftButton:
             if self.select_printed_mode:
-                for rect, pl, _ in reversed(self._hits):
-                    if rect.contains(event.pos().x(), event.pos().y()):
-                        key = pl.item.index
-                        if key in self.selected_printed:
-                            self.selected_printed.remove(key)
-                        else:
-                            self.selected_printed.add(key)
-                        self.selectionChanged.emit(len(self.selected_printed))
-                        self.update()
-                        break
+                # 按下先记录起点：松开时若几乎没有移动则视为单击，否则框选。
+                self._rubber_origin = event.pos()
+                self._rubber_current = event.pos()
+                self._rubber_subtract = bool(
+                    event.modifiers() & (Qt.ControlModifier | Qt.ShiftModifier))
+                self.setCursor(Qt.CrossCursor)
+                QToolTip.hideText()
                 event.accept()
                 return
             self._panning = True
@@ -485,10 +483,51 @@ class PreviewCanvas(QWidget):
             event.accept()
 
     def mouseReleaseEvent(self, event):  # noqa: N802
-        if event.button() == Qt.LeftButton and self._panning:
+        if event.button() != Qt.LeftButton:
+            return
+        if self.select_printed_mode and self._rubber_origin is not None:
+            origin = self._rubber_origin
+            current = self._rubber_current or origin
+            self._rubber_origin = None
+            self._rubber_current = None
+            rect = QRectF(min(origin.x(), current.x()), min(origin.y(), current.y()),
+                          abs(origin.x() - current.x()), abs(origin.y() - current.y()))
+            if rect.width() < 4 and rect.height() < 4:
+                # 单击：切换该图稿的选中状态（与原有行为一致）。
+                self._toggle_printed_at(origin)
+            else:
+                self._apply_rubber_selection(rect, self._rubber_subtract)
+            self.setCursor(Qt.CrossCursor)
+            event.accept()
+            return
+        if self._panning:
             self._panning = False
             self.setCursor(Qt.ArrowCursor)
             event.accept()
+
+    def _toggle_printed_at(self, pos):
+        for rect, pl, _ in reversed(self._hits):
+            if rect.contains(pos.x(), pos.y()):
+                key = pl.item.index
+                if key in self.selected_printed:
+                    self.selected_printed.remove(key)
+                else:
+                    self.selected_printed.add(key)
+                self.selectionChanged.emit(len(self.selected_printed))
+                self.update()
+                return
+
+    def _apply_rubber_selection(self, rect: QRectF, subtract: bool):
+        for hit_rect, pl, _ in self._hits:
+            if not hit_rect.intersects(rect):
+                continue
+            key = pl.item.index
+            if subtract:
+                self.selected_printed.discard(key)
+            else:
+                self.selected_printed.add(key)
+        self.selectionChanged.emit(len(self.selected_printed))
+        self.update()
 
     MARGIN = 18
     HEADER_H = 26
@@ -687,7 +726,38 @@ class PreviewCanvas(QWidget):
                    "卷宽横向、卷长向下（0 在卷头）；蓝线 = 实际用布长度；↻ = 图稿旋转 90°；"
                    "滚轮缩放、按住左键拖动平移")
 
+        # 选择模式：框选矩形 + 常驻提示条，让用户明确当前处于选择状态
+        if self.select_printed_mode:
+            p.setFont(font_small)
+            hint = ("框选模式：拖动鼠标框选多张图稿；单击切换单张；"
+                    "按住 Ctrl/Shift 拖动可取消选择　已选 %d 张" % len(self.selected_printed))
+            bw = fm_small.horizontalAdvance(hint) + 24
+            bh = fm_small.height() + 10
+            bx = max(visible.left(), 0) + 10
+            by = max(visible.top(), 0) + 10
+            banner = QRectF(bx, by, bw, bh)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(220, 38, 38, 235))
+            p.drawRoundedRect(banner, 5, 5)
+            p.setBrush(Qt.NoBrush)
+            p.setPen(QColor("#ffffff"))
+            p.drawText(banner, Qt.AlignCenter, hint)
+
+            if self._rubber_origin is not None and self._rubber_current is not None:
+                o, c = self._rubber_origin, self._rubber_current
+                band = QRectF(min(o.x(), c.x()), min(o.y(), c.y()),
+                              abs(o.x() - c.x()), abs(o.y() - c.y()))
+                p.setBrush(QColor(37, 99, 235, 45))
+                p.setPen(QPen(QColor("#2563eb"), 1, Qt.DashLine))
+                p.drawRect(band)
+                p.setBrush(Qt.NoBrush)
+
     def mouseMoveEvent(self, event):  # noqa: N802
+        if self._rubber_origin is not None:
+            if event.buttons() & Qt.LeftButton:
+                self._rubber_current = event.pos()
+                self.update()
+            return
         if self._panning and self._pan_pos is not None:
             d = event.pos() - self._pan_pos
             self._pan_pos = event.pos()
@@ -709,9 +779,10 @@ class PreviewCanvas(QWidget):
                            pl.w_cm * 10, pl.h_cm * 10, "旋转90°" if pl.rotated else "未旋转",
                            pl.x_cm * 10, pl.y_cm * 10, roll.index, pl.item.filename))
                 QToolTip.showText(event.globalPos(), text, self)
-                self.setCursor(Qt.PointingHandCursor)
+                if not self.select_printed_mode:
+                    self.setCursor(Qt.PointingHandCursor)
                 return
-        self.setCursor(Qt.ArrowCursor)
+        self.setCursor(Qt.CrossCursor if self.select_printed_mode else Qt.ArrowCursor)
         QToolTip.hideText()
 
 
@@ -847,20 +918,22 @@ class MainWindow(QMainWindow):
         row2.addWidget(self.btn_new)
         root.addLayout(row2)
 
+        # 批次信息条：三栏共用，保证左右标题行对齐
+        self.info_label = QLabel("尚未选择批次")
+        self.info_label.setWordWrap(True)
+        self.info_label.setObjectName("infoLabel")
+        root.addWidget(self.info_label)
+
         # 主体：左「图稿清单」/ 中「排版展示」/ 右「排版结果」
         splitter = QSplitter(Qt.Horizontal)
         splitter.setChildrenCollapsible(False)
         self.splitter = splitter
 
-        # 左：批次信息 + 图稿清单（含状态列）
+        # 左：图稿清单（含状态列）
         left = QWidget()
         left_layout = QVBoxLayout(left)
         left_layout.setContentsMargins(0, 0, 0, 0)
         left_layout.setSpacing(6)
-        self.info_label = QLabel("尚未选择批次")
-        self.info_label.setWordWrap(True)
-        self.info_label.setObjectName("infoLabel")
-        left_layout.addWidget(self.info_label)
 
         list_head = QHBoxLayout()
         list_head.setContentsMargins(0, 0, 0, 0)
@@ -884,12 +957,12 @@ class MainWindow(QMainWindow):
         self.art_table.setShowGrid(False)
         header = self.art_table.horizontalHeader()
         header.setSectionResizeMode(1, QHeaderView.Stretch)
-        self.art_table.setColumnWidth(0, 46)
-        self.art_table.setColumnWidth(2, 104)
-        self.art_table.setColumnWidth(3, 88)
-        self.art_table.setColumnWidth(4, 64)
+        self.art_table.setColumnWidth(0, 38)
+        self.art_table.setColumnWidth(2, 94)
+        self.art_table.setColumnWidth(3, 72)
+        self.art_table.setColumnWidth(4, 52)
         left_layout.addWidget(self.art_table, 1)
-        left.setMinimumWidth(280)
+        left.setMinimumWidth(300)
         left.setMaximumWidth(780)
 
         # 中：排版展示
@@ -898,74 +971,79 @@ class MainWindow(QMainWindow):
         center_layout.setContentsMargins(0, 0, 0, 0)
         center_layout.setSpacing(4)
 
-        # 单一页签：排版展示；右侧显示本次排版统计
+        # 分区标题：与左右两侧「图稿清单」「排版结果」保持一致
         head_row = QHBoxLayout()
-        head_row.setContentsMargins(0, 0, 0, 0)
-        self.view_tabs = QTabBar()
-        self.view_tabs.setDocumentMode(True)
-        self.view_tabs.setExpanding(False)
-        self.view_tabs.setDrawBase(False)
-        self.view_tabs.addTab("排版展示")
-        self.view_tabs.setToolTip("排版结果预览：滚轮或滑块缩放，拖动平移")
-        head_row.addWidget(self.view_tabs)
-        head_row.addStretch(1)
+        head_row.setContentsMargins(0, 0, 8, 0)
+        self.lbl_view_title = QLabel("排版展示")
+        self.lbl_view_title.setObjectName("sectionLabel")
+        self.lbl_view_title.setToolTip("排版结果预览：滚轮缩放，拖动平移")
+        head_row.addWidget(self.lbl_view_title)
         self.lbl_layout_stat = QLabel("")
         self.lbl_layout_stat.setObjectName("statLabel")
         self.lbl_layout_stat.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        head_row.addWidget(self.lbl_layout_stat)
+        self.lbl_layout_stat.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        head_row.addWidget(self.lbl_layout_stat, 1)
         center_layout.addLayout(head_row)
 
+        # 预览卡片：与左侧清单、右侧结果使用同一种卡片边框，顶端对齐
+        preview_card = QFrame()
+        preview_card.setObjectName("previewCard")
+        card_layout = QVBoxLayout(preview_card)
+        card_layout.setContentsMargins(6, 6, 6, 6)
+        card_layout.setSpacing(6)
+
         zoom_row = QHBoxLayout()
-        zoom_row.addWidget(QLabel("缩放"))
-        self.slider_zoom = QSlider(Qt.Horizontal)
-        self.slider_zoom.setRange(1, 240)   # 0.1–24.0 px/cm（内部）
-        self.slider_zoom.setValue(8)
-        self.slider_zoom.setFixedWidth(140)
-        self.slider_zoom.setToolTip("可调 0.01–2.4 px/mm；预览区滚轮也可缩放")
-        self.slider_zoom.valueChanged.connect(self._on_zoom)
-        zoom_row.addWidget(self.slider_zoom)
-        self.lbl_zoom = QLabel("0.08 px/mm")
-        self.lbl_zoom.setMinimumWidth(72)
-        zoom_row.addWidget(self.lbl_zoom)
-        self.btn_fit = QPushButton("适应窗口")
-        self.btn_fit.setToolTip("按实际用布长度适应视图（卷尾未用空白不计入）")
-        self.btn_fit.clicked.connect(self._fit_preview)
-        zoom_row.addWidget(self.btn_fit)
-        self.btn_detail = QPushButton("排版明细…")
-        self.btn_detail.setEnabled(False)
-        self.btn_detail.clicked.connect(self.show_detail)
-        zoom_row.addWidget(self.btn_detail)
-        self.btn_select_printed = QPushButton('选择已打印图稿')
+        zoom_row.setSpacing(6)
+        self.btn_select_printed = QPushButton('选择图稿')
+        self.btn_select_printed.setObjectName('selectMode')
+        self.btn_select_printed.setToolTip('选择已打印图稿：开启后在预览中拖动可一次框选多张图稿；单击可切换单张')
         self.btn_select_printed.setCheckable(True)
         self.btn_select_printed.setEnabled(False)
         self.btn_select_printed.toggled.connect(self._select_printed_mode)
         zoom_row.addWidget(self.btn_select_printed)
-        self.btn_remove_printed = QPushButton('移除选中图稿（0）')
+        self.btn_remove_printed = QPushButton('删除图稿（0）')
+        self.btn_remove_printed.setToolTip('删除本次排版中选中的已打印图稿')
         self.btn_remove_printed.setEnabled(False)
         self.btn_remove_printed.clicked.connect(self.remove_printed)
         zoom_row.addWidget(self.btn_remove_printed)
         zoom_row.addStretch(1)
-        center_layout.addLayout(zoom_row)
+        self.btn_fit = QPushButton("适应窗口")
+        self.btn_fit.setToolTip("按实际用布长度适应视图（卷尾未用空白不计入）")
+        self.btn_fit.clicked.connect(self._fit_preview)
+        zoom_row.addWidget(self.btn_fit)
+        self.btn_detail = QPushButton("明细…")
+        self.btn_detail.setToolTip("查看每张图稿的放置坐标与尺寸")
+        self.btn_detail.setEnabled(False)
+        self.btn_detail.clicked.connect(self.show_detail)
+        zoom_row.addWidget(self.btn_detail)
+        card_layout.addLayout(zoom_row)
 
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(False)
         self.scroll.setFrameShape(QFrame.NoFrame)
         self.scroll.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         self.canvas = PreviewCanvas()
-        self.canvas.scaleChanged.connect(self._sync_zoom)
         self.canvas.selectionChanged.connect(self._printed_selection_changed)
         self.scroll.setWidget(self.canvas)
-        center_layout.addWidget(self.scroll, 1)
-        center.setMinimumWidth(320)
+        card_layout.addWidget(self.scroll, 1)
+        center_layout.addWidget(preview_card, 1)
+        center.setMinimumWidth(420)
 
         # 右：排版结果（汇总、每页情况、未排入清单与告警）
         right = QWidget()
         right_layout = QVBoxLayout(right)
         right_layout.setContentsMargins(0, 0, 0, 0)
         right_layout.setSpacing(6)
+        result_head = QHBoxLayout()
+        result_head.setContentsMargins(0, 0, 0, 0)
         result_title = QLabel("排版结果")
         result_title.setObjectName("sectionLabel")
-        right_layout.addWidget(result_title)
+        result_head.addWidget(result_title)
+        result_head.addStretch(1)
+        self.lbl_report_summary = QLabel("")
+        self.lbl_report_summary.setObjectName("listSummaryLabel")
+        result_head.addWidget(self.lbl_report_summary)
+        right_layout.addLayout(result_head)
         self.report_view = QTextBrowser()
         self.report_view.setOpenExternalLinks(False)
         self.report_view.setFrameShape(QFrame.NoFrame)
@@ -979,7 +1057,7 @@ class MainWindow(QMainWindow):
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
         splitter.setStretchFactor(2, 0)
-        splitter.setSizes([400, 620, 460])
+        splitter.setSizes([380, 720, 460])
         root.addWidget(splitter, 1)
 
         # 底部
@@ -1016,7 +1094,8 @@ class MainWindow(QMainWindow):
         QTableWidget::item { padding:2px 6px; }
         QHeaderView::section { background:#f2f4f7; color:#4a5566; border:none;
                                border-bottom:1px solid #d6dce5; padding:4px 6px; font-weight:bold; }
-        QTextBrowser { background:#ffffff; border:1px solid #e0e5ec; border-radius:6px; padding:4px; }
+        QTextBrowser { background:#ffffff; border:1px solid #e0e5ec; border-radius:6px; padding:6px 8px; }
+        QFrame#previewCard { background:#ffffff; border:1px solid #e0e5ec; border-radius:6px; }
         QLineEdit { background:#ffffff; border:1px solid #cfd6e0; border-radius:4px; padding:5px 8px; }
         QComboBox, QDoubleSpinBox { background:#ffffff; border:1px solid #cfd6e0; border-radius:4px;
                                     padding:3px 6px; min-height:22px; }
@@ -1028,15 +1107,14 @@ class MainWindow(QMainWindow):
                               font-weight:bold; }
         QPushButton#primary:hover { background:#1d4ed8; }
         QPushButton#primary:disabled { background:#a9c1f2; border-color:#a9c1f2; color:#ffffff; }
+        QPushButton#selectMode:checked { background:#dc2626; color:#ffffff; border:1px solid #dc2626;
+                                         font-weight:bold; }
+        QPushButton#selectMode:checked:hover { background:#b91c1c; border-color:#b91c1c; }
         QScrollArea { background:#ffffff; border:1px solid #e0e5ec; border-radius:6px; }
         QProgressBar { border:1px solid #d6dce5; border-radius:3px; background:#ffffff;
                        text-align:center; font-size:8pt; }
         QProgressBar::chunk { background:#2563eb; border-radius:2px; }
         QSplitter::handle { background:#e6eaf0; width:5px; }
-        QTabBar::tab { background:#eef2f7; color:#5b6676; border:1px solid #e0e5ec;
-                       border-bottom:none; border-top-left-radius:6px;
-                       border-top-right-radius:6px; padding:5px 16px; margin-right:2px; }
-        QTabBar::tab:selected { background:#ffffff; color:#2563eb; font-weight:bold; }
         """)
 
     # ---------------- 批次 ----------------
@@ -1136,6 +1214,7 @@ class MainWindow(QMainWindow):
         self.lbl_status.setText("已读取 %d 个图稿，点击「开始排版」" % len(scan.items))
         self.info_label.setText(self._info_text(scan))
         self._populate_art_table(None)
+        self.lbl_report_summary.setText("待排版")
         self._show_report_placeholder()
 
     def _info_text(self, scan: ScanResult) -> str:
@@ -1233,6 +1312,7 @@ class MainWindow(QMainWindow):
         budget = 0.0 if budget_text == "关闭" else (3.0 if continuous else float(budget_text.split()[0]))
 
         self._set_busy(True, "正在排版…")
+        self._populate_art_table(None)
         self.progress.setVisible(True)
         self.progress.setRange(0, 0)
         page_mode = self.combo_mode.currentText() == "多页"
@@ -1272,6 +1352,11 @@ class MainWindow(QMainWindow):
         self.btn_fill.setEnabled(not layout.page_mode and bool(layout.rolls) and layout.overall_utilization < 0.95)
         self._set_report_html(build_report_html(layout, self.scan_result))
         self._populate_art_table(layout)
+        unit = "页" if layout.page_mode else "卷"
+        self.lbl_report_summary.setText(
+            "共 %d %s · 未排 %d 张 · 利用率 %.1f%%"
+            % (len(layout.rolls), unit, len(layout.unplaced),
+               layout.overall_utilization * 100))
         total_util = layout.overall_utilization * 100
         if layout.page_mode:
             self.lbl_layout_stat.setText("共 %d 页　利用率 %.1f%%　未排 %d 张　%.1f 秒　试排 %d 种" % (
@@ -1294,8 +1379,6 @@ class MainWindow(QMainWindow):
                                     % (layout.packed_count, len(layout.unplaced)))
         self._update_info_after_layout(layout)
         self._post_layout_checks(layout)
-        # 排版完成后按页面宽度铺满显示，省去每次手动缩放
-        QTimer.singleShot(0, self._fit_width)
 
     def _update_info_after_layout(self, layout: LayoutResult):
         bound = ""
@@ -1540,15 +1623,24 @@ class MainWindow(QMainWindow):
     # ---------------- 其它 ----------------
     def _select_printed_mode(self, enabled: bool):
         self.canvas.select_printed_mode = enabled
+        self.canvas._rubber_origin = None
+        self.canvas._rubber_current = None
         self.canvas.selected_printed.clear()
         self.canvas.selectionChanged.emit(0)
+        self.canvas.setCursor(Qt.CrossCursor if enabled else Qt.ArrowCursor)
         self.canvas.update()
         if enabled:
-            self.lbl_status.setText('点击预览中的完整已打印图稿；再次点击可取消选择。')
+            self.lbl_status.setText(
+                '已进入框选模式：在预览中拖动框选多张图稿，单击切换单张；再点一次按钮退出。')
+        else:
+            self.lbl_status.setText('已退出框选模式。')
 
     def _printed_selection_changed(self, count: int):
-        self.btn_remove_printed.setText('移除选中图稿（%d）' % count)
+        self.btn_remove_printed.setText('删除图稿（%d）' % count)
         self.btn_remove_printed.setEnabled(bool(count) and self.canvas.select_printed_mode)
+        if count and self.canvas.select_printed_mode:
+            self.lbl_status.setText(
+                '已选择 %d 张已打印图稿；可继续框选，或点击「删除图稿」。' % count)
 
     def remove_printed(self):
         if self.layout_result is None or self.scan_result is None:
@@ -1596,18 +1688,6 @@ class MainWindow(QMainWindow):
         if status:
             self.lbl_status.setText(status)
 
-    def _on_zoom(self, value: int):
-        self.canvas.set_scale(value / 10.0)
-        self._sync_zoom(self.canvas.scale)
-
-    def _sync_zoom(self, scale: float):
-        self.lbl_zoom.setText("%.2f px/mm" % (scale / 10.0))
-        v = int(round(scale * 10))
-        if self.slider_zoom.value() != v:
-            self.slider_zoom.blockSignals(True)
-            self.slider_zoom.setValue(v)
-            self.slider_zoom.blockSignals(False)
-
     def _fit_preview(self):
         if not self.layout_result or not self.layout_result.rolls:
             return
@@ -1617,20 +1697,6 @@ class MainWindow(QMainWindow):
         # 自动跳到卷首，让视图正好只显示实际用布的那一段
         self.scroll.verticalScrollBar().setValue(0)
         self.scroll.horizontalScrollBar().setValue(0)
-
-    def _fit_width(self, keep_position: bool = False):
-        """按卷面宽度铺满预览区，排版完成后自动调用，省去手动缩放。"""
-        if not self.layout_result or not self.layout_result.rolls:
-            return
-        vp = self.scroll.viewport()
-        max_w = max(r.width_cm for r in self.layout_result.rolls)
-        avail = max(240, vp.width() - 24)
-        scale = (avail - PreviewCanvas.MARGIN * 2 - PreviewCanvas.GUTTER) / max(max_w, 1.0)
-        vbar = self.scroll.verticalScrollBar()
-        keep = vbar.value()
-        self.canvas.set_scale(scale)
-        self.scroll.horizontalScrollBar().setValue(0)
-        vbar.setValue(keep if keep_position else 0)
 
     def show_detail(self):
         if self.layout_result is None:

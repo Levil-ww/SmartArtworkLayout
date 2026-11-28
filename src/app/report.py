@@ -204,15 +204,22 @@ def build_report_text(layout: LayoutResult, scan: Optional[ScanResult] = None,
 def build_report_html(layout: LayoutResult, scan: Optional[ScanResult] = None,
                       export_result: Optional[ExportResult] = None) -> str:
     esc = html.escape
-    css_td = "padding:4px 8px;border-bottom:1px solid #e3e6ea;"
-    css_th = "padding:5px 8px;border-bottom:1px solid #c9ced6;background:#f2f4f7;text-align:left;"
+    css_table = "border-collapse:collapse;width:100%;"
+    css_th = "padding:6px 8px;color:#4a5566;font-weight:bold;text-align:left;"
+    css_td = "padding:6px 8px;"
+
+    def cell(align: str = "left", striped: bool = False, header: bool = False) -> str:
+        style = css_th if header else css_td
+        if align != "left":
+            style += "text-align:%s;" % align
+        bg = "#f2f4f7" if header else ("#f7f9fc" if striped else "#ffffff")
+        return "style='%s' bgcolor='%s'" % (style, bg)
 
     h: List[str] = []
-    h.append("<html><body style='font-family:Microsoft YaHei UI, Microsoft YaHei; font-size:9pt; color:#222;'>")
-    h.append("<h2 style='margin:0 0 4px 0;'>排版结果</h2>")
-    h.append("<div style='color:#666;margin-bottom:10px;'>%s　批次：%s</div>"
+    h.append("<html><body style='font-family:Microsoft YaHei UI, Microsoft YaHei; font-size:9.5pt; color:#2b3443;'>")
+    h.append("<div style='color:#7a8595;font-size:8.5pt;margin:0 0 2px 0;'>%s　批次：%s</div>"
              % (datetime.now().strftime("%Y-%m-%d %H:%M"), esc(layout.folder.name)))
-    h.append("<div style='color:#666;margin-bottom:10px;'>卷宽 %.0f mm　卷长 %.0f mm　间距 %.1f mm　输出 150dpi%s</div>"
+    h.append("<div style='color:#7a8595;font-size:8.5pt;margin:0 0 12px 0;'>卷宽 %.0f mm　卷长 %.0f mm　间距 %.1f mm　输出 150dpi%s</div>"
              % (layout.roll_width_cm * 10, layout.roll_length_cm * 10, layout.gap_cm * 10,
                 "　<b style='color:#2563eb'>单页模式（只排当前这一页）</b>"
                 if getattr(layout, "single_roll", False) else ""))
@@ -273,57 +280,73 @@ def build_report_html(layout: LayoutResult, scan: Optional[ScanResult] = None,
             ("卷尾剩余（不计入利用率）", "%s" % _fmt_len(layout.tail_length_cm)),
         ]
     summary_rows.append(("张数核对", count_text))
-    h.append("<table cellspacing='0' cellpadding='0' style='border-collapse:collapse;margin-bottom:10px;width:100%;'>")
-    for k, v in summary_rows:
-        h.append("<tr><td style='%s;color:#5b6676;width:34%%;'>%s</td>"
-                 "<td style='%s'>%s</td></tr>" % (css_td, k, css_td, v))
+    h.append("<table cellspacing='1' cellpadding='0' bgcolor='#edf1f6' style='%s;margin-bottom:14px;'>" % css_table)
+    label_cell = css_td + "color:#5b6676;width:36%;"
+    for idx, (k, v) in enumerate(summary_rows):
+        row_bg = "#f7f9fc" if idx % 2 else "#ffffff"
+        h.append("<tr><td %s>%s</td><td %s>%s</td></tr>"
+                 % (label_cell + " bgcolor='#f4f7fb'", k,
+                    "style='%s' bgcolor='%s'" % (css_td, row_bg), v))
     h.append("</table>")
 
     if layout.rolls:
-        h.append("<h3 style='margin:12px 0 4px 0;'>%s</h3>" % ("每页情况" if layout.page_mode else "每卷情况"))
-        h.append("<table cellspacing='0' cellpadding='0' style='border-collapse:collapse;'>")
+        h.append("<h3 style='margin:16px 0 6px 0;color:#263244;font-size:11pt;'>%s</h3>"
+                 % ("每页情况" if layout.page_mode else "每卷情况"))
+        h.append("<table cellspacing='1' cellpadding='0' bgcolor='#edf1f6' style='%s'>" % css_table)
         if layout.page_mode:
-            h.append("<tr><th style='%s'>页</th><th style='%s'>张数</th><th style='%s'>用布长度</th>"
-                     "<th style='%s'>卷内空档</th><th style='%s'>卷尾剩余</th>"
-                     "<th style='%s'>纯面积极限（理想）</th>"
-                     "<th style='%s'>利用率</th></tr>"
-                     % (css_th, css_th, css_th, css_th, css_th, css_th, css_th))
+            heads = [("页", "center"), ("张数", "center"), ("用布", "center"),
+                     ("空档", "center"), ("卷尾", "center"),
+                     ("理想", "center"), ("利用率", "center")]
         else:
-            h.append("<tr><th style='%s'>卷</th><th style='%s'>张数</th><th style='%s'>用布长度</th>"
-                     "<th style='%s'>卷内空档</th><th style='%s'>卷尾剩余</th>"
-                     "<th style='%s'>纯面积极限（理想）</th>"
-                     "<th style='%s'>利用率</th>"
-                     "<th style='%s'>占卷长上限比</th></tr>"
-                     % (css_th, css_th, css_th, css_th, css_th, css_th, css_th, css_th))
-        for r in layout.rolls:
+            heads = [("卷", "center"), ("张数", "center"), ("用布", "center"),
+                     ("空档", "center"), ("卷尾", "center"),
+                     ("理想", "center"), ("利用率", "center"), ("占卷长", "center")]
+        h.append("<tr>%s</tr>" % "".join(
+            "<td %s>%s</td>" % (cell(a, header=True), t) for t, a in heads))
+        for i, r in enumerate(layout.rolls):
+            striped = bool(i % 2)
             if layout.page_mode:
-                h.append("<tr><td style='%s'>第 %d 页</td><td style='%s'>%d</td><td style='%s'>%s / %s</td><td style='%s'>%.1f%%</td><td style='%s'>%s</td><td style='%s'>%s</td><td style='%s'><b>%s</b></td></tr>" % (css_td, r.index, css_td, len(r.placements), css_td, _fmt_len(r.used_length_cm), _fmt_len(r.max_length_cm), css_td, r.interior_free_ratio * 100, css_td, _fmt_len(r.remaining_length_cm), css_td, _fmt_len(r.min_length_cm), css_td, _fmt_util(r.utilization_used)))
+                h.append("<tr><td %s>%d</td><td %s>%d</td>"
+                         "<td %s>%s / %s</td><td %s>%.1f%%</td>"
+                         "<td %s>%s</td><td %s>%s</td>"
+                         "<td %s><b>%s</b></td></tr>"
+                         % (cell("center", striped), r.index, cell("center", striped), len(r.placements),
+                            cell("center", striped), _fmt_len(r.used_length_cm), _fmt_len(r.max_length_cm),
+                            cell("center", striped), r.interior_free_ratio * 100,
+                            cell("center", striped), _fmt_len(r.remaining_length_cm),
+                            cell("center", striped), _fmt_len(r.min_length_cm),
+                            cell("center", striped), _fmt_util(r.utilization_used)))
                 continue
             color = "#b26a00" if r.interior_free_ratio >= 0.05 else "#1e7d32"
-            h.append("<tr><td style='%s'>第 %d 卷</td><td style='%s'>%d</td><td style='%s'>%s</td>"
-                     "<td style='%s'>%.1f%%</td><td style='%s'>%s</td>"
-                     "<td style='%s'>%s</td>"
-                     "<td style='%s;color:%s'><b>%s</b></td><td style='%s'>%s</td></tr>"
-                     % (css_td, r.index, css_td, len(r.placements), css_td,
-                        _fmt_len(r.used_length_cm), css_td, r.interior_free_ratio * 100,
-                        css_td, _fmt_len(r.remaining_length_cm),
-                        css_td, _fmt_len(r.min_length_cm),
-                        css_td, color,
-                        _fmt_util(r.utilization_used), css_td, _fmt_util(r.utilization_full)))
+            h.append("<tr><td %s>%d</td><td %s>%d</td><td %s>%s</td>"
+                     "<td %s>%.1f%%</td><td %s>%s</td>"
+                     "<td %s>%s</td>"
+                     "<td %s><b><font color='%s'>%s</font></b></td><td %s>%s</td></tr>"
+                     % (cell("center", striped), r.index, cell("center", striped), len(r.placements),
+                        cell("center", striped), _fmt_len(r.used_length_cm),
+                        cell("center", striped), r.interior_free_ratio * 100,
+                        cell("center", striped), _fmt_len(r.remaining_length_cm),
+                        cell("center", striped), _fmt_len(r.min_length_cm),
+                        cell("center", striped), color,
+                        _fmt_util(r.utilization_used), cell("center", striped),
+                        _fmt_util(r.utilization_full)))
         h.append("</table>")
         if layout.page_mode:
-            h.append("<div>利用率 = 图稿面积 ÷（卷宽 × 实际用布），卷尾未用部分不计入；用布长度列为 实际用布 / 页面长度。</div>")
+            h.append("<div style='color:#7a8595;font-size:8.5pt;margin:6px 0 0 0;'>"
+                     "页=页码；用布=实际用布 / 页面长度；空档=卷内空档；卷尾=卷尾剩余；理想=纯面积极限。"
+                     "利用率 = 图稿面积 ÷（卷宽 × 实际用布），卷尾未用部分不计入。</div>")
         else:
-            h.append("<div style='color:#5b6676;margin:6px 0 0 0;'>"
-                 "利用率 = 排入面积 ÷（卷宽 × 实际用布），卷尾未用部分不计入，可按需留作他用；"
-                 "「占卷长上限比」只是实际用布占设定卷长的比例，卷长设得越大该值越低，"
-                 "不代表排得松。利用率按外接矩形计算。</div>")
+            h.append("<div style='color:#7a8595;font-size:8.5pt;margin:6px 0 0 0;'>"
+                     "卷=卷号；用布=实际用布长度；空档=卷内空档；卷尾=卷尾剩余；理想=纯面积极限。"
+                     "利用率 = 排入面积 ÷（卷宽 × 实际用布），卷尾未用部分不计入，可按需留作他用；"
+                     "「占卷长」只是实际用布占设定卷长的比例，卷长设得越大该值越低，"
+                     "不代表排得松。利用率按外接矩形计算。</div>")
 
     if layout.suggestions:
-        h.append("<h3 style='margin:12px 0 4px 0;color:#b26a00;'>卷内空档补图建议（不含卷尾）</h3>")
-        h.append("<div style='color:#666;margin-bottom:4px;'>仅统计图与图之间的卷内空档；卷尾剩余不在此列。"
+        h.append("<h3 style='margin:16px 0 6px 0;color:#b26a00;font-size:11pt;'>卷内空档补图建议（不含卷尾）</h3>")
+        h.append("<div style='color:#7a8595;font-size:8.5pt;margin-bottom:4px;'>仅统计图与图之间的卷内空档；卷尾剩余不在此列。"
                  "以下尺寸可补图，旋转 90° 也可用；可选择上传补图填入空档。</div>")
-        h.append("<ul style='margin:4px 0 8px 20px;'>")
+        h.append("<ul style='margin:4px 0 10px 20px;'>")
         for s in layout.suggestions:
             h.append("<li>第 %d 卷：<b>%s</b></li>" % (s.roll_index, esc(s.text)))
         h.append("</ul>")
@@ -331,20 +354,26 @@ def build_report_html(layout: LayoutResult, scan: Optional[ScanResult] = None,
     if layout.unplaced:
         single = getattr(layout, "single_roll", False)
         title = "未排入清单（本卷已排满，留待下一卷）" if single else "未排入清单（请勿多打）"
-        h.append("<h3 style='margin:12px 0 4px 0;color:#c0392b;'>%s</h3>" % title)
-        h.append("<table cellspacing='0' cellpadding='0' style='border-collapse:collapse;'>")
-        h.append("<tr><th style='%s'>编号</th><th style='%s'>文件名</th><th style='%s'>实际尺寸</th><th style='%s'>原因</th></tr>"
-                 % (css_th, css_th, css_th, css_th))
-        for it in layout.unplaced:
+        h.append("<h3 style='margin:16px 0 6px 0;color:#c0392b;font-size:11pt;'>%s</h3>" % title)
+        h.append("<table cellspacing='1' cellpadding='0' bgcolor='#edf1f6' style='%s'>" % css_table)
+        h.append("<tr><td %s>编号</td><td %s>文件名</td>"
+                 "<td %s>实际尺寸</td><td %s>原因</td></tr>"
+                 % (cell("center", header=True), cell(header=True),
+                    cell("center", header=True), cell(header=True)))
+        for i, it in enumerate(layout.unplaced):
+            striped = bool(i % 2)
             reason = unplaced_reason(it, layout)
-            h.append("<tr><td style='%s'>#%d</td><td style='%s'>%s</td><td style='%s'>%.1f×%.1f mm</td><td style='%s'>%s</td></tr>"
-                     % (css_td, it.index, css_td, esc(("[补图] " if it.index in layout.filler_indices else "") + it.filename), css_td,
-                        it.actual_w_cm * 10, it.actual_h_cm * 10, css_td, reason))
+            h.append("<tr><td %s>#%d</td><td %s>%s</td>"
+                     "<td %s>%.1f×%.1f mm</td><td %s>%s</td></tr>"
+                     % (cell("center", striped), it.index, cell("left", striped),
+                        esc(("[补图] " if it.index in layout.filler_indices else "") + it.filename),
+                        cell("center", striped), it.actual_w_cm * 10, it.actual_h_cm * 10,
+                        cell("left", striped), reason))
         h.append("</table>")
 
     if layout.excluded:
-        h.append("<h3 style='margin:12px 0 4px 0;color:#c0392b;'>尺寸校验未通过 / 已排除</h3>")
-        h.append("<ul style='margin:4px 0 8px 20px;'>")
+        h.append("<h3 style='margin:16px 0 6px 0;color:#c0392b;font-size:11pt;'>尺寸校验未通过 / 已排除</h3>")
+        h.append("<ul style='margin:4px 0 10px 20px;color:#7a3b2e;'>")
         for it in layout.excluded:
             h.append("<li>#%d %s：%s</li>"
                      % (it.index, esc(it.filename), esc(it.exclude_reason or it.mismatch_detail)))
@@ -358,34 +387,45 @@ def build_report_html(layout: LayoutResult, scan: Optional[ScanResult] = None,
             item_warnings.append("#%d %s：%s" % (it.index, it.filename, w))
     all_warnings = _uniq((scan.warnings if scan else []) + layout.warnings + item_warnings)
     if all_warnings:
-        h.append("<h3 style='margin:12px 0 4px 0;'>告警</h3><ul style='margin:4px 0 8px 20px;color:#8a5a00;'>")
+        h.append("<h3 style='margin:16px 0 6px 0;color:#8a5a00;font-size:11pt;'>告警</h3>"
+                 "<ul style='margin:4px 0 10px 20px;color:#8a5a00;'>")
         for w in all_warnings:
             h.append("<li>%s</li>" % esc(w))
         h.append("</ul>")
 
     if export_result is not None:
-        h.append("<h3 style='margin:12px 0 4px 0;'>导出文件 / 分段说明</h3>")
-        h.append("<table cellspacing='0' cellpadding='0' style='border-collapse:collapse;width:100%;'>")
-        h.append("<tr><th style='%s'>文件</th><th style='%s'>卷/段</th><th style='%s'>像素</th><th style='%s'>大小</th><th style='%s'>备注</th></tr>"
-                 % (css_th, css_th, css_th, css_th, css_th))
-        for f in export_result.files:
+        h.append("<h3 style='margin:16px 0 6px 0;color:#263244;font-size:11pt;'>导出文件 / 分段说明</h3>")
+        h.append("<table cellspacing='1' cellpadding='0' bgcolor='#edf1f6' style='%s'>" % css_table)
+        h.append("<tr><td %s>文件</td><td %s>卷/段</td>"
+                 "<td %s>像素</td><td %s>大小</td>"
+                 "<td %s>备注</td></tr>"
+                 % (cell(header=True), cell("center", header=True),
+                    cell("center", header=True), cell("center", header=True),
+                    cell(header=True)))
+        for i, f in enumerate(export_result.files):
+            striped = bool(i % 2)
             note = "切割线经过图稿，请留意拼接" if f.cut_through_image else ""
-            h.append("<tr><td style='%s'>%s</td><td style='%s'>卷%d / 第%d段（共%d段）</td>"
-                     "<td style='%s'>%d×%d</td><td style='%s'>%.2f GB</td><td style='%s'>%s</td></tr>"
-                     % (css_td, esc(f.path.name), css_td, f.roll_index, f.segment_index,
-                        f.segment_count, css_td, f.width_px, f.height_px,
-                        css_td, f.size_bytes / 1e9, css_td, note))
+            h.append("<tr><td %s>%s</td><td %s>卷%d / 第%d段（共%d段）</td>"
+                     "<td %s>%d×%d</td><td %s>%.2f GB</td>"
+                     "<td %s>%s</td></tr>"
+                     % (cell("left", striped), esc(f.path.name), cell("center", striped),
+                        f.roll_index, f.segment_index, f.segment_count,
+                        cell("center", striped), f.width_px, f.height_px,
+                        cell("center", striped), f.size_bytes / 1e9,
+                        cell("left", striped), note))
         h.append("</table>")
         total = sum(f.size_bytes for f in export_result.files)
-        h.append("<div style='color:#666;margin:4px 0 8px 0;'>合计 %d 个文件，%.2f GB。单文件上限按 4GB（原始像素）保守分段，优先在空档处切断。</div>"
+        h.append("<div style='color:#7a8595;font-size:8.5pt;margin:6px 0 10px 0;'>"
+                 "合计 %d 个文件，%.2f GB。单文件上限按 4GB（原始像素）保守分段，优先在空档处切断。</div>"
                  % (len(export_result.files), total / 1e9))
         if export_result.warnings:
-            h.append("<ul style='margin:4px 0 8px 20px;color:#8a5a00;'>")
+            h.append("<ul style='margin:4px 0 10px 20px;color:#8a5a00;'>")
             for w in export_result.warnings:
                 h.append("<li>%s</li>" % esc(w))
             h.append("</ul>")
 
-    h.append("<div style='color:#7a8595;margin-top:12px;'>排版明细请点击界面上的「排版明细…」查看；导出时会同时生成文本报表。</div>")
+    h.append("<div style='color:#9aa4b2;font-size:8.5pt;margin-top:16px;'>"
+             "排版明细请点击界面上的「排版明细…」查看；导出时会同时生成文本报表。</div>")
     h.append("</body></html>")
     result = "".join(h)
     return result
