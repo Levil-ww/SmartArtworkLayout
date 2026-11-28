@@ -10,6 +10,7 @@ DPI = 150.0
 PX_PER_CM = DPI / 2.54          # 59.0551...
 UNITS_PER_CM = 100              # 内部排布精度：0.1mm
 GAP_DEFAULT_MM = 3.0
+UTIL_TARGET = 0.95              # 目标利用率
 
 
 def cm_to_units(cm: float) -> int:
@@ -186,6 +187,54 @@ class Suggestion:
 
 
 @dataclass
+class FillerSpec:
+    """一张补图的建议尺寸（填入卷内空档，不增加实际用布长度）。"""
+
+    w_cm: float
+    h_cm: float
+    count: int = 1
+    hole_w_cm: float = 0.0      # 对应空档的宽（含间距）
+    hole_h_cm: float = 0.0
+
+    @property
+    def area_cm2(self) -> float:
+        return self.w_cm * self.h_cm * self.count
+
+    @property
+    def text(self) -> str:
+        s = "%.1f×%.1f cm" % (self.w_cm, self.h_cm)
+        if self.count > 1:
+            s += " × %d 张" % self.count
+        s += "（%.2f ㎡）" % (self.area_cm2 / 10000.0)
+        return s
+
+
+@dataclass
+class FillerPlan:
+    """补到目标利用率（默认 95%）所需的补图方案。"""
+
+    target: float = UTIL_TARGET
+    utilization: float = 0.0
+    used_length_cm: float = 0.0
+    target_length_cm: float = 0.0        # 仅靠重排达到目标时允许的最大用布长度
+    needed_area_cm2: float = 0.0         # 在当前用布内补足目标还差的面积
+    hole_area_cm2: float = 0.0           # 可补空档（宽高均≥5cm）合计面积
+    narrow_hole_cm2: float = 0.0         # 过窄、放不下补图的空档面积
+    specs: List[FillerSpec] = field(default_factory=list)
+    planned_area_cm2: float = 0.0
+    projected_utilization: float = 0.0   # 按建议尺寸补图后的利用率
+    max_utilization: float = 0.0         # 把所有可补空档填满时的利用率
+    reaches_target: bool = False
+    batch_can_fill: bool = False         # 本批图稿自身能否回填空档
+    min_artwork_side_cm: float = 0.0
+
+    @property
+    def shortfall_cm(self) -> float:
+        """想要仅靠重排达到目标，用布还需缩短的长度。"""
+        return max(0.0, self.used_length_cm - self.target_length_cm)
+
+
+@dataclass
 class LayoutResult:
     folder: Path
     items: List[ImageItem]
@@ -214,6 +263,11 @@ class LayoutResult:
     @property
     def filler_packed_count(self) -> int:
         return sum(p.item.index in self.filler_indices for r in self.rolls for p in r.placements)
+
+    @property
+    def unplaced_originals(self) -> List[ImageItem]:
+        """未排入的原图稿（不含上传的补图）。"""
+        return [i for i in self.unplaced if i.index not in self.filler_indices]
 
     @property
     def packed_count(self) -> int:
@@ -314,6 +368,7 @@ class LayoutResult:
     @property
     def hole_area_cm2(self) -> float:
         return sum(w * h for r in self.rolls for (_x, _y, w, h) in r.interior_free_rects_cm)
+
 
 
     @property

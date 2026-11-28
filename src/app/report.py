@@ -7,7 +7,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
 
-from .models import ExportResult, LayoutResult, ScanResult
+from .models import UTIL_TARGET, ExportResult, LayoutResult, ScanResult
+from .packer import plan_fillers
 
 
 def _fmt_util(v: float) -> str:
@@ -25,7 +26,7 @@ def unplaced_reason(it, layout: "LayoutResult") -> str:
     if short_ > layout.roll_width_cm or long_ > layout.roll_length_cm:
         return "单图超出卷面（超过卷宽或卷长）"
     if getattr(layout, "single_roll", False):
-        return "本卷已排满，留待下一卷（可导出剩余清单接着排）"
+        return "本卷已排满，留待下一卷（可点击「新窗口排剩余图稿」接着排）"
     return "卷面已无合适空档（长宽组合排不进）"
 
 
@@ -111,6 +112,36 @@ def build_report_text(layout: LayoutResult, scan: Optional[ScanResult] = None,
                    "一致" if ok else "不一致，请确认"))
     add("")
 
+    if layout.overall_utilization < UTIL_TARGET:
+        plan = plan_fillers(layout)
+        if plan is not None:
+            add("【95% 利用率诊断】")
+            add("  当前利用率 %s，目标 95%%；仅靠重排需把用布缩短 %s（缩短到 %s）"
+                % (_fmt_util(plan.utilization), _fmt_len(plan.shortfall_cm),
+                   _fmt_len(plan.target_length_cm)))
+            add("  卷内可补空档 %.2f㎡，补到 95%% 还差 %.2f㎡"
+                % (plan.hole_area_cm2 / 10000.0, plan.needed_area_cm2 / 10000.0))
+            reach = layout.reachable_utilization
+            if reach is not None and reach < UTIL_TARGET:
+                add("  本批参考有效宽度占比 %s（仅为参考、非可达值），补图比继续重排更有效"
+                    % _fmt_util(reach))
+            if not plan.batch_can_fill:
+                add("  本批图稿（最窄 %s）的长宽组合都放不进现有空档，需要另补窄幅图稿"
+                    % _fmt_len(plan.min_artwork_side_cm))
+            if plan.specs:
+                add("  建议补图尺寸（只填卷内空档、不增加用布；可旋转 90°）：")
+                for s in plan.specs:
+                    add("    %s" % s.text)
+                add("  按以上尺寸补入后预计利用率 %s%s"
+                    % (_fmt_util(plan.projected_utilization),
+                       "（达到 95%）" if plan.reaches_target else "，仍未达到 95%"))
+            else:
+                add("  卷内没有 ≥5cm 的可补空档，无法通过补图达标")
+            if not plan.reaches_target:
+                add("  补满所有可补空档最高 %s：本批在当前用布内无法达到 95%%"
+                    % _fmt_util(plan.max_utilization))
+            add("")
+
     add("【每页情况】" if layout.page_mode else "【每卷情况】")
     for r in layout.rolls:
         if layout.page_mode:
@@ -135,7 +166,7 @@ def build_report_text(layout: LayoutResult, scan: Optional[ScanResult] = None,
 
     if layout.unplaced:
         if getattr(layout, "single_roll", False):
-            add("【未排入清单】本卷已排满，以下 %d 张留待下一卷（可导出剩余清单接着排）："
+            add("【未排入清单】本卷已排满，以下 %d 张留待下一卷（可点击「新窗口排剩余图稿」接着排）："
                 % len(layout.unplaced))
         else:
             add("【未排入清单】")
@@ -241,7 +272,7 @@ def build_report_html(layout: LayoutResult, scan: Optional[ScanResult] = None,
         summary_rows[3] = ("页数", "%d 页" % len(layout.rolls))
     reach = layout.reachable_utilization
     if reach is not None:
-        reach_text = "%s（有效排布宽度 %s / %s；占卷宽，仅为参考、非可达值）" % (
+        reach_text = "%s（有效宽 %s / %s，仅供参考）" % (
             _fmt_util(reach), _fmt_len(layout.effective_width_cm),
             _fmt_len(layout.roll_width_cm))
         summary_rows.append(("参考有效宽度占比", reach_text))
@@ -252,12 +283,12 @@ def build_report_html(layout: LayoutResult, scan: Optional[ScanResult] = None,
                 lw, lh = layout.largest_hole_cm
                 summary_rows.append((
                     "空档可回填性",
-                    "无可回填空档（最大空档 %.1f×%.1f cm，放不进本批任何图稿）"
+                    "无（最大空档 %.1f×%.1f cm，放不进任何图稿）"
                     % (lw, lh)))
             else:
                 summary_rows.append((
                     "空档可回填性",
-                    "可回填 %.2f㎡；窄条 %.2f㎡（窄于最窄图 %s，放不进）"
+                    "可回填 %.2f㎡；窄条 %.2f㎡（窄于最窄图 %s）"
                     % (fill / 10000.0, (hole - fill) / 10000.0,
                        _fmt_len(layout.min_artwork_side_cm))))
     if layout.original_utilization is not None:
@@ -267,7 +298,7 @@ def build_report_html(layout: LayoutResult, scan: Optional[ScanResult] = None,
                            layout.filler_count - layout.filler_packed_count))]
     if layout.geom_bound_length_cm > 0:
         summary_rows += [
-            ("纯面积极限（忽略图宽与间距，不可达）", "%s" % _fmt_len(layout.area_bound_length_cm)),
+            ("纯面积极限（不可达）", "%s" % _fmt_len(layout.area_bound_length_cm)),
             ("当前比纯面积极限多", "%s" % _fmt_len(
                 max(0.0, layout.total_used_length_cm - layout.area_bound_length_cm))),
         ]
@@ -275,9 +306,9 @@ def build_report_html(layout: LayoutResult, scan: Optional[ScanResult] = None,
         ratio = (layout.interior_free_area_cm2 /
                  max(1.0, layout.roll_width_cm * layout.total_used_length_cm))
         summary_rows += [
-            ("卷内空档（不含卷尾）", "%.2f㎡（%.1f%%）"
+            ("卷内空档", "%.2f㎡（%.1f%%）"
              % (layout.interior_free_area_cm2 / 10000.0, ratio * 100)),
-            ("卷尾剩余（不计入利用率）", "%s" % _fmt_len(layout.tail_length_cm)),
+            ("卷尾剩余（不计利用率）", "%s" % _fmt_len(layout.tail_length_cm)),
         ]
     summary_rows.append(("张数核对", count_text))
     h.append("<table cellspacing='1' cellpadding='0' bgcolor='#edf1f6' style='%s;margin-bottom:14px;'>" % css_table)
@@ -288,6 +319,41 @@ def build_report_html(layout: LayoutResult, scan: Optional[ScanResult] = None,
                  % (label_cell + " bgcolor='#f4f7fb'", k,
                     "style='%s' bgcolor='%s'" % (css_td, row_bg), v))
     h.append("</table>")
+
+    if layout.overall_utilization < UTIL_TARGET:
+        plan = plan_fillers(layout)
+        if plan is not None:
+            h.append("<h3 style='margin:16px 0 6px 0;color:#b26a00;font-size:11pt;'>"
+                     "95% 利用率目标</h3>")
+            h.append("<div style='margin-bottom:4px;'>当前 <b>%s</b>，目标 95%%：纯重排需缩短用布 "
+                     "<b>%s</b>（至 %s）；现有空档 %.2f㎡，补图还差 <b>%.2f㎡</b>。</div>"
+                     % (_fmt_util(plan.utilization), _fmt_len(plan.shortfall_cm),
+                        _fmt_len(plan.target_length_cm),
+                        plan.hole_area_cm2 / 10000.0, plan.needed_area_cm2 / 10000.0))
+            reach = layout.reachable_utilization
+            if reach is not None and reach < UTIL_TARGET:
+                h.append("<div style='margin-bottom:4px;'>参考有效宽度占比 %s（仅供参考），"
+                         "补图比重排更有效。</div>" % _fmt_util(reach))
+            if not plan.batch_can_fill:
+                h.append("<div style='margin-bottom:4px;color:#b26a00;'>本批最窄 %s，"
+                         "放不进现有空档，需另补窄幅图稿。</div>"
+                         % _fmt_len(plan.min_artwork_side_cm))
+            if plan.specs:
+                h.append("<div style='margin-bottom:2px;'>建议补图尺寸（填入空档、不加用布；"
+                         "可旋转 90°）：</div>")
+                h.append("<ul style='margin:2px 0 6px 20px;'>")
+                for s in plan.specs:
+                    h.append("<li>%s</li>" % esc(s.text))
+                h.append("</ul>")
+                h.append("<div style='margin-bottom:4px;'>预计利用率 <b>%s</b>%s</div>"
+                         % (_fmt_util(plan.projected_utilization),
+                            "（达到 95%）" if plan.reaches_target else "，仍未达到 95%"))
+            else:
+                h.append("<div style='margin-bottom:4px;'>无 ≥5cm 可补空档，补图无法达标。</div>")
+            if not plan.reaches_target:
+                h.append("<div style='margin-bottom:4px;color:#c0392b;'>空档补满最高 %s，"
+                         "仍达不到 95%%。</div>"
+                         % _fmt_util(plan.max_utilization))
 
     if layout.rolls:
         h.append("<h3 style='margin:16px 0 6px 0;color:#263244;font-size:11pt;'>%s</h3>"
@@ -333,19 +399,16 @@ def build_report_html(layout: LayoutResult, scan: Optional[ScanResult] = None,
         h.append("</table>")
         if layout.page_mode:
             h.append("<div style='color:#7a8595;font-size:8.5pt;margin:6px 0 0 0;'>"
-                     "页=页码；用布=实际用布 / 页面长度；空档=卷内空档；卷尾=卷尾剩余；理想=纯面积极限。"
-                     "利用率 = 图稿面积 ÷（卷宽 × 实际用布），卷尾未用部分不计入。</div>")
+                     "利用率 = 图稿面积 ÷（卷宽 × 实际用布），卷尾不计入；理想 = 纯面积极限。</div>")
         else:
             h.append("<div style='color:#7a8595;font-size:8.5pt;margin:6px 0 0 0;'>"
-                     "卷=卷号；用布=实际用布长度；空档=卷内空档；卷尾=卷尾剩余；理想=纯面积极限。"
-                     "利用率 = 排入面积 ÷（卷宽 × 实际用布），卷尾未用部分不计入，可按需留作他用；"
-                     "「占卷长」只是实际用布占设定卷长的比例，卷长设得越大该值越低，"
-                     "不代表排得松。利用率按外接矩形计算。</div>")
+                     "利用率 = 排入面积 ÷（卷宽 × 实际用布），卷尾不计入；"
+                     "「占卷长」= 实际用布 ÷ 设定卷长，仅作参考。</div>")
 
     if layout.suggestions:
         h.append("<h3 style='margin:16px 0 6px 0;color:#b26a00;font-size:11pt;'>卷内空档补图建议（不含卷尾）</h3>")
-        h.append("<div style='color:#7a8595;font-size:8.5pt;margin-bottom:4px;'>仅统计图与图之间的卷内空档；卷尾剩余不在此列。"
-                 "以下尺寸可补图，旋转 90° 也可用；可选择上传补图填入空档。</div>")
+        h.append("<div style='color:#7a8595;font-size:8.5pt;margin-bottom:4px;'>"
+                 "仅统计图间空档（不含卷尾）；以下尺寸可补图，可旋转 90°，也可上传补图填入。</div>")
         h.append("<ul style='margin:4px 0 10px 20px;'>")
         for s in layout.suggestions:
             h.append("<li>第 %d 卷：<b>%s</b></li>" % (s.roll_index, esc(s.text)))
@@ -425,7 +488,7 @@ def build_report_html(layout: LayoutResult, scan: Optional[ScanResult] = None,
             h.append("</ul>")
 
     h.append("<div style='color:#9aa4b2;font-size:8.5pt;margin-top:16px;'>"
-             "排版明细请点击界面上的「排版明细…」查看；导出时会同时生成文本报表。</div>")
+             "明细请点「排版明细…」；导出时同时生成文本报表。</div>")
     h.append("</body></html>")
     result = "".join(h)
     return result

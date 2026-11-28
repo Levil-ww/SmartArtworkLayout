@@ -145,17 +145,17 @@ def scan_files(paths: List[Path], label: str = "剩余清单",
     for p in paths:
         path = Path(p)
         if not path.is_file():
-            warnings.append("清单中的文件不存在或已移动，已跳过：%s" % path)
+            warnings.append("图稿文件不存在或已移动，已跳过：%s" % path)
             missing += 1
             continue
         if path.suffix.lower() not in SUPPORTED_EXTS:
-            warnings.append("清单中的文件格式不支持，已跳过：%s" % path.name)
+            warnings.append("图稿文件格式不支持，已跳过：%s" % path.name)
             continue
         item = _load_item(path, len(items) + 1, warnings)
         if item is not None:
             items.append(item)
     if not items:
-        warnings.append("剩余清单里没有可用的图稿文件。")
+        warnings.append("没有可用的图稿文件。")
 
     folder = Path(paths[0]).parent if paths else Path(label)
     return ScanResult(

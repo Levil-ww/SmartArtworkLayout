@@ -21,6 +21,9 @@ from dataclasses import dataclass
 from typing import Callable, List, Optional, Sequence, Tuple
 
 from .models import (
+    UTIL_TARGET,
+    FillerPlan,
+    FillerSpec,
     ImageItem,
     LayoutResult,
     Placement,
@@ -1996,7 +1999,9 @@ def _improve_combine_long_gap(roll: _PackResult, W: int, L: int, gap: int,
                     if zw <= gw and zh <= gh:
                         cands.append((-(w * h), q, w, h, rot, zw, zh, xo, yo))
                         break
-            cands.sort()
+            # 显式按面积排序：元组里含 _Packed 对象，面积相同时若直接 sort()
+            # 会退回比较 _Packed，触发 TypeError（同尺寸图批次必现）。
+            cands.sort(key=lambda t: t[0])
             for _, obj, w, h, rot, zw, zh, xo, yo in cands[:8]:
                 trial = [q for q in current if q is not obj]
                 trial.append(_Packed(obj.item, int(round(gx + xo)),
@@ -2510,7 +2515,133 @@ def add_fillers(layout: LayoutResult, items: List[ImageItem]) -> LayoutResult:
                    geom_bound_length_cm=units_to_cm(geom_bound),
                    unplaced=unplaced, suggestions=suggestions[:8],
                    filler_indices=layout.filler_indices + [i.index for i in items],
-                   original_utilization=(layout.original_utilization if layout.original_utilization is not None
-                                         else layout.overall_utilization))
+                   original_utilization=(layout.original_utilization if layout.original_utilization
+                                         is not None else layout.overall_utilization))
 
 
+def remove_fillers(layout: LayoutResult, indices: List[int]) -> LayoutResult:
+    """从当前排版中移除指定补图；原图位置与用布长度保持不变。"""
+    from dataclasses import replace
+
+    drop = set(indices)
+    if not drop:
+        return layout
+    rolls = []
+    for r in layout.rolls:
+        placements = [p for p in r.placements if p.item.index not in drop]
+        rolls.append(replace(r, placements=placements,
+                             free_rects_cm=_free_regions_cm(
+                                 placements, r.width_cm, r.max_length_cm)))
+    filler_indices = [i for i in layout.filler_indices if i not in drop]
+    suggestions = []
+    for roll in rolls:
+        if roll.interior_free_ratio >= 0.03:
+            suggestions.extend(_make_suggestions(roll, layout.gap_cm))
+    suggestions.sort(key=lambda s: -s.area_cm2)
+    placed_rects = [_ItemRect(p.item, cm_to_units(p.item.actual_w_cm),
+                              cm_to_units(p.item.actual_h_cm))
+                    for r in rolls for p in r.placements]
+    area_bound, _, geom_bound = _length_bounds(placed_rects, cm_to_units(layout.roll_width_cm),
+                                                cm_to_units(layout.gap_cm))
+    return replace(layout,
+                   items=[i for i in layout.items if i.index not in drop],
+                   rolls=rolls,
+                   unplaced=[i for i in layout.unplaced if i.index not in drop],
+                   excluded=[i for i in layout.excluded if i.index not in drop],
+                   suggestions=suggestions[:8],
+                   area_bound_length_cm=units_to_cm(area_bound),
+                   geom_bound_length_cm=units_to_cm(geom_bound),
+                   filler_indices=filler_indices,
+                   original_utilization=(layout.original_utilization if filler_indices else None))
+
+
+def plan_fillers(layout: LayoutResult, target: float = UTIL_TARGET,
+                 chunk_cm: float = 200.0, margin_cm: float = 0.3,
+                 max_fillers: int = 12) -> Optional[FillerPlan]:
+    """计算补到目标利用率所需的补图尺寸与数量。
+
+    只在「实际用布长度内」的空档里补图：不增加用布长度，可真实抬高利用率；
+    卷尾剩余不计入（往卷尾补图会拉长用布，反而拉低利用率）。
+    每给出一个尺寸都先用 add_fillers 实际插入验证，保证按建议尺寸补图放得进去。
+    """
+    W = layout.roll_width_cm
+    H = layout.total_used_length_cm
+    if not layout.rolls or W <= 0 or H <= 0 or target <= 0:
+        return None
+    gap = layout.gap_cm
+    min_side = 5.0
+    base_area = layout.packed_area_cm2
+    needed = max(0.0, target * W * H - base_area)
+    target_length = base_area / (W * target) if target > 0 else H
+
+    def usable_holes(lay: LayoutResult) -> List[Tuple[float, float]]:
+        """按补图实际使用的空闲矩形口径取空档，保证建议尺寸真的能放进。"""
+        out: List[Tuple[float, float]] = []
+        for roll in lay.rolls:
+            wu = cm_to_units(roll.width_cm)
+            lu = cm_to_units(roll.used_length_cm)
+            gu = max(0, cm_to_units(gap))
+            packed = [_Packed(p.item, cm_to_units(p.x_cm), cm_to_units(p.y_cm),
+                              cm_to_units(p.w_cm), cm_to_units(p.h_cm), p.rotated)
+                      for p in roll.placements]
+            for (_fx, _fy, fw, fh) in _free_from_placed(packed, wu, lu, gu):
+                w = units_to_cm(fw) - gap - margin_cm
+                h = units_to_cm(fh) - gap - margin_cm
+                if w >= min_side and h >= min_side:
+                    out.append((w, h))
+        return out
+
+    hole_area = 0.0
+    narrow = 0.0
+    for r in layout.rolls:
+        for (_x, _y, fw, fh) in r.interior_free_rects_cm:
+            w, h = fw - gap - margin_cm, fh - gap - margin_cm
+            if w >= min_side and h >= min_side:
+                hole_area += w * h
+            else:
+                narrow += max(0.0, w * h)
+
+    specs: List[FillerSpec] = []
+    cur = layout
+    next_index = max((i.index for i in layout.items), default=0) + 1
+    for _ in range(max_fillers):
+        if cur.overall_utilization + 1e-9 >= target:
+            break
+        holes = usable_holes(cur)
+        if not holes:
+            break
+        w, h = max(holes, key=lambda t: t[0] * t[1])
+        w = math.floor(w * 10) / 10.0
+        h = math.floor(min(h, chunk_cm) * 10) / 10.0
+        if w < min_side or h < min_side:
+            break
+        item = ImageItem(index=next_index, path=layout.folder / ("_filler_%d" % next_index),
+                         filename="补图建议 %d" % next_index, width_px=1, height_px=1,
+                         dpi_x=150, dpi_y=150, mode="RGB",
+                         actual_w_cm=w, actual_h_cm=h)
+        nxt = add_fillers(cur, [item])
+        if nxt.filler_packed_count <= cur.filler_packed_count:
+            break
+        specs.append(FillerSpec(w, h, 1, round(w + gap + margin_cm, 2),
+                                round(h + gap + margin_cm, 2)))
+        cur = nxt
+        next_index += 1
+
+    projected = cur.overall_utilization
+    max_util = min(1.0, max(projected, (base_area + hole_area) / (W * H)))
+    return FillerPlan(
+        target=target,
+        utilization=layout.overall_utilization,
+        used_length_cm=H,
+        target_length_cm=target_length,
+        needed_area_cm2=needed,
+        hole_area_cm2=hole_area,
+        narrow_hole_cm2=narrow,
+        specs=specs,
+        planned_area_cm2=sum(s.area_cm2 for s in specs),
+        projected_utilization=projected,
+        max_utilization=max_util,
+        reaches_target=(needed <= 0 or projected + 1e-9 >= target),
+        batch_can_fill=layout.fillable_hole_area_cm2 > 0,
+        min_artwork_side_cm=layout.min_artwork_side_cm,
+    )

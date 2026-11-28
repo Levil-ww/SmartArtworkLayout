@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from app.models import ImageItem, ScanResult, Placement, RollLayout, LayoutResult
-from app.packer import build_layout, add_fillers
+from app.packer import build_layout, add_fillers, plan_fillers
 
 def item(i, w, h):
     return ImageItem(i, Path(f'{i}.png'), f'{i}.png', 100, 100, 150, 150, 'RGB', w, h)
@@ -28,6 +28,24 @@ class FillerTests(unittest.TestCase):
         self.assertEqual(result.filler_count, 2)
         self.assertEqual(result.filler_packed_count, 1)
         self.assertAlmostEqual(result.original_utilization, base.overall_utilization)
+
+
+class PlanTests(unittest.TestCase):
+    def test_plan_sizes_fit_and_reach_95(self):
+        scan = ScanResult(Path('.'), [item(1, 60, 100)], None, '')
+        lay = build_layout(scan, 150, 1000, 0.3, budget_sec=0, single_roll=True)
+        plan = plan_fillers(lay)
+        self.assertIsNotNone(plan)
+        self.assertGreater(plan.needed_area_cm2, 0)
+        self.assertTrue(plan.reaches_target)
+        self.assertTrue(plan.specs)
+        fillers = [item(100 + k, s.w_cm, s.h_cm) for k, s in enumerate(plan.specs)]
+        filled = add_fillers(lay, fillers)
+        self.assertEqual(filled.filler_packed_count, len(fillers))
+        self.assertEqual(filled.rolls[0].used_length_cm, lay.rolls[0].used_length_cm)
+        self.assertAlmostEqual(filled.overall_utilization, plan.projected_utilization, places=6)
+        self.assertGreaterEqual(filled.overall_utilization, 0.95)
+
 
 if __name__ == '__main__': unittest.main()
 

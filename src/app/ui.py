@@ -31,6 +31,8 @@ from PyQt5.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QMessageBox,
     QProgressBar,
@@ -47,9 +49,8 @@ from PyQt5.QtWidgets import (
 )
 
 from .exporter import ExportCancelled, export_layout
-from .handoff import read_remaining_list, write_remaining_list
-from .models import ExportResult, ImageItem, LayoutResult, ScanResult
-from .packer import build_layout, add_fillers
+from .models import UTIL_TARGET, ExportResult, ImageItem, LayoutResult, ScanResult
+from .packer import add_fillers, build_layout, plan_fillers, remove_fillers
 from .anytime import search_until_stopped
 from .report import build_report_html, write_report
 from .naming import natural_key
@@ -250,6 +251,61 @@ class DetailDialog(QDialog):
         close.clicked.connect(self.accept)
         btns.addWidget(close)
         v.addLayout(btns)
+
+
+class FillerRemoveDialog(QDialog):
+    """列出当前排版中的补图，供用户选择性删除。"""
+
+    def __init__(self, layout: LayoutResult, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("删除补图")
+        self.resize(580, 380)
+        self.picked: List[int] = []
+        v = QVBoxLayout(self)
+        tip = QLabel("删除只针对当前排版中的补图，原图位置与用布长度保持不变。"
+                     "按住 Ctrl/Shift 可多选。")
+        tip.setWordWrap(True)
+        tip.setStyleSheet("color:#5b6676;")
+        v.addWidget(tip)
+        packed = {p.item.index for r in layout.rolls for p in r.placements}
+        fillers = sorted((i for i in layout.items if i.index in layout.filler_indices),
+                         key=lambda i: i.index)
+        self.list = QListWidget()
+        self.list.setSelectionMode(QListWidget.ExtendedSelection)
+        for it in fillers:
+            state = "已排入" if it.index in packed else "未排入"
+            row = QListWidgetItem("「%s」  %s  %s" % (it.filename, it.actual_text, state))
+            row.setData(Qt.UserRole, it.index)
+            row.setToolTip(str(it.path))
+            self.list.addItem(row)
+        self.list.selectAll()
+        v.addWidget(self.list, 1)
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        b_sel = QPushButton("删除选中")
+        b_sel.setDefault(True)
+        b_sel.clicked.connect(self._delete_selected)
+        b_all = QPushButton("全部删除")
+        b_all.clicked.connect(self._delete_all)
+        b_cancel = QPushButton("取消")
+        b_cancel.clicked.connect(self.reject)
+        btns.addWidget(b_sel)
+        btns.addWidget(b_all)
+        btns.addWidget(b_cancel)
+        v.addLayout(btns)
+
+    def _delete_selected(self):
+        picked = [self.list.item(i).data(Qt.UserRole)
+                  for i in range(self.list.count()) if self.list.item(i).isSelected()]
+        if not picked:
+            QMessageBox.information(self, "删除补图", "请先选中要删除的补图。")
+            return
+        self.picked = picked
+        self.accept()
+
+    def _delete_all(self):
+        self.picked = [self.list.item(i).data(Qt.UserRole) for i in range(self.list.count())]
+        self.accept()
 
 
 THUMB_BUCKETS = (96, 160, 256, 384, 512, 768, 1024, 1536, 2048, 3072)
@@ -678,7 +734,9 @@ class PreviewCanvas(QWidget):
                     fill.setAlpha(170)
                     p.fillRect(rect, fill)
 
-                color = QColor(PALETTE[(pl.item.index - 1) % len(PALETTE)])
+                is_filler = (self.layout_result is not None
+                             and pl.item.index in self.layout_result.filler_indices)
+                color = QColor("#d97706") if is_filler else QColor(PALETTE[(pl.item.index - 1) % len(PALETTE)])
                 p.setPen(QPen(color.darker(150), 1))
                 p.setBrush(Qt.NoBrush)
                 p.drawRect(rect)
@@ -688,17 +746,17 @@ class PreviewCanvas(QWidget):
                     p.setPen(QPen(QColor('#dc2626'), 3))
                     p.drawRect(rect.adjusted(1, 1, -1, -1))
 
-                # 编号角标（保留标注，尽量少遮挡花型）
+                # 编号角标（保留标注，尽量少遮挡花型）；补图用橙色「补」标出
                 if rw > 20 and rh > 12:
-                    label = "#%d" % pl.item.index
+                    label = ("补%d" % pl.item.index) if is_filler else ("#%d" % pl.item.index)
                     bw = min(fm_label.horizontalAdvance(label) + 8, rw - 4)
                     bh = min(fm_label.height(), rh - 4)
                     badge = QRectF(rx + 2, ry + 2, bw, bh)
                     p.setPen(Qt.NoPen)
-                    p.setBrush(QColor(255, 255, 255, 210))
+                    p.setBrush(QColor(255, 237, 213, 235) if is_filler else QColor(255, 255, 255, 210))
                     p.drawRoundedRect(badge, 3, 3)
                     p.setBrush(Qt.NoBrush)
-                    p.setPen(QColor("#1b2430"))
+                    p.setPen(QColor("#b45309") if is_filler else QColor("#1b2430"))
                     p.setFont(font_label)
                     p.drawText(badge, Qt.AlignCenter, label)
 
@@ -726,23 +784,8 @@ class PreviewCanvas(QWidget):
                    "卷宽横向、卷长向下（0 在卷头）；蓝线 = 实际用布长度；↻ = 图稿旋转 90°；"
                    "滚轮缩放、按住左键拖动平移")
 
-        # 选择模式：框选矩形 + 常驻提示条，让用户明确当前处于选择状态
+        # 选择模式：框选矩形（提示条由滚动视口上的 QLabel 固定显示）
         if self.select_printed_mode:
-            p.setFont(font_small)
-            hint = ("框选模式：拖动鼠标框选多张图稿；单击切换单张；"
-                    "按住 Ctrl/Shift 拖动可取消选择　已选 %d 张" % len(self.selected_printed))
-            bw = fm_small.horizontalAdvance(hint) + 24
-            bh = fm_small.height() + 10
-            bx = max(visible.left(), 0) + 10
-            by = max(visible.top(), 0) + 10
-            banner = QRectF(bx, by, bw, bh)
-            p.setPen(Qt.NoPen)
-            p.setBrush(QColor(220, 38, 38, 235))
-            p.drawRoundedRect(banner, 5, 5)
-            p.setBrush(Qt.NoBrush)
-            p.setPen(QColor("#ffffff"))
-            p.drawText(banner, Qt.AlignCenter, hint)
-
             if self._rubber_origin is not None and self._rubber_current is not None:
                 o, c = self._rubber_origin, self._rubber_current
                 band = QRectF(min(o.x(), c.x()), min(o.y(), c.y()),
@@ -795,6 +838,7 @@ class MainWindow(QMainWindow):
         self.layout_worker: Optional[LayoutWorker] = None
         self.export_worker: Optional[ExportWorker] = None
         self._last_dir = str(Path.home())
+        self._pending_fillers: List[ImageItem] = []
 
         self.setWindowTitle("图稿自动智能排版")
         self.resize(1420, 920)
@@ -827,16 +871,17 @@ class MainWindow(QMainWindow):
         row1.addWidget(self.btn_choose)
         row1.addWidget(self.btn_choose_files)
         row1.addWidget(self.edit_path, 1)
-        self.btn_import_rest = QPushButton("导入剩余清单…")
-        self.btn_import_rest.setMinimumWidth(126)
-        self.btn_import_rest.setToolTip("选择上一卷导出的剩余清单（csv/txt），作为本卷的批次接着排")
-        self.btn_import_rest.clicked.connect(self.import_remaining)
-        row1.addWidget(self.btn_import_rest)
         self.btn_fill = QPushButton("上传补图…")
         self.btn_fill.setToolTip("选择可参与印刷的图稿，只填入当前卷内空档")
         self.btn_fill.setEnabled(False)
         self.btn_fill.clicked.connect(self.upload_fillers)
         row1.addWidget(self.btn_fill)
+        self.btn_remove_fill = QPushButton("删除补图…")
+        self.btn_remove_fill.setMinimumWidth(92)
+        self.btn_remove_fill.setToolTip("删除误传的补图；原图位置与用布长度不变")
+        self.btn_remove_fill.setEnabled(False)
+        self.btn_remove_fill.clicked.connect(self.delete_fillers)
+        row1.addWidget(self.btn_remove_fill)
         root.addLayout(row1)
 
         # 第二行：参数与操作
@@ -874,7 +919,9 @@ class MainWindow(QMainWindow):
         self.combo_budget.addItems(["自动搜索", "关闭", "3 秒", "5 秒", "10 秒", "20 秒", "60 秒"])
         self.combo_budget.setCurrentText("自动搜索")
         self.combo_budget.setFixedWidth(90)
-        self.combo_budget.setToolTip("自动搜索会反复试排；连续 4 轮未改进或搜索达到 150 秒后，完成当前轮并自动采用最佳方案。也可提前停止。")
+        self.combo_budget.setToolTip("自动搜索会逐轮加大搜索预算；达到 95% 且连续 4 轮未改进，"
+                                     "或搜索达到 150 秒后自动采用最佳方案。低于 95% 时会继续加深搜索，"
+                                     "也可随时点「停止并采用最优」。")
         row2.addWidget(self.combo_budget)
         row2.addWidget(QLabel("排版模式"))
         self.combo_mode = QComboBox()
@@ -883,7 +930,7 @@ class MainWindow(QMainWindow):
         self.combo_mode.setFixedWidth(76)
         self.combo_mode.setToolTip("多页：以卷长作为每页长度，自动逐页排完全部图稿\n"
                                    "单页：只把当前这一页排满，排不下的图稿列入未排清单，"
-                                   "可导出后留给下一卷接着排")
+                                   "可点击「新窗口排剩余图稿」接着排")
         row2.addWidget(self.combo_mode)
         row2.addWidget(QLabel("压缩"))
         self.combo_comp = QComboBox()
@@ -903,18 +950,18 @@ class MainWindow(QMainWindow):
         self.btn_export.setMinimumWidth(104)
         self.btn_export.setEnabled(False)
         self.btn_export.clicked.connect(self.export_tiff)
-        self.btn_export_rest = QPushButton("导出剩余清单…")
-        self.btn_export_rest.setMinimumWidth(126)
-        self.btn_export_rest.setEnabled(False)
-        self.btn_export_rest.setToolTip("把本卷没排进的图稿导出成清单，下一卷用「导入剩余清单」接着排")
-        self.btn_export_rest.clicked.connect(self.export_remaining)
+        self.btn_open_rest = QPushButton("新窗口排剩余图稿")
+        self.btn_open_rest.setMinimumWidth(142)
+        self.btn_open_rest.setEnabled(False)
+        self.btn_open_rest.setToolTip("把本页未排入的图稿直接带入新窗口，继承当前参数并自动继续排版；原窗口保持不变")
+        self.btn_open_rest.clicked.connect(self.open_remaining_window)
         self.btn_new = QPushButton("新建窗口")
         self.btn_new.setMinimumWidth(82)
         self.btn_new.clicked.connect(self.open_new_window)
         row2.addWidget(self.btn_start)
         row2.addWidget(self.btn_stop_layout)
         row2.addWidget(self.btn_export)
-        row2.addWidget(self.btn_export_rest)
+        row2.addWidget(self.btn_open_rest)
         row2.addWidget(self.btn_new)
         root.addLayout(row2)
 
@@ -962,6 +1009,8 @@ class MainWindow(QMainWindow):
         self.art_table.setColumnWidth(2, 110)
         self.art_table.setColumnWidth(3, 66)
         self.art_table.setColumnWidth(4, 52)
+        self.art_table.setToolTip("双击任意一行可删除：补图只移除补图块；原图会从批次移除，需重新排版")
+        self.art_table.cellDoubleClicked.connect(self._on_art_double_clicked)
         left_layout.addWidget(self.art_table, 1)
         left.setMinimumWidth(300)
         left.setMaximumWidth(780)
@@ -1026,6 +1075,13 @@ class MainWindow(QMainWindow):
         self.canvas = PreviewCanvas()
         self.canvas.selectionChanged.connect(self._printed_selection_changed)
         self.scroll.setWidget(self.canvas)
+        # 框选模式提示条固定在滚动视口左上角。画在画布内容里会随内容滚动，
+        # 并在局部重绘时被反复写进画布，留下红色重影。
+        self.select_hint = QLabel(self.scroll.viewport())
+        self.select_hint.setObjectName("selectHint")
+        self.select_hint.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.select_hint.move(10, 10)
+        self.select_hint.hide()
         card_layout.addWidget(self.scroll, 1)
         center_layout.addWidget(preview_card, 1)
         center.setMinimumWidth(420)
@@ -1058,7 +1114,7 @@ class MainWindow(QMainWindow):
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
         splitter.setStretchFactor(2, 0)
-        splitter.setSizes([380, 720, 460])
+        splitter.setSizes([600, 800, 500])
         root.addWidget(splitter, 1)
 
         # 底部
@@ -1111,6 +1167,8 @@ class MainWindow(QMainWindow):
         QPushButton#selectMode:checked { background:#dc2626; color:#ffffff; border:1px solid #dc2626;
                                          font-weight:bold; }
         QPushButton#selectMode:checked:hover { background:#b91c1c; border-color:#b91c1c; }
+        QLabel#selectHint { background:#dc2626; color:#ffffff; border-radius:5px;
+                            padding:5px 12px; font-size:8.5pt; }
         QScrollArea { background:#ffffff; border:1px solid #e0e5ec; border-radius:6px; }
         QProgressBar { border:1px solid #d6dce5; border-radius:3px; background:#ffffff;
                        text-align:center; font-size:8pt; }
@@ -1174,39 +1232,19 @@ class MainWindow(QMainWindow):
             label = "手动选择 %d 张（来自 %d 个文件夹）" % (len(scan.items), len(dirs))
         self._load_scan(scan, label)
 
-    def import_remaining(self):
-        """导入上一卷的剩余清单，作为本卷的批次接着排。"""
-        path, _ = QFileDialog.getOpenFileName(
-            self, "导入剩余清单", self._last_dir,
-            "剩余清单 (*.csv *.txt);;所有文件 (*.*)")
-        if not path:
-            return
-        paths = read_remaining_list(Path(path))
-        if not paths:
-            QMessageBox.warning(
-                self, "导入失败",
-                "清单里没有读到可用的图稿路径。\n"
-                "请确认使用的是本程序导出的剩余清单，且图稿文件没有被移动或删除。")
-            return
-        self._last_dir = str(Path(path).parent)
-        scan = scan_files(paths)
-        if not scan.items:
-            QMessageBox.warning(self, "导入失败",
-                                "清单中的图稿文件都不存在或无法读取，请检查图稿是否被移动。")
-            return
-        self._load_scan(scan, "%s（剩余清单：%s）" % (scan.folder, Path(path).name))
-
     def _load_scan(self, scan: ScanResult, path_label: str):
         self.scan_result = scan
         self.layout_result = None
         self.export_result = None
+        self._pending_fillers = []
         self.canvas.set_layout(None)
         self.btn_select_printed.setChecked(False)
         self.btn_select_printed.setEnabled(False)
         self.btn_export.setEnabled(False)
-        self.btn_export_rest.setEnabled(False)
+        self.btn_open_rest.setEnabled(False)
         self.btn_detail.setEnabled(False)
         self.btn_fill.setEnabled(False)
+        self.btn_remove_fill.setEnabled(False)
         self.lbl_layout_stat.setText("")
         self.edit_path.setText(path_label)
         self.setWindowTitle("图稿自动智能排版 - %s" % scan.folder.name)
@@ -1229,18 +1267,28 @@ class MainWindow(QMainWindow):
         return "　".join(parts)
 
     def _populate_art_table(self, layout: Optional[LayoutResult] = None):
-        """刷新左侧图稿清单，状态列标出每张图稿是否已排入。"""
+        """刷新左侧图稿清单，状态列标出每张图稿是否已排入；补图单列在末尾。"""
         scan = self.scan_result
-        items = list(scan.items) if scan is not None else []
+        originals = list(scan.items) if scan is not None else []
         packed = set()
+        fillers = []
         if layout is not None:
             packed = {p.item.index for r in layout.rolls for p in r.placements}
+            fillers = sorted((i for i in layout.items if i.index in layout.filler_indices),
+                             key=lambda i: i.index)
+        rows = [(it, False) for it in originals] + [(it, True) for it in fillers]
         table = self.art_table
-        table.setRowCount(len(items))
-        packed_n = unplaced_n = excluded_n = 0
-        for row, it in enumerate(items):
+        table.setRowCount(len(rows))
+        packed_n = unplaced_n = excluded_n = filler_packed_n = 0
+        for row, (it, is_filler) in enumerate(rows):
             if layout is None:
                 status, color = "未排", "#7a8595"
+            elif is_filler:
+                if it.index in packed:
+                    status, color = "补图·已排入", "#b26a00"
+                    filler_packed_n += 1
+                else:
+                    status, color = "补图·未排入", "#c0392b"
             elif it.excluded:
                 status, color = "已排除", "#7a8595"
             elif it.index in packed:
@@ -1258,6 +1306,9 @@ class MainWindow(QMainWindow):
                       it.named_text, status]
             for col, val in enumerate(values):
                 cell = QTableWidgetItem(val)
+                if col == 0:
+                    cell.setData(Qt.UserRole, it.index)
+                    cell.setData(Qt.UserRole + 1, is_filler)
                 if col == 1:
                     cell.setToolTip(str(it.path))
                 if col in (0, 2, 3, 4):
@@ -1266,12 +1317,70 @@ class MainWindow(QMainWindow):
                     cell.setForeground(QColor(color))
                 table.setItem(row, col, cell)
         if layout is None:
-            self.lbl_list_summary.setText("共 %d 张 · 待排版" % len(items))
+            self.lbl_list_summary.setText("共 %d 张 · 待排版" % len(originals))
         else:
-            summary = "共 %d 张 · 已排 %d · 未排 %d" % (len(items), packed_n, unplaced_n)
+            summary = "共 %d 张 · 已排 %d · 未排 %d" % (len(originals), packed_n, unplaced_n)
             if excluded_n:
                 summary += " · 已排除 %d" % excluded_n
+            if fillers:
+                summary += " · 补图 %d（已排 %d）" % (len(fillers), filler_packed_n)
             self.lbl_list_summary.setText(summary)
+
+    def _on_art_double_clicked(self, row: int, _col: int):
+        """双击图稿清单：补图只移除补图块；原图从批次移除后需重新排版。"""
+        cell = self.art_table.item(row, 0)
+        if cell is None:
+            return
+        index = cell.data(Qt.UserRole)
+        if index is None:
+            return
+        is_filler = bool(cell.data(Qt.UserRole + 1))
+        layout = self.layout_result
+
+        if is_filler:
+            if layout is None:
+                return
+            item = next((i for i in layout.items if i.index == index), None)
+            if item is None:
+                return
+            if QMessageBox.question(
+                    self, "删除补图",
+                    "从当前排版中删除补图「%s」？\n"
+                    "只移除这张补图，原图位置与用布长度不变。" % item.filename,
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return
+            result = remove_fillers(layout, [index])
+            self._layout_done(result, post_checks=False)
+            self.lbl_status.setText(
+                "已删除补图「%s」；原图位置与用布长度不变" % item.filename)
+            return
+
+        scan = self.scan_result
+        if scan is None:
+            return
+        item = next((i for i in scan.items if i.index == index), None)
+        if item is None:
+            return
+        if QMessageBox.question(
+                self, "移除图稿",
+                "从当前批次移除图稿「%s」？\n"
+                "原文件不会删除；移除后需要重新排版。" % item.filename,
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        # 保留已上传的补图，重新排版后自动重新插入。
+        saved_fillers = []
+        if layout is not None and layout.filler_indices:
+            filler_ids = set(layout.filler_indices)
+            saved_fillers = [i for i in layout.items if i.index in filler_ids]
+        remaining = [i for i in scan.items if i.index != index]
+        new_scan = ScanResult(scan.folder, remaining, None,
+                              "已从图稿清单移除 1 张", list(scan.warnings))
+        self._load_scan(new_scan, self.edit_path.text() + "（已移除 1 张）")
+        self._pending_fillers = saved_fillers
+        self.lbl_status.setText(
+            "已移除「%s」，剩余 %d 张；点击「开始排版」重新排版%s"
+            % (item.filename, len(remaining),
+               "（补图会自动重新插入）" if saved_fillers else ""))
 
     def _show_report_placeholder(self):
         self._set_report_html(
@@ -1305,6 +1414,13 @@ class MainWindow(QMainWindow):
         else:
             apply_exclusion(self.scan_result, False)
 
+        # 重新排版时保留已上传的补图，排版完成后自动重新插入（补图只填空档，不参与重排）。
+        self._pending_fillers = []
+        if self.layout_result is not None and self.layout_result.filler_indices:
+            filler_ids = set(self.layout_result.filler_indices)
+            self._pending_fillers = [i for i in self.layout_result.items
+                                     if i.index in filler_ids]
+
         width = float(self.combo_width.currentText().split()[0]) / 10.0
         length = self.spin_length.value() / 10.0
         gap = self.spin_gap.value() / 10.0
@@ -1323,7 +1439,7 @@ class MainWindow(QMainWindow):
         self.btn_stop_layout.setVisible(continuous)
         self.btn_stop_layout.setEnabled(True)
         self.layout_worker.progress.connect(self.lbl_status.setText)
-        self.layout_worker.done.connect(self._layout_done)
+        self.layout_worker.done.connect(self._on_layout_worker_done)
         self.layout_worker.failed.connect(self._layout_failed)
         self.layout_worker.start()
 
@@ -1333,7 +1449,23 @@ class MainWindow(QMainWindow):
             self.btn_stop_layout.setEnabled(False)
             self.lbl_status.setText('正在完成当前轮，随后采用最佳方案…')
 
-    def _layout_done(self, layout: LayoutResult):
+    def _on_layout_worker_done(self, layout: LayoutResult):
+        """排版线程完成后，把之前上传的补图重新填回卷内空档。"""
+        fillers = self._pending_fillers
+        self._pending_fillers = []
+        if not fillers:
+            self._layout_done(layout)
+            return
+        next_index = max((i.index for i in layout.items), default=0) + 1
+        for offset, item in enumerate(fillers):
+            item.index = next_index + offset
+        result = add_fillers(layout, fillers)
+        self._layout_done(result)
+        self.lbl_status.setText(
+            "排版完成，已重新插入补图 %d/%d 张（补图只填空档，原图位置未变）"
+            % (result.filler_packed_count, len(fillers)))
+
+    def _layout_done(self, layout: LayoutResult, post_checks: bool = True):
         self.btn_stop_layout.setVisible(False)
         self._set_busy(False)
         self.progress.setVisible(False)
@@ -1344,13 +1476,12 @@ class MainWindow(QMainWindow):
         self.btn_select_printed.setChecked(False)
         self.btn_select_printed.setEnabled(bool(layout.packed_count))
         self.btn_export.setEnabled(True)
-        self.btn_export_rest.setEnabled(bool(layout.unplaced))
-        self.btn_export_rest.setToolTip(
-            "多页模式已在本次排版中自动把剩余图稿排入下一页；这里的清单只记录无法排入任何页面的图稿"
-            if layout.page_mode else
-            "把本卷没排进的图稿导出成清单，下一卷用「导入剩余清单」接着排")
+        self.btn_open_rest.setEnabled(
+            layout.single_roll and not layout.page_mode
+            and bool(layout.unplaced_originals))
         self.btn_detail.setEnabled(True)
-        self.btn_fill.setEnabled(not layout.page_mode and bool(layout.rolls) and layout.overall_utilization < 0.95)
+        self.btn_fill.setEnabled(bool(layout.rolls) and layout.overall_utilization < 0.95)
+        self.btn_remove_fill.setEnabled(bool(layout.filler_indices))
         self._set_report_html(build_report_html(layout, self.scan_result))
         self._populate_art_table(layout)
         unit = "页" if layout.page_mode else "卷"
@@ -1379,7 +1510,8 @@ class MainWindow(QMainWindow):
             self.lbl_status.setText("排版完成：%d 张已排入，%d 张未排入"
                                     % (layout.packed_count, len(layout.unplaced)))
         self._update_info_after_layout(layout)
-        self._post_layout_checks(layout)
+        if post_checks:
+            self._post_layout_checks(layout)
 
     def _update_info_after_layout(self, layout: LayoutResult):
         bound = ""
@@ -1407,6 +1539,7 @@ class MainWindow(QMainWindow):
                _fmt_util(layout.overall_utilization), bound))
 
     def _layout_failed(self, msg: str):
+        self._pending_fillers = []
         self.btn_stop_layout.setVisible(False)
         self._set_busy(False)
         self.progress.setVisible(False)
@@ -1415,8 +1548,8 @@ class MainWindow(QMainWindow):
         QMessageBox.critical(self, "排版失败", msg[-4000:])
 
     def _post_layout_checks(self, layout: LayoutResult):
-        # 卷内空档只做状态栏提示，不再弹「利用率低于 95%」的模态框：
-        # 卷尾剩余本来就不是图间空洞，且低利用率往往由卷宽与图宽组合决定。
+        # 卷内空档：状态栏常驻提示；利用率低于 95% 且还没补图时，再弹一次补图建议窗，
+        # 直接给出补到 95% 所需的补图尺寸与面积。
         if layout.low_utilization_rolls:
             ratio = (layout.interior_free_area_cm2 /
                      max(1.0, layout.roll_width_cm * layout.total_used_length_cm))
@@ -1433,8 +1566,65 @@ class MainWindow(QMainWindow):
                 % (layout.expected_count, layout.packed_count - layout.filler_packed_count,
                    abs(layout.expected_count - (layout.packed_count - layout.filler_packed_count))))
 
+        if layout.overall_utilization < UTIL_TARGET and layout.filler_count == 0:
+            self._warn_low_utilization(layout)
+
+    def _warn_low_utilization(self, layout: LayoutResult):
+        """利用率低于 95% 时弹窗，列出补到 95% 所需的补图尺寸。"""
+        plan = plan_fillers(layout)
+        if plan is None or plan.needed_area_cm2 <= 0:
+            return
+
+        def mm(v: float) -> str:
+            return "%.0f mm" % (v * 10.0)
+
+        lines = [
+            "当前利用率 %s，目标 95%%。本批用布 %s，卷内空档 %.2f㎡（可补空档 %.2f㎡）。"
+            % (_fmt_util(layout.overall_utilization), mm(plan.used_length_cm),
+               layout.interior_free_area_cm2 / 10000.0, plan.hole_area_cm2 / 10000.0),
+            "仅靠重排需把用布缩短 %s 才能到 95%%；补到 95%% 还需补 %.2f㎡。"
+            % (mm(plan.shortfall_cm), plan.needed_area_cm2 / 10000.0),
+        ]
+        reach = layout.reachable_utilization
+        if reach is not None and reach < UTIL_TARGET:
+            lines.append("本批参考有效宽度占比 %s（仅为参考、非可达值），"
+                         "补图比继续重排更有效。" % _fmt_util(reach))
+        if not plan.batch_can_fill:
+            lines.append("本批图稿（最窄 %s）的长宽组合都放不进现有空档，"
+                         "需要另补窄幅图稿。"
+                         % mm(plan.min_artwork_side_cm))
+        if plan.specs:
+            lines.append("")
+            lines.append("建议补图尺寸（只填卷内空档、不增加用布；可旋转 90°）：")
+            for spec in plan.specs[:6]:
+                lines.append("　· " + spec.text)
+            if len(plan.specs) > 6:
+                lines.append("　… 共 %d 项，详见左侧报表" % len(plan.specs))
+            lines.append("")
+            if plan.reaches_target:
+                lines.append("按以上尺寸补入后预计利用率 %s（达到 95%%）。"
+                             % _fmt_util(plan.projected_utilization))
+            else:
+                lines.append("按以上尺寸补入后预计 %s；即使补满所有空档最高也只有 %s，"
+                             "本批在当前用布内达不到 95%%。"
+                             % (_fmt_util(plan.projected_utilization),
+                                _fmt_util(plan.max_utilization)))
+        else:
+            lines.append("卷内没有 ≥5cm 的可补空档，无法通过补图达标。")
+
+        box = QMessageBox(self)
+        box.setWindowTitle("利用率低于 95%")
+        box.setIcon(QMessageBox.Warning)
+        box.setText("本批排版利用率 %s，低于 95%%。" % _fmt_util(layout.overall_utilization))
+        box.setInformativeText("\n".join(lines))
+        btn_fill = box.addButton("上传补图…", QMessageBox.AcceptRole)
+        box.addButton("稍后处理", QMessageBox.RejectRole)
+        box.exec_()
+        if box.clickedButton() is btn_fill:
+            self.upload_fillers()
+
     def upload_fillers(self):
-        if self.layout_result is None or self.layout_result.overall_utilization >= 0.95:
+        if self.layout_result is None or self.layout_result.overall_utilization >= UTIL_TARGET:
             return
         paths, _ = QFileDialog.getOpenFileNames(self, "选择补图", self._last_dir,
                                                "图稿 (*.jpg *.jpeg *.png)")
@@ -1469,39 +1659,70 @@ class MainWindow(QMainWindow):
         self._last_dir = str(unique[0].parent)
         self._previous_fill_count = self.layout_result.filler_packed_count
         result = add_fillers(self.layout_result, items)
-        self._layout_done(result)
-        QMessageBox.information(self, "补图结果", "本次选择 %d 张，成功排入 %d 张；未排入补图可在报表中查看。" %
-                                (len(items), result.filler_packed_count - self._previous_fill_count))
+        self._layout_done(result, post_checks=False)
+        inserted = result.filler_packed_count - self._previous_fill_count
+        if inserted:
+            self.lbl_status.setText(
+                "补图完成：%d 张插入卷内空档，原图位置与用布长度未变；误传可点「删除补图…」撤回"
+                % inserted)
+            QMessageBox.information(
+                self, "补图结果",
+                "本次选择 %d 张，成功插入卷内空档 %d 张（原图位置不变）；"
+                "未排入补图可在报表中查看。\n若选错文件，可点「删除补图…」撤回。"
+                % (len(items), inserted))
+        else:
+            self.lbl_status.setText("补图未排入：卷内没有足够大的空档")
+            QMessageBox.warning(
+                self, "补图未排入",
+                "本次选择的 %d 张补图都放不进当前卷内空档（卷尾剩余不计入，避免拉长用布）。\n"
+                "原图位置与用布长度未变；如需撤回，可点「删除补图…」。" % len(items))
 
-    # ---------------- 剩余清单 ----------------
-    def export_remaining(self):
-        """把本卷未排入的图稿导出成清单，供下一卷布料时导入接着排。"""
-        if self.layout_result is None:
-            QMessageBox.information(self, "提示", "请先完成排版。")
+    def delete_fillers(self):
+        """删除当前排版中的补图；只移除补图块，不重排原图。"""
+        layout = self.layout_result
+        if layout is None or not layout.filler_indices:
             return
-        if not self.layout_result.unplaced:
-            QMessageBox.information(self, "提示", "本卷没有未排入的图稿，无需导出剩余清单。")
+        dlg = FillerRemoveDialog(layout, self)
+        if dlg.exec_() != QDialog.Accepted or not dlg.picked:
             return
-        default_path = self._default_output_dir() / (
-            "%s_剩余清单.csv" % self.scan_result.folder.name)
-        path, _ = QFileDialog.getSaveFileName(
-            self, "导出剩余清单", str(default_path),
-            "剩余清单 (*.csv);;文本文件 (*.txt)")
-        if not path:
-            return
-        out = Path(path)
-        if out.suffix.lower() not in (".csv", ".txt"):
-            out = out.with_suffix(".csv")
-        try:
-            n = write_remaining_list(self.layout_result, out)
-        except OSError as exc:
-            QMessageBox.critical(self, "导出失败", "写入清单失败：%s" % exc)
-            return
-        self.lbl_status.setText("剩余清单已导出：%d 张 -> %s" % (n, out))
-        QMessageBox.information(
-            self, "剩余清单已导出",
-            "已把本卷未排入的 %d 张图稿写入：\n%s\n\n"
-            "下一卷布料：点击「导入剩余清单…」选择该文件，即可接着排这一卷。" % (n, out))
+        result = remove_fillers(layout, dlg.picked)
+        self._layout_done(result, post_checks=False)
+        self.lbl_status.setText(
+            "已删除 %d 张补图；原图位置与用布长度不变，剩余补图 %d 张"
+            % (len(dlg.picked), result.filler_count))
+
+    # ---------------- 剩余图稿接续 ----------------
+    def open_remaining_window(self):
+        """把单页未排入图稿带入独立新窗口，继承参数并自动继续排版。"""
+        layout = self.layout_result
+        if (layout is None or layout.page_mode or not layout.single_roll
+                or not layout.unplaced_originals):
+            return None
+        if ((self.layout_worker is not None and self.layout_worker.isRunning())
+                or (self.export_worker is not None and self.export_worker.isRunning())):
+            return None
+
+        paths = [item.path for item in layout.unplaced_originals]
+        scan = scan_files(paths, label="剩余图稿", source="来自上一窗口的单页未排入图稿")
+        if not scan.items:
+            QMessageBox.warning(
+                self, "无法接续排版",
+                "未排入图稿都无法读取，请检查原图是否被移动、删除或损坏。")
+            return None
+
+        win = self.open_new_window()
+        win.combo_width.setCurrentText(self.combo_width.currentText())
+        win.spin_length.setValue(self.spin_length.value())
+        win.spin_gap.setValue(self.spin_gap.value())
+        win.combo_budget.setCurrentText(self.combo_budget.currentText())
+        win.combo_comp.setCurrentText(self.combo_comp.currentText())
+        win.combo_mode.setCurrentText("单页")
+        win._last_dir = str(scan.items[0].path.parent)
+        win._load_scan(scan, "%s（上一窗口未排入 %d 张）" % (scan.folder, len(scan.items)))
+        if scan.warnings:
+            QMessageBox.warning(win, "部分图稿未载入", "\n".join(scan.warnings))
+        win.start_layout()
+        return win
 
     # ---------------- 导出 ----------------
     def export_tiff(self):
@@ -1630,15 +1851,26 @@ class MainWindow(QMainWindow):
         self.canvas.selectionChanged.emit(0)
         self.canvas.setCursor(Qt.CrossCursor if enabled else Qt.ArrowCursor)
         self.canvas.update()
+        self.select_hint.setVisible(enabled)
         if enabled:
+            self._update_select_hint()
+            self.select_hint.raise_()
             self.lbl_status.setText(
                 '已进入框选模式：在预览中拖动框选多张图稿，单击切换单张；再点一次按钮退出。')
         else:
             self.lbl_status.setText('已退出框选模式。')
 
+    def _update_select_hint(self):
+        self.select_hint.setText(
+            '框选模式：拖动鼠标框选多张图稿；单击切换单张；'
+            '按住 Ctrl/Shift 拖动可取消选择　已选 %d 张' % len(self.canvas.selected_printed))
+        self.select_hint.adjustSize()
+
     def _printed_selection_changed(self, count: int):
         self.btn_remove_printed.setText('删除图稿（%d）' % count)
         self.btn_remove_printed.setEnabled(bool(count) and self.canvas.select_printed_mode)
+        if self.canvas.select_printed_mode:
+            self._update_select_hint()
         if count and self.canvas.select_printed_mode:
             self.lbl_status.setText(
                 '已选择 %d 张已打印图稿；可继续框选，或点击「删除图稿」。' % count)
@@ -1653,10 +1885,13 @@ class MainWindow(QMainWindow):
                 '将从当前批次移除 %d 张图稿，原文件不会删除。\n剩余图稿需重新排版后才能导出。\n\n确认移除？' % len(selected),
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
-        # 补图只存在于排版结果中；未排入及原先排除的图稿仍保留在批次中。
+        # 补图只存在于排版结果中，不能并入剩余批次，否则重排时会被当成原图参与排版。
+        filler_ids = set(self.layout_result.filler_indices)
         items = list(self.scan_result.items)
         seen = {i.path.resolve() for i in items}
         for item in self.layout_result.items:
+            if item.index in filler_ids:
+                continue
             if item.path.resolve() not in seen:
                 items.append(item)
                 seen.add(item.path.resolve())
@@ -1669,16 +1904,17 @@ class MainWindow(QMainWindow):
     def _set_busy(self, busy: bool, status: Optional[str] = None):
         self.btn_choose.setEnabled(not busy)
         self.btn_choose_files.setEnabled(not busy)
-        self.btn_import_rest.setEnabled(not busy)
-        self.btn_fill.setEnabled(not busy and self.layout_result is not None and not self.layout_result.page_mode and bool(self.layout_result.rolls) and self.layout_result.overall_utilization < 0.95)
+        self.btn_fill.setEnabled(not busy and self.layout_result is not None and bool(self.layout_result.rolls) and self.layout_result.overall_utilization < 0.95)
+        self.btn_remove_fill.setEnabled(not busy and self.layout_result is not None and bool(self.layout_result.filler_indices))
         self.btn_start.setEnabled(not busy)
         self.btn_select_printed.setEnabled(not busy and self.layout_result is not None and bool(self.layout_result.packed_count))
         if busy:
             self.btn_select_printed.setChecked(False)
         self.btn_export.setEnabled((not busy) and self.layout_result is not None)
-        self.btn_export_rest.setEnabled(
+        self.btn_open_rest.setEnabled(
             (not busy) and self.layout_result is not None
-            and bool(self.layout_result.unplaced))
+            and self.layout_result.single_roll and not self.layout_result.page_mode
+            and bool(self.layout_result.unplaced_originals))
         self.btn_new.setEnabled(True)
         self.combo_width.setEnabled(not busy)
         self.spin_length.setEnabled(not busy)
