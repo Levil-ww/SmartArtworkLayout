@@ -350,6 +350,7 @@ class ThumbnailLoader(QThread):
 
 class PreviewCanvas(QWidget):
     scaleChanged = pyqtSignal(float)
+    selectionChanged = pyqtSignal(int)
 
     MIN_SCALE = 0.1      # px/cm（内部）
     MAX_SCALE = 24.0
@@ -360,6 +361,8 @@ class PreviewCanvas(QWidget):
         self.scale = 0.8  # 每 cm 像素数（内部）
         self.setMouseTracking(True)
         self._hits = []
+        self.select_printed_mode = False
+        self.selected_printed = set()
         self._thumbs = _ThumbCache()
         self._loader: Optional[ThumbnailLoader] = None
         self._failed = set()
@@ -403,6 +406,9 @@ class PreviewCanvas(QWidget):
             self._loader = None
 
     def set_layout(self, layout: Optional[LayoutResult]):
+        self.select_printed_mode = False
+        self.selected_printed.clear()
+        self.selectionChanged.emit(0)
         if layout is None:
             self._thumbs.clear()
             self._failed.clear()
@@ -459,6 +465,19 @@ class PreviewCanvas(QWidget):
 
     def mousePressEvent(self, event):  # noqa: N802
         if event.button() == Qt.LeftButton:
+            if self.select_printed_mode:
+                for rect, pl, _ in reversed(self._hits):
+                    if rect.contains(event.pos().x(), event.pos().y()):
+                        key = pl.item.index
+                        if key in self.selected_printed:
+                            self.selected_printed.remove(key)
+                        else:
+                            self.selected_printed.add(key)
+                        self.selectionChanged.emit(len(self.selected_printed))
+                        self.update()
+                        break
+                event.accept()
+                return
             self._panning = True
             self._pan_pos = event.pos()
             self.setCursor(Qt.ClosedHandCursor)
@@ -624,6 +643,11 @@ class PreviewCanvas(QWidget):
                 p.setPen(QPen(color.darker(150), 1))
                 p.setBrush(Qt.NoBrush)
                 p.drawRect(rect)
+
+                if pl.item.index in self.selected_printed:
+                    p.fillRect(rect, QColor(220, 38, 38, 95))
+                    p.setPen(QPen(QColor('#dc2626'), 3))
+                    p.drawRect(rect.adjusted(1, 1, -1, -1))
 
                 # 编号角标（保留标注，尽量少遮挡花型）
                 if rw > 20 and rh > 12:
@@ -870,6 +894,15 @@ class MainWindow(QMainWindow):
         self.btn_detail.setEnabled(False)
         self.btn_detail.clicked.connect(self.show_detail)
         zoom_row.addWidget(self.btn_detail)
+        self.btn_select_printed = QPushButton('选择已打印图稿')
+        self.btn_select_printed.setCheckable(True)
+        self.btn_select_printed.setEnabled(False)
+        self.btn_select_printed.toggled.connect(self._select_printed_mode)
+        zoom_row.addWidget(self.btn_select_printed)
+        self.btn_remove_printed = QPushButton('移除选中图稿（0）')
+        self.btn_remove_printed.setEnabled(False)
+        self.btn_remove_printed.clicked.connect(self.remove_printed)
+        zoom_row.addWidget(self.btn_remove_printed)
         zoom_row.addStretch(1)
         self.lbl_layout_stat = QLabel("")
         self.lbl_layout_stat.setObjectName("statLabel")
@@ -882,6 +915,7 @@ class MainWindow(QMainWindow):
         self.scroll.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         self.canvas = PreviewCanvas()
         self.canvas.scaleChanged.connect(self._sync_zoom)
+        self.canvas.selectionChanged.connect(self._printed_selection_changed)
         self.scroll.setWidget(self.canvas)
         right_layout.addWidget(self.scroll, 1)
 
@@ -1020,6 +1054,8 @@ class MainWindow(QMainWindow):
         self.layout_result = None
         self.export_result = None
         self.canvas.set_layout(None)
+        self.btn_select_printed.setChecked(False)
+        self.btn_select_printed.setEnabled(False)
         self.btn_export.setEnabled(False)
         self.btn_export_rest.setEnabled(False)
         self.btn_detail.setEnabled(False)
@@ -1086,6 +1122,9 @@ class MainWindow(QMainWindow):
         if self.scan_result is None:
             QMessageBox.information(self, "提示", "请先选择批次文件夹或图稿文件。")
             return
+        if not self.scan_result.items:
+            QMessageBox.information(self, "提示", "当前批次没有剩余图稿，请重新选择图稿。")
+            return
         mismatches = self.scan_result.mismatch_items
         if mismatches:
             dlg = MismatchDialog(mismatches, self)
@@ -1128,6 +1167,8 @@ class MainWindow(QMainWindow):
         self.layout_result = layout
         self.export_result = None
         self.canvas.set_layout(layout)
+        self.btn_select_printed.setChecked(False)
+        self.btn_select_printed.setEnabled(bool(layout.packed_count))
         self.btn_export.setEnabled(True)
         self.btn_export_rest.setEnabled(bool(layout.unplaced))
         self.btn_detail.setEnabled(True)
@@ -1391,12 +1432,50 @@ class MainWindow(QMainWindow):
             self.lbl_status.setText("正在取消导出，请稍候…")
 
     # ---------------- 其它 ----------------
+    def _select_printed_mode(self, enabled: bool):
+        self.canvas.select_printed_mode = enabled
+        self.canvas.selected_printed.clear()
+        self.canvas.selectionChanged.emit(0)
+        self.canvas.update()
+        if enabled:
+            self.lbl_status.setText('点击预览中的完整已打印图稿；再次点击可取消选择。')
+
+    def _printed_selection_changed(self, count: int):
+        self.btn_remove_printed.setText('移除选中图稿（%d）' % count)
+        self.btn_remove_printed.setEnabled(bool(count) and self.canvas.select_printed_mode)
+
+    def remove_printed(self):
+        if self.layout_result is None or self.scan_result is None:
+            return
+        selected = self.canvas.selected_printed.copy()
+        if not selected:
+            return
+        if QMessageBox.question(self, '移除已打印图稿',
+                '将从当前批次移除 %d 张图稿，原文件不会删除。\n剩余图稿需重新排版后才能导出。\n\n确认移除？' % len(selected),
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        # 补图只存在于排版结果中；未排入及原先排除的图稿仍保留在批次中。
+        items = list(self.scan_result.items)
+        seen = {i.path.resolve() for i in items}
+        for item in self.layout_result.items:
+            if item.path.resolve() not in seen:
+                items.append(item)
+                seen.add(item.path.resolve())
+        remaining = [i for i in items if i.index not in selected]
+        scan = ScanResult(self.scan_result.folder, remaining, None,
+                          '已移除已打印图稿，剩余图稿待重排', list(self.scan_result.warnings))
+        self._load_scan(scan, self.edit_path.text() + '（打印中断后剩余图稿）')
+        self.lbl_status.setText('已移除 %d 张，剩余 %d 张；点击「开始排版」。' % (len(selected), len(remaining)))
+
     def _set_busy(self, busy: bool, status: Optional[str] = None):
         self.btn_choose.setEnabled(not busy)
         self.btn_choose_files.setEnabled(not busy)
         self.btn_import_rest.setEnabled(not busy)
         self.btn_fill.setEnabled(not busy and self.layout_result is not None and not self.layout_result.page_mode and bool(self.layout_result.rolls) and self.layout_result.overall_utilization < 0.95)
         self.btn_start.setEnabled(not busy)
+        self.btn_select_printed.setEnabled(not busy and self.layout_result is not None and bool(self.layout_result.packed_count))
+        if busy:
+            self.btn_select_printed.setChecked(False)
         self.btn_export.setEnabled((not busy) and self.layout_result is not None)
         self.btn_export_rest.setEnabled(
             (not busy) and self.layout_result is not None
