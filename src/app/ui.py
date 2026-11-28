@@ -804,11 +804,15 @@ class MainWindow(QMainWindow):
         self.combo_budget.setFixedWidth(90)
         self.combo_budget.setToolTip("自动搜索会反复试排；连续 4 轮未改进或搜索达到 150 秒后，完成当前轮并自动采用最佳方案。也可提前停止。")
         row2.addWidget(self.combo_budget)
-        self.chk_single = QCheckBox("单卷模式")
-        self.chk_single.setChecked(True)
-        self.chk_single.setToolTip("勾选：只把当前这一卷排满，排不下的图稿列入未排清单，"
-                                   "导出后可留给下一卷布料接着排")
-        row2.addWidget(self.chk_single)
+        row2.addWidget(QLabel("排版模式"))
+        self.combo_mode = QComboBox()
+        self.combo_mode.addItems(["多页", "单页"])
+        self.combo_mode.setCurrentText("多页")
+        self.combo_mode.setFixedWidth(76)
+        self.combo_mode.setToolTip("多页：以卷长作为每页长度，自动逐页排完全部图稿\n"
+                                   "单页：只把当前这一页排满，排不下的图稿列入未排清单，"
+                                   "可导出后留给下一卷接着排")
+        row2.addWidget(self.combo_mode)
         row2.addWidget(QLabel("压缩"))
         self.combo_comp = QComboBox()
         self.combo_comp.addItems(["LZW 无损（推荐）", "无压缩（兼容性最好）", "ZIP 无损"])
@@ -841,14 +845,6 @@ class MainWindow(QMainWindow):
         row2.addWidget(self.btn_export_rest)
         row2.addWidget(self.btn_new)
         root.addLayout(row2)
-        page_row = QHBoxLayout()
-        self.chk_pages = QCheckBox("多页模式")
-        self.chk_pages.setToolTip("以卷长作为每页长度上限，自动逐页排入全部图稿")
-        self.chk_pages.toggled.connect(lambda checked: self.chk_single.setEnabled(not checked))
-        page_row.addWidget(self.chk_pages)
-        page_row.addWidget(QLabel("勾选后，卷长即每页长度；剩余图稿自动排入下一页"))
-        page_row.addStretch(1)
-        root.addLayout(page_row)
 
         # 主体
         splitter = QSplitter(Qt.Horizontal)
@@ -1144,8 +1140,10 @@ class MainWindow(QMainWindow):
         self._set_busy(True, "正在排版…")
         self.progress.setVisible(True)
         self.progress.setRange(0, 0)
+        page_mode = self.combo_mode.currentText() == "多页"
         self.layout_worker = LayoutWorker(self.scan_result, width, length, gap, budget,
-                                          single_roll=self.chk_single.isChecked(), continuous=continuous, page_mode=self.chk_pages.isChecked())
+                                          single_roll=not page_mode, continuous=continuous,
+                                          page_mode=page_mode)
         self.btn_stop_layout.setVisible(continuous)
         self.btn_stop_layout.setEnabled(True)
         self.layout_worker.progress.connect(self.lbl_status.setText)
@@ -1171,6 +1169,10 @@ class MainWindow(QMainWindow):
         self.btn_select_printed.setEnabled(bool(layout.packed_count))
         self.btn_export.setEnabled(True)
         self.btn_export_rest.setEnabled(bool(layout.unplaced))
+        self.btn_export_rest.setToolTip(
+            "多页模式已在本次排版中自动把剩余图稿排入下一页；这里的清单只记录无法排入任何页面的图稿"
+            if layout.page_mode else
+            "把本卷没排进的图稿导出成清单，下一卷用「导入剩余清单」接着排")
         self.btn_detail.setEnabled(True)
         self.btn_fill.setEnabled(not layout.page_mode and bool(layout.rolls) and layout.overall_utilization < 0.95)
         self.report_view.setHtml(build_report_html(layout, self.scan_result))
@@ -1189,8 +1191,12 @@ class MainWindow(QMainWindow):
                 "共 %d 卷　实际用布 %.0f mm　利用率 %.1f%%　%.1f 秒　试排 %d 种"
                 % (len(layout.rolls), layout.total_used_length_cm * 10.0,
                    total_util, layout.elapsed_sec, layout.search_trials))
-        self.lbl_status.setText("排版完成：%d 张已排入，%d 张未排入"
-                                % (layout.packed_count, len(layout.unplaced)))
+        if layout.page_mode:
+            self.lbl_status.setText("排版完成：共 %d 页，%d 张已排入，%d 张未排入（可直接导出 TIFF，每页一个文件）"
+                                    % (len(layout.rolls), layout.packed_count, len(layout.unplaced)))
+        else:
+            self.lbl_status.setText("排版完成：%d 张已排入，%d 张未排入"
+                                    % (layout.packed_count, len(layout.unplaced)))
         self._update_info_after_layout(layout)
         self._post_layout_checks(layout)
         # 排版完成后自动按「实际用布长度」适应视图（不等整卷 30m），
@@ -1207,7 +1213,13 @@ class MainWindow(QMainWindow):
                         layout.tail_length_cm * 10.0))
         if layout.page_mode:
             util = layout.packed_area_cm2 / max(1.0, layout.roll_width_cm * sum(r.max_length_cm for r in layout.rolls))
-            self.info_label.setText("%s　<b>页数：</b>%d　<b>已排：</b>%d 张　<b>未排：</b>%d 张　<b>整卷页面利用率：</b>%s" % (self._info_text(self.scan_result), len(layout.rolls), layout.packed_count, len(layout.unplaced), _fmt_util(util)))
+            pages_txt = "、".join("第%d页 %.2fm/%d张" % (r.index, r.max_length_cm / 100.0, len(r.placements))
+                                  for r in layout.rolls[:6])
+            if len(layout.rolls) > 6:
+                pages_txt += "…（共 %d 页）" % len(layout.rolls)
+            self.info_label.setText("%s　<b>页数：</b>%d　<b>已排：</b>%d 张　<b>未排：</b>%d 张　<b>整卷页面利用率：</b>%s<br><b>每页用布：</b>%s"
+                                    % (self._info_text(self.scan_result), len(layout.rolls),
+                                       layout.packed_count, len(layout.unplaced), _fmt_util(util), pages_txt))
             return
         self.info_label.setText(
             "%s　<span style='color:#2563eb'><b>卷数：</b>%d</span>　"
@@ -1484,8 +1496,7 @@ class MainWindow(QMainWindow):
         self.combo_width.setEnabled(not busy)
         self.spin_length.setEnabled(not busy)
         self.spin_gap.setEnabled(not busy)
-        self.chk_single.setEnabled(not busy and not self.chk_pages.isChecked())
-        self.chk_pages.setEnabled(not busy)
+        self.combo_mode.setEnabled(not busy)
         self.combo_budget.setEnabled(not busy)
         self.combo_comp.setEnabled(not busy)
         if status:

@@ -39,7 +39,8 @@ def test_ui_uses_roll_length_as_page_length():
         win.spin_length.setValue(2000)
         win.spin_gap.setValue(0)
         win.combo_budget.setCurrentText('关闭')
-        win.chk_pages.setChecked(True)
+        assert win.combo_mode.currentText() == '多页'
+        win.combo_mode.setCurrentText('多页')
         win.start_layout()
         assert win.layout_worker.wait(30000)
         app.processEvents()
