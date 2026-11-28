@@ -13,7 +13,7 @@
 
 ## 从源码运行
 
-在 Windows 安装 Python 后，在 `outputs/源码` 目录执行：
+在 Windows 安装 Python 后，在 `src` 目录执行：
 
 ```powershell
 python -m pip install -r requirements.txt
@@ -24,7 +24,7 @@ python main.py
 
 ## 项目结构
 
-- `outputs/源码/`：入口、界面、排版、图稿扫描、导出、报表和打包脚本。
+- `src/`：入口、界面、排版、图稿扫描、导出、报表和打包脚本。
 - `outputs/使用说明.md`、`项目功能说明书.md`：使用和功能说明。
 - `docs/superpowers/`：保留的设计和实施计划，属于当时的计划，不等同于验收记录。
 - `work/`：部分测试和算法评估；测试可能需要额外依赖或图形环境。原始测试数据、含本机路径的诊断脚本和构建输出未收录。
