@@ -58,7 +58,7 @@ def build_report_text(layout: LayoutResult, scan: Optional[ScanResult] = None,
     add("【参数】卷宽 %.0f mm，卷长 %.0f mm，图间距 %.1f mm，输出 150dpi"
         % (layout.roll_width_cm * 10, layout.roll_length_cm * 10, layout.gap_cm * 10))
     if getattr(layout, "single_roll", False):
-        add("  模式：单卷模式（只排当前这一卷，其余图稿留待下一卷）")
+        add("  模式：单页模式（只排当前这一页，其余图稿留待下一卷）")
     add("")
     add("【汇总】")
     add("  识别图稿：%d 张" % len(layout.items))
@@ -214,7 +214,7 @@ def build_report_html(layout: LayoutResult, scan: Optional[ScanResult] = None,
              % (datetime.now().strftime("%Y-%m-%d %H:%M"), esc(layout.folder.name)))
     h.append("<div style='color:#666;margin-bottom:10px;'>卷宽 %.0f mm　卷长 %.0f mm　间距 %.1f mm　输出 150dpi%s</div>"
              % (layout.roll_width_cm * 10, layout.roll_length_cm * 10, layout.gap_cm * 10,
-                "　<b style='color:#2563eb'>单卷模式（只排当前这一卷）</b>"
+                "　<b style='color:#2563eb'>单页模式（只排当前这一页）</b>"
                 if getattr(layout, "single_roll", False) else ""))
 
     count_text = "文件夹未标注张数"

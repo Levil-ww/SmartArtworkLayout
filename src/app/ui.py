@@ -786,7 +786,8 @@ class MainWindow(QMainWindow):
         self.spin_length.setSuffix(" mm")
         self.spin_length.setFixedWidth(114)
         self.spin_length.setToolTip("卷长可自由填写（单位 mm，支持 10000、28500 等整值）。"
-                                    "程序会在该长度内挑选图稿子集把这一卷排满，其余进入下一卷")
+                                    "多页模式下作为每页长度上限；单页模式下只排满这一页，"
+                                    "其余图稿列入未排清单")
         row2.addWidget(self.spin_length)
         row2.addWidget(QLabel("图间距"))
         self.spin_gap = QDoubleSpinBox()
@@ -1183,7 +1184,7 @@ class MainWindow(QMainWindow):
                 len(layout.rolls), page_util * 100, len(layout.unplaced), layout.elapsed_sec, layout.search_trials))
         elif layout.single_roll:
             self.lbl_layout_stat.setText(
-                "单卷模式　本卷 %d 张　用布 %.0f mm　利用率 %.1f%%　未排 %d 张　%.1f 秒"
+                "单页模式　本页 %d 张　用布 %.0f mm　利用率 %.1f%%　未排 %d 张　%.1f 秒"
                 % (layout.packed_count, layout.total_used_length_cm * 10.0,
                    total_util, len(layout.unplaced), layout.elapsed_sec))
         else:
