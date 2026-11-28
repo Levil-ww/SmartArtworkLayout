@@ -20,16 +20,15 @@ from PyQt5.QtGui import (
     QPainter,
     QPen,
     QPixmap,
-    QTextDocument,
 )
 from PyQt5.QtWidgets import (
-    QCheckBox,
     QComboBox,
     QDialog,
     QDoubleSpinBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QMainWindow,
@@ -40,6 +39,7 @@ from PyQt5.QtWidgets import (
     QSizePolicy,
     QSlider,
     QSplitter,
+    QTabBar,
     QTableWidget,
     QTableWidgetItem,
     QTextBrowser,
@@ -575,13 +575,13 @@ class PreviewCanvas(QWidget):
             roll_h = (roll.max_length_cm if self.layout_result.page_mode else roll.used_length_cm) * self.scale
             p.setFont(QFont("Microsoft YaHei UI", 10, QFont.Bold))
             p.setPen(QColor("#1f2a37"))
-            header = "第 %d 卷　%d 张　卷内利用率 %s　用布 %.0f mm（卷长上限 %.0f mm）" % (
+            header = "第 %d 卷　%d 张　利用率 %s　用布 %.0f mm（卷长上限 %.0f mm）" % (
                 roll.index, len(roll.placements), _fmt_util(roll.utilization_used),
                 roll.used_length_cm * 10.0, roll.max_length_cm * 10.0)
             if self.layout_result.page_mode:
-                header = "第 %d 页　%d 张　页面利用率 %s　实际用布利用率 %s　页面长度 %.0f mm" % (
-                    roll.index, len(roll.placements), _fmt_util(roll.utilization_full),
-                    _fmt_util(roll.utilization_used), roll.max_length_cm * 10)
+                header = "第 %d 页　%d 张　利用率 %s　用布 %.0f mm / 页面 %.0f mm" % (
+                    roll.index, len(roll.placements), _fmt_util(roll.utilization_used),
+                    roll.used_length_cm * 10.0, roll.max_length_cm * 10.0)
             p.drawText(QRectF(x0, y, max(roll_w + gutter, 600), self.HEADER_H - 6),
                        Qt.AlignLeft | Qt.AlignVCenter, header)
 
@@ -847,10 +847,12 @@ class MainWindow(QMainWindow):
         row2.addWidget(self.btn_new)
         root.addLayout(row2)
 
-        # 主体
+        # 主体：左「图稿清单」/ 中「排版展示」/ 右「排版结果」
         splitter = QSplitter(Qt.Horizontal)
         splitter.setChildrenCollapsible(False)
         self.splitter = splitter
+
+        # 左：批次信息 + 图稿清单（含状态列）
         left = QWidget()
         left_layout = QVBoxLayout(left)
         left_layout.setContentsMargins(0, 0, 0, 0)
@@ -859,24 +861,66 @@ class MainWindow(QMainWindow):
         self.info_label.setWordWrap(True)
         self.info_label.setObjectName("infoLabel")
         left_layout.addWidget(self.info_label)
-        self.report_view = QTextBrowser()
-        self.report_view.setOpenExternalLinks(False)
-        self.report_view.setFrameShape(QFrame.NoFrame)
-        left_layout.addWidget(self.report_view, 1)
-        left.setMinimumWidth(360)
-        left.setMaximumWidth(1100)
 
-        right = QWidget()
-        right_layout = QVBoxLayout(right)
-        right_layout.setContentsMargins(0, 0, 0, 0)
-        right_layout.setSpacing(4)
+        list_head = QHBoxLayout()
+        list_head.setContentsMargins(0, 0, 0, 0)
+        list_title = QLabel("图稿清单")
+        list_title.setObjectName("sectionLabel")
+        list_head.addWidget(list_title)
+        list_head.addStretch(1)
+        self.lbl_list_summary = QLabel("共 0 张")
+        self.lbl_list_summary.setObjectName("listSummaryLabel")
+        list_head.addWidget(self.lbl_list_summary)
+        left_layout.addLayout(list_head)
+
+        self.art_table = QTableWidget(0, 5)
+        self.art_table.setHorizontalHeaderLabels(
+            ["编号", "文件名", "实际尺寸(mm)", "命名规格", "状态"])
+        self.art_table.verticalHeader().setVisible(False)
+        self.art_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.art_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.art_table.setWordWrap(False)
+        self.art_table.setAlternatingRowColors(True)
+        self.art_table.setShowGrid(False)
+        header = self.art_table.horizontalHeader()
+        header.setSectionResizeMode(1, QHeaderView.Stretch)
+        self.art_table.setColumnWidth(0, 46)
+        self.art_table.setColumnWidth(2, 104)
+        self.art_table.setColumnWidth(3, 88)
+        self.art_table.setColumnWidth(4, 64)
+        left_layout.addWidget(self.art_table, 1)
+        left.setMinimumWidth(280)
+        left.setMaximumWidth(780)
+
+        # 中：排版展示
+        center = QWidget()
+        center_layout = QVBoxLayout(center)
+        center_layout.setContentsMargins(0, 0, 0, 0)
+        center_layout.setSpacing(4)
+
+        # 单一页签：排版展示；右侧显示本次排版统计
+        head_row = QHBoxLayout()
+        head_row.setContentsMargins(0, 0, 0, 0)
+        self.view_tabs = QTabBar()
+        self.view_tabs.setDocumentMode(True)
+        self.view_tabs.setExpanding(False)
+        self.view_tabs.setDrawBase(False)
+        self.view_tabs.addTab("排版展示")
+        self.view_tabs.setToolTip("排版结果预览：滚轮或滑块缩放，拖动平移")
+        head_row.addWidget(self.view_tabs)
+        head_row.addStretch(1)
+        self.lbl_layout_stat = QLabel("")
+        self.lbl_layout_stat.setObjectName("statLabel")
+        self.lbl_layout_stat.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        head_row.addWidget(self.lbl_layout_stat)
+        center_layout.addLayout(head_row)
 
         zoom_row = QHBoxLayout()
         zoom_row.addWidget(QLabel("缩放"))
         self.slider_zoom = QSlider(Qt.Horizontal)
         self.slider_zoom.setRange(1, 240)   # 0.1–24.0 px/cm（内部）
         self.slider_zoom.setValue(8)
-        self.slider_zoom.setFixedWidth(220)
+        self.slider_zoom.setFixedWidth(140)
         self.slider_zoom.setToolTip("可调 0.01–2.4 px/mm；预览区滚轮也可缩放")
         self.slider_zoom.valueChanged.connect(self._on_zoom)
         zoom_row.addWidget(self.slider_zoom)
@@ -901,10 +945,7 @@ class MainWindow(QMainWindow):
         self.btn_remove_printed.clicked.connect(self.remove_printed)
         zoom_row.addWidget(self.btn_remove_printed)
         zoom_row.addStretch(1)
-        self.lbl_layout_stat = QLabel("")
-        self.lbl_layout_stat.setObjectName("statLabel")
-        zoom_row.addWidget(self.lbl_layout_stat)
-        right_layout.addLayout(zoom_row)
+        center_layout.addLayout(zoom_row)
 
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(False)
@@ -914,13 +955,31 @@ class MainWindow(QMainWindow):
         self.canvas.scaleChanged.connect(self._sync_zoom)
         self.canvas.selectionChanged.connect(self._printed_selection_changed)
         self.scroll.setWidget(self.canvas)
-        right_layout.addWidget(self.scroll, 1)
+        center_layout.addWidget(self.scroll, 1)
+        center.setMinimumWidth(320)
+
+        # 右：排版结果（汇总、每页情况、未排入清单与告警）
+        right = QWidget()
+        right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.setSpacing(6)
+        result_title = QLabel("排版结果")
+        result_title.setObjectName("sectionLabel")
+        right_layout.addWidget(result_title)
+        self.report_view = QTextBrowser()
+        self.report_view.setOpenExternalLinks(False)
+        self.report_view.setFrameShape(QFrame.NoFrame)
+        right_layout.addWidget(self.report_view, 1)
+        right.setMinimumWidth(260)
+        right.setMaximumWidth(780)
 
         splitter.addWidget(left)
+        splitter.addWidget(center)
         splitter.addWidget(right)
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
-        splitter.setSizes([600, 820])
+        splitter.setStretchFactor(2, 0)
+        splitter.setSizes([400, 620, 460])
         root.addWidget(splitter, 1)
 
         # 底部
@@ -949,6 +1008,14 @@ class MainWindow(QMainWindow):
                            padding:8px 10px; font-size:10pt; }
         QLabel#statLabel { color:#2563eb; font-weight:bold; }
         QLabel#statusLabel { color:#5b6676; }
+        QLabel#sectionLabel { color:#263244; font-weight:bold; font-size:10pt; }
+        QLabel#listSummaryLabel { color:#5b6676; }
+        QTableWidget { background:#ffffff; border:1px solid #e0e5ec; border-radius:6px;
+                       gridline-color:#eef1f5; alternate-background-color:#f7f9fc;
+                       selection-background-color:#dbe8fb; selection-color:#1f2b3d; }
+        QTableWidget::item { padding:2px 6px; }
+        QHeaderView::section { background:#f2f4f7; color:#4a5566; border:none;
+                               border-bottom:1px solid #d6dce5; padding:4px 6px; font-weight:bold; }
         QTextBrowser { background:#ffffff; border:1px solid #e0e5ec; border-radius:6px; padding:4px; }
         QLineEdit { background:#ffffff; border:1px solid #cfd6e0; border-radius:4px; padding:5px 8px; }
         QComboBox, QDoubleSpinBox { background:#ffffff; border:1px solid #cfd6e0; border-radius:4px;
@@ -966,6 +1033,10 @@ class MainWindow(QMainWindow):
                        text-align:center; font-size:8pt; }
         QProgressBar::chunk { background:#2563eb; border-radius:2px; }
         QSplitter::handle { background:#e6eaf0; width:5px; }
+        QTabBar::tab { background:#eef2f7; color:#5b6676; border:1px solid #e0e5ec;
+                       border-bottom:none; border-top-left-radius:6px;
+                       border-top-right-radius:6px; padding:5px 16px; margin-right:2px; }
+        QTabBar::tab:selected { background:#ffffff; color:#2563eb; font-weight:bold; }
         """)
 
     # ---------------- 批次 ----------------
@@ -1064,9 +1135,8 @@ class MainWindow(QMainWindow):
         self.progress.setValue(0)
         self.lbl_status.setText("已读取 %d 个图稿，点击「开始排版」" % len(scan.items))
         self.info_label.setText(self._info_text(scan))
-        scan_html = self._scan_html(scan)
-        self.report_view.setHtml(scan_html)
-        self._fit_report_panel(scan_html)
+        self._populate_art_table(None)
+        self._show_report_placeholder()
 
     def _info_text(self, scan: ScanResult) -> str:
         mismatch = len([i for i in scan.items if i.mismatch])
@@ -1078,39 +1148,63 @@ class MainWindow(QMainWindow):
             parts.append("<span style='color:#c0392b'><b>尺寸异常：</b>%d 张</span>" % mismatch)
         return "　".join(parts)
 
-    def _scan_html(self, scan: ScanResult) -> str:
-        rows = "".join(
-            "<tr><td style='padding:3px 6px;'>#%d</td><td style='padding:3px 6px;'>%s</td>"
-            "<td style='padding:3px 6px;'>%.1f×%.1f</td><td style='padding:3px 6px;'>%s</td></tr>"
-            % (i.index, i.filename, i.actual_w_cm * 10, i.actual_h_cm * 10, i.named_text)
-            for i in scan.items)
-        warns = "".join("<li>%s</li>" % w for w in scan.warnings) or "<li>无</li>"
-        return ("<html><body style='font-family:Microsoft YaHei UI;font-size:9.5pt;'>"
-                "<h3>批次信息</h3>"
-                "<p>文件夹：%s<br>%s</p>"
-                "<h3>图稿清单</h3>"
-                "<table cellspacing='0' cellpadding='0' style='border-collapse:collapse;'>"
-                "<tr style='background:#f2f4f7;'><th style='padding:4px 6px;'>编号</th>"
-                "<th style='padding:4px 6px;'>文件名</th><th style='padding:4px 6px;'>实际尺寸(mm)</th>"
-                "<th style='padding:4px 6px;'>命名规格</th></tr>%s</table>"
-                "<h3>提示</h3><ul>%s</ul>"
-                "<p style='color:#7a8595;'>尺寸依据：实际像素 ÷ 文件 DPI × 2.54，要求 150dpi。</p>"
-                "</body></html>"
-                % (scan.folder, scan.folder_note, rows, warns))
+    def _populate_art_table(self, layout: Optional[LayoutResult] = None):
+        """刷新左侧图稿清单，状态列标出每张图稿是否已排入。"""
+        scan = self.scan_result
+        items = list(scan.items) if scan is not None else []
+        packed = set()
+        if layout is not None:
+            packed = {p.item.index for r in layout.rolls for p in r.placements}
+        table = self.art_table
+        table.setRowCount(len(items))
+        packed_n = unplaced_n = excluded_n = 0
+        for row, it in enumerate(items):
+            if layout is None:
+                status, color = "未排", "#7a8595"
+            elif it.excluded:
+                status, color = "已排除", "#7a8595"
+            elif it.index in packed:
+                status, color = "已排入", "#1e7d32"
+            else:
+                status, color = "未排入", "#c0392b"
+            if status == "已排入":
+                packed_n += 1
+            elif status == "未排入":
+                unplaced_n += 1
+            elif status == "已排除":
+                excluded_n += 1
+            values = [str(it.index), it.filename,
+                      "%.1f×%.1f" % (it.actual_w_cm * 10, it.actual_h_cm * 10),
+                      it.named_text, status]
+            for col, val in enumerate(values):
+                cell = QTableWidgetItem(val)
+                if col == 1:
+                    cell.setToolTip(str(it.path))
+                if col in (0, 2, 3, 4):
+                    cell.setTextAlignment(Qt.AlignCenter)
+                if col == 4:
+                    cell.setForeground(QColor(color))
+                table.setItem(row, col, cell)
+        if layout is None:
+            self.lbl_list_summary.setText("共 %d 张 · 待排版" % len(items))
+        else:
+            summary = "共 %d 张 · 已排 %d · 未排 %d" % (len(items), packed_n, unplaced_n)
+            if excluded_n:
+                summary += " · 已排除 %d" % excluded_n
+            self.lbl_list_summary.setText(summary)
 
-    def _fit_report_panel(self, html: str):
-        """上传图稿后把左侧清单区加宽到能完整显示文件名，仍可拖动分隔条与横向滚动。"""
-        doc = QTextDocument()
-        doc.setDefaultFont(self.report_view.font())
-        doc.setHtml(html)
-        doc.setTextWidth(-1)
-        need = int(doc.idealWidth()) + 30   # 边框、内边距与竖向滚动条
-        sizes = self.splitter.sizes()
-        total = sum(sizes) if sizes else self.width()
-        if total <= 0:
-            return
-        left = max(430, min(need, 1100, total - 460))
-        self.splitter.setSizes([left, total - left])
+    def _show_report_placeholder(self):
+        self._set_report_html(
+            "<html><body style='font-family:Microsoft YaHei UI;font-size:9.5pt;color:#5b6676;'>"
+            "<p>完成排版后，这里会显示汇总、每页情况、未排入清单与告警。</p>"
+            "<p>左侧图稿清单的「状态」列会同步标记每张图稿是否已排入。</p>"
+            "</body></html>")
+
+    def _set_report_html(self, html: str):
+        """更新右侧排版结果，并回到左上角（避免表格过宽时停在右侧）。"""
+        self.report_view.setHtml(html)
+        self.report_view.verticalScrollBar().setValue(0)
+        self.report_view.horizontalScrollBar().setValue(0)
 
     # ---------------- 排版 ----------------
     def start_layout(self):
@@ -1176,12 +1270,12 @@ class MainWindow(QMainWindow):
             "把本卷没排进的图稿导出成清单，下一卷用「导入剩余清单」接着排")
         self.btn_detail.setEnabled(True)
         self.btn_fill.setEnabled(not layout.page_mode and bool(layout.rolls) and layout.overall_utilization < 0.95)
-        self.report_view.setHtml(build_report_html(layout, self.scan_result))
+        self._set_report_html(build_report_html(layout, self.scan_result))
+        self._populate_art_table(layout)
         total_util = layout.overall_utilization * 100
         if layout.page_mode:
-            page_util = layout.packed_area_cm2 / max(1.0, layout.roll_width_cm * sum(r.max_length_cm for r in layout.rolls))
-            self.lbl_layout_stat.setText("共 %d 页　整卷利用率 %.1f%%　未排 %d 张　%.1f 秒　试排 %d 种" % (
-                len(layout.rolls), page_util * 100, len(layout.unplaced), layout.elapsed_sec, layout.search_trials))
+            self.lbl_layout_stat.setText("共 %d 页　利用率 %.1f%%　未排 %d 张　%.1f 秒　试排 %d 种" % (
+                len(layout.rolls), total_util, len(layout.unplaced), layout.elapsed_sec, layout.search_trials))
         elif layout.single_roll:
             self.lbl_layout_stat.setText(
                 "单页模式　本页 %d 张　用布 %.0f mm　利用率 %.1f%%　未排 %d 张　%.1f 秒"
@@ -1200,9 +1294,8 @@ class MainWindow(QMainWindow):
                                     % (layout.packed_count, len(layout.unplaced)))
         self._update_info_after_layout(layout)
         self._post_layout_checks(layout)
-        # 排版完成后自动按「实际用布长度」适应视图（不等整卷 30m），
-        # 避免卷尾空白让用户误以为利用率低；延迟到布局刷新后再缩放。
-        QTimer.singleShot(0, self._fit_preview)
+        # 排版完成后按页面宽度铺满显示，省去每次手动缩放
+        QTimer.singleShot(0, self._fit_width)
 
     def _update_info_after_layout(self, layout: LayoutResult):
         bound = ""
@@ -1213,18 +1306,18 @@ class MainWindow(QMainWindow):
                      % (layout.interior_free_area_cm2 / 10000.0, interior_ratio * 100,
                         layout.tail_length_cm * 10.0))
         if layout.page_mode:
-            util = layout.packed_area_cm2 / max(1.0, layout.roll_width_cm * sum(r.max_length_cm for r in layout.rolls))
             pages_txt = "、".join("第%d页 %.2fm/%d张" % (r.index, r.max_length_cm / 100.0, len(r.placements))
                                   for r in layout.rolls[:6])
             if len(layout.rolls) > 6:
                 pages_txt += "…（共 %d 页）" % len(layout.rolls)
-            self.info_label.setText("%s　<b>页数：</b>%d　<b>已排：</b>%d 张　<b>未排：</b>%d 张　<b>整卷页面利用率：</b>%s<br><b>每页用布：</b>%s"
+            self.info_label.setText("%s　<b>页数：</b>%d　<b>已排：</b>%d 张　<b>未排：</b>%d 张　<b>利用率：</b>%s<br><b>每页用布：</b>%s"
                                     % (self._info_text(self.scan_result), len(layout.rolls),
-                                       layout.packed_count, len(layout.unplaced), _fmt_util(util), pages_txt))
+                                       layout.packed_count, len(layout.unplaced),
+                                       _fmt_util(layout.overall_utilization), pages_txt))
             return
         self.info_label.setText(
             "%s　<span style='color:#2563eb'><b>卷数：</b>%d</span>　"
-            "<b>已排：</b>%d 张　<b>未排：</b>%d 张　<b>综合利用率：</b>%s%s"
+            "<b>已排：</b>%d 张　<b>未排：</b>%d 张　<b>利用率：</b>%s%s"
             % (self._info_text(self.scan_result), len(layout.rolls),
                layout.packed_count, len(layout.unplaced),
                _fmt_util(layout.overall_utilization), bound))
@@ -1397,7 +1490,7 @@ class MainWindow(QMainWindow):
         self.progress.setVisible(False)
         self.btn_cancel.setVisible(False)
         self.export_result = result
-        self.report_view.setHtml(build_report_html(self.layout_result, self.scan_result, result))
+        self._set_report_html(build_report_html(self.layout_result, self.scan_result, result))
         total = sum(f.size_bytes for f in result.files)
         self.lbl_status.setText("导出完成：%d 个文件，共 %.2f GB"
                                 % (len(result.files), total / 1e9))
@@ -1524,6 +1617,20 @@ class MainWindow(QMainWindow):
         # 自动跳到卷首，让视图正好只显示实际用布的那一段
         self.scroll.verticalScrollBar().setValue(0)
         self.scroll.horizontalScrollBar().setValue(0)
+
+    def _fit_width(self, keep_position: bool = False):
+        """按卷面宽度铺满预览区，排版完成后自动调用，省去手动缩放。"""
+        if not self.layout_result or not self.layout_result.rolls:
+            return
+        vp = self.scroll.viewport()
+        max_w = max(r.width_cm for r in self.layout_result.rolls)
+        avail = max(240, vp.width() - 24)
+        scale = (avail - PreviewCanvas.MARGIN * 2 - PreviewCanvas.GUTTER) / max(max_w, 1.0)
+        vbar = self.scroll.verticalScrollBar()
+        keep = vbar.value()
+        self.canvas.set_scale(scale)
+        self.scroll.horizontalScrollBar().setValue(0)
+        vbar.setValue(keep if keep_position else 0)
 
     def show_detail(self):
         if self.layout_result is None:
