@@ -12,10 +12,11 @@ def search_until_stopped(scan, width, length, gap, single_roll, stop_event,
                          build=build_layout, on_best=None, on_progress=None,
                          on_error=None, stagnant_rounds=4, max_search_sec=150,
                          clock=time.monotonic,
-                         budgets=(3.0, 3.0, 5.0, 10.0, 20.0, 30.0)):
-    """自动多轮试排：预算逐轮加大，取最佳完整方案。
+                         budgets=(90.0, 30.0, 20.0, 10.0, 5.0)):
+    """自动多轮试排：首轮用大预算把原始顺序排深，再用较小预算做多起点扰动，
+    取最佳完整方案。
 
-    低于 95% 时不再按「连续未改进」提前结束，而是继续加深搜索直到时间上限：
+    低于 95% 时不再按「连续未改进」提前结束，而是继续搜索直到时间上限：
     低利用率往往需要更大预算的卷内拆解重排才能改善。
     """
     started = clock()
@@ -30,7 +31,9 @@ def search_until_stopped(scan, width, length, gap, single_roll, stop_event,
             break
         round_budget = budgets[min(round_no, len(budgets) - 1)]
         if remaining > 0:
-            round_budget = min(round_budget, max(2.0, remaining / 2.5))
+            # 预算已按轮次分配到各阶段；这里只保留少量收尾余量，
+            # 让剩余时间真正用于（更深一轮的）卷内重排，而不是被拆成很多小轮。
+            round_budget = min(round_budget, max(2.0, remaining * 0.9))
         items = list(scan.items)
         if round_no:
             random.Random(20261127 + round_no).shuffle(items)

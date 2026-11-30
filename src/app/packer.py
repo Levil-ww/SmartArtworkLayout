@@ -350,11 +350,14 @@ def _column_paired_orders(rects: List[_ItemRect], W: int, L: int,
 
 def _pack_roll_top(rects: List[_ItemRect], W: int, L: int, gap: int,
                    roll_index: int, top: int = 1,
-                   seed_off: int = 0, effort: float = 1.0) -> List[_PackResult]:
+                   seed_off: int = 0, effort: float = 1.0,
+                   deadline: Optional[float] = None) -> List[_PackResult]:
     """多排序 × 多落点评分 × 确定性随机重启，返回最优的前 top 种方案。
 
     排序键为（排入面积大、用布短、张数多）。前几种方案用于整批的滚动前瞻：
     同样长度下，留下的图更少/更规整，后续卷才能更短。
+    deadline（time.time()）到达后停止随机重启，只保留已找到的方案，避免
+    超出调用方的搜索预算；确定性的少量排序始终会试，保证有可用结果。
     """
     found: List[_PackResult] = []
     by_items = {}
@@ -404,6 +407,8 @@ def _pack_roll_top(rects: List[_ItemRect], W: int, L: int, gap: int,
         lambda r: -r.h,
     )
     for k in range(restarts):
+        if deadline is not None and time.time() > deadline:
+            break
         if k % 8 == 7:
             o = list(rects)
             rng.shuffle(o)
@@ -429,10 +434,12 @@ def _pack_roll_top(rects: List[_ItemRect], W: int, L: int, gap: int,
 
 def _pack_roll(rects: List[_ItemRect], W: int, L: int, gap: int,
                roll_index: int, seed_off: int = 0,
-               effort: float = 1.0) -> _PackResult:
+               effort: float = 1.0,
+               deadline: Optional[float] = None) -> _PackResult:
     """取本卷最优的一种排布。"""
     return _pack_roll_top(rects, W, L, gap, roll_index, top=1,
-                          seed_off=seed_off, effort=effort)[0]
+                          seed_off=seed_off, effort=effort,
+                          deadline=deadline)[0]
 
 
 def _pack_roll_fast(rects: List[_ItemRect], W: int, L: int, gap: int) -> _PackResult:
@@ -457,17 +464,21 @@ def _pack_roll_fast(rects: List[_ItemRect], W: int, L: int, gap: int) -> _PackRe
 
 def _rest_length(rects: List[_ItemRect], W: int, L: int, gap: int,
                  roll_index: int, fast: bool,
-                 seed_off: int = 0, effort: float = 1.0) -> int:
+                 seed_off: int = 0, effort: float = 1.0,
+                 deadline: Optional[float] = None) -> int:
     """估算剩余图稿在后续卷占用的总长度。"""
     total = 0
     rest = list(rects)
     guard = 0
     while rest and guard < 30:
         guard += 1
+        if deadline is not None and time.time() > deadline:
+            break
         if fast:
             p = _pack_roll_fast(rest, W, L, gap)
         else:
-            p = _pack_roll(rest, W, L, gap, roll_index, seed_off, effort)
+            p = _pack_roll(rest, W, L, gap, roll_index, seed_off, effort,
+                           deadline=deadline)
         if not p.placements:
             break
         total += p.used_height
@@ -589,11 +600,14 @@ def _lane_splits(rects: List[_ItemRect], W: int, gap: int,
 
 
 def _pack_roll_lanes(rects: List[_ItemRect], W: int, L: int, gap: int,
-                     roll_index: int, prefer_count: bool = True) -> _PackResult:
+                     roll_index: int, prefer_count: bool = True,
+                     deadline: Optional[float] = None) -> _PackResult:
     """车道 + 宽幅整带策略：窄图按列堆叠，宽图整带铺满，条带空余回填。
 
     搜索：多排序 × 多车道组合，取优后再做局部交换爬山改良。
     prefer_count=True 时优先把更多图装进本卷（减少卷数）；否则优先压低本卷用布。
+    deadline 为 time.time() 时间点（与调用方的预算口径一致）；到达后停止枚举并
+    返回已找到的最好结果，保证搜索预算不被这一确定性枚举阶段吃光（至少试一组车道）。
     """
     base_orders = [
         sorted(rects, key=lambda r: -(r.w * r.h)),
@@ -617,8 +631,14 @@ def _pack_roll_lanes(rects: List[_ItemRect], W: int, L: int, gap: int,
     best: Optional[_PackResult] = None
     best_pair = None
     limit = 200 if n <= 60 else (100 if n <= 120 else 25)
+    evaluated = 0
     for lanes in _lane_splits(rects, W, gap, limit=limit):
+        if deadline is not None and evaluated and time.time() > deadline:
+            break
         for order in orders:
+            if deadline is not None and evaluated and time.time() > deadline:
+                break
+            evaluated += 1
             res = _pack_lanes_once(order, W, L, gap, lanes)
             if res is None or not res.placements:
                 continue
@@ -633,6 +653,8 @@ def _pack_roll_lanes(rects: List[_ItemRect], W: int, L: int, gap: int,
         cur_order, lanes = best_pair
         cur = best
         for _ in range(trials):
+            if deadline is not None and time.time() > deadline:
+                break
             i = rng.randrange(len(cur_order))
             j = rng.randrange(len(cur_order))
             if i == j:
@@ -1005,7 +1027,8 @@ def _length_bounds(rects: List[_ItemRect], W: int, gap: int) -> Tuple[float, flo
 def _search_first_roll(rects: List[_ItemRect], W: int, L: int, gap: int,
                        roll_index: int, seed_off: int = 0,
                        effort: float = 1.0,
-                       fill_only: bool = False) -> _PackResult:
+                       fill_only: bool = False,
+                       deadline: Optional[float] = None) -> _PackResult:
     """搜索第一卷的装法：不仅看本卷排入面积，还看剩余图在后续卷要占多长。
 
     这是本批图「多开一整卷」的关键：同样接近满卷的两种装法，留下的图可能
@@ -1047,6 +1070,8 @@ def _search_first_roll(rects: List[_ItemRect], W: int, L: int, gap: int,
         record(_pack_once(W, L, gap, order, "bssf", pairing="group"))
 
     for k in range(attempts):
+        if deadline is not None and time.time() > deadline:
+            break
         kind = k % 4
         if kind == 0:
             o = sorted(rects, key=lambda r: -(r.w * r.h) * rng.uniform(0.6, 1.5))
@@ -1084,7 +1109,8 @@ def _search_first_roll(rects: List[_ItemRect], W: int, L: int, gap: int,
     scored = []
     for res in cands:
         used = res.used_height + _rest_length(res.unplaced, W, L, gap,
-                                              roll_index + 1, fast=True)
+                                              roll_index + 1, fast=True,
+                                              deadline=deadline)
         scored.append((used, res))
     scored.sort(key=lambda t: t[0])
 
@@ -1093,7 +1119,8 @@ def _search_first_roll(rects: List[_ItemRect], W: int, L: int, gap: int,
     for _, res in scored[:refine]:
         used = res.used_height + _rest_length(res.unplaced, W, L, gap,
                                               roll_index + 1, fast=False,
-                                              seed_off=seed_off, effort=effort)
+                                              seed_off=seed_off, effort=effort,
+                                              deadline=deadline)
         if best is None or used < best[0]:
             best = (used, res)
     if best is None:
@@ -1309,7 +1336,8 @@ def _lns_roll(roll: _PackResult, rect_by_id: dict, W: int, L: int, gap: int,
 def _simulate_rects(rects: List[_ItemRect], W: int, L: int, gap: int,
                     strategy: str, roll_index: int = 1,
                     depth: int = 0, seed_off: int = 0,
-                    effort: float = 1.0) -> Tuple[List[_PackResult], List[_ItemRect]]:
+                    effort: float = 1.0,
+                    deadline: Optional[float] = None) -> Tuple[List[_PackResult], List[_ItemRect]]:
     results: List[_PackResult] = []
     safety = 0
     prefer_count = (strategy == "lanes")
@@ -1320,7 +1348,7 @@ def _simulate_rects(rects: List[_ItemRect], W: int, L: int, gap: int,
         # 第一卷做一次整批前瞻：选后续卷更短的那种装法
         if depth > 0 and not results and strategy == "maxrects":
             packed = _search_first_roll(rects, W, L, gap, roll_index,
-                                        seed_off, effort)
+                                        seed_off, effort, deadline=deadline)
             if not packed.placements:
                 break
             results.append(packed)
@@ -1332,12 +1360,14 @@ def _simulate_rects(rects: List[_ItemRect], W: int, L: int, gap: int,
         packed = None
         if strategy.startswith("lanes"):
             packed = _pack_roll_lanes(rects, W, L, gap, roll_index,
-                                      prefer_count=prefer_count)
+                                      prefer_count=prefer_count,
+                                      deadline=deadline)
             if not packed.placements:
                 packed = _pack_roll(rects, W, L, gap, roll_index,
                                     seed_off, effort)
         else:
-            packed = _pack_roll(rects, W, L, gap, roll_index, seed_off, effort)
+            packed = _pack_roll(rects, W, L, gap, roll_index, seed_off, effort,
+                                deadline=deadline)
         if not packed.placements:
             break
         results.append(packed)
@@ -1347,13 +1377,14 @@ def _simulate_rects(rects: List[_ItemRect], W: int, L: int, gap: int,
 
 
 def _simulate(candidates: List[ImageItem], W: int, L: int, gap: int,
-              strategy: str, seed_off: int = 0, effort: float = 1.0):
+              strategy: str, seed_off: int = 0, effort: float = 1.0,
+              deadline: Optional[float] = None):
     """按指定策略逐卷模拟排布，返回 (每卷结果, 最终未排占位)。"""
     rects = [_ItemRect(i, cm_to_units(i.actual_w_cm), cm_to_units(i.actual_h_cm))
              for i in candidates]
     depth = 1 if strategy == "maxrects" else 0
     return _simulate_rects(rects, W, L, gap, strategy, 1, depth,
-                           seed_off, effort)
+                           seed_off, effort, deadline)
 
 
 def _lns_best_roll(bases: List[_PackResult], rect_by_id: dict,
@@ -1434,9 +1465,8 @@ def _pack_single_roll(rects: List[_ItemRect], W: int, L: int, gap: int,
     """
     t_start = time.time()
     deadline = t_start + budget_sec if budget_sec > 0 else t_start
-    # 给卷内拆解重排（压短用布）预留时间，避免多起点把预算吃光；
-    # 单卷的提升主要来自这一步，因此留得比多卷模式更多。
-    reserve = min(4.0, max(1.2, budget_sec * 0.6)) if budget_sec > 0 else 0.0
+    # 给卷内拆解重排（压短用布）预留约 1/4 的时间，避免多起点把预算吃光。
+    reserve = min(20.0, max(1.2, budget_sec * 0.25)) if budget_sec > 0 else 0.0
     seed_deadline = max(t_start, deadline - reserve)
     best: Optional[_PackResult] = None
     best_key = None
@@ -1453,17 +1483,20 @@ def _pack_single_roll(rects: List[_ItemRect], W: int, L: int, gap: int,
             best = res
 
     # 多卷搜索的首卷 + 结构各试一次（车道装满优先；全装下时车道口径相同，不必重复）
+    lane_deadline = seed_deadline if budget_sec > 0 else None
     consider(seed_roll)
-    consider(_pack_roll_lanes(rects, W, L, gap, 1, prefer_count=True))
+    consider(_pack_roll_lanes(rects, W, L, gap, 1, prefer_count=True,
+                              deadline=lane_deadline))
     if best is not None and best.unplaced:
-        consider(_pack_roll_lanes(rects, W, L, gap, 1, prefer_count=False))
+        consider(_pack_roll_lanes(rects, W, L, gap, 1, prefer_count=False,
+                                  deadline=lane_deadline))
     # 已有多卷方案提供的首卷时，不再单跑一次 MaxRects（多卷已试过该策略）
     if seed_roll is None:
         # benchmark 发现低 effort 的随机起点能给出远好于确定性的方案
         # （如 162cm 下 gap 从 557cm 降到 348cm），优先试这些
-        consider(_pack_roll(rects, W, L, gap, 1, 0, 1.0))
-        consider(_pack_roll(rects, W, L, gap, 1, 4, 0.5))
-        consider(_pack_roll(rects, W, L, gap, 1, 0, 0.5))
+        consider(_pack_roll(rects, W, L, gap, 1, 0, 1.0, deadline=lane_deadline))
+        consider(_pack_roll(rects, W, L, gap, 1, 4, 0.5, deadline=lane_deadline))
+        consider(_pack_roll(rects, W, L, gap, 1, 0, 0.5, deadline=lane_deadline))
     # 柱状配对排序必须无条件尝试：即使已有 seed_roll（多卷首卷/车道整带），
     # 贪心也排不出「长图柱芯 + 右侧纵向叠放」结构，不补这几组会漏掉关键候选。
     # 但只在确实更短时才收进候选池，避免差结构污染后面的卷内重排（LNS）。
@@ -1474,8 +1507,10 @@ def _pack_single_roll(rects: List[_ItemRect], W: int, L: int, gap: int,
                 consider(col)
     # 本卷能装下全部图稿时，再做一次首卷搜索（装满口径）把用布压短。
     if best is not None and not best.unplaced:
-        consider(_search_first_roll(rects, W, L, gap, 1, 0, 1.0, fill_only=True))
-        consider(_search_first_roll(rects, W, L, gap, 1, 4, 0.5, fill_only=True))
+        consider(_search_first_roll(rects, W, L, gap, 1, 0, 1.0,
+                                    fill_only=True, deadline=lane_deadline))
+        consider(_search_first_roll(rects, W, L, gap, 1, 4, 0.5,
+                                    fill_only=True, deadline=lane_deadline))
     # 固定这一批「确定起点」作为卷内重排的候选池：预算越大，随机起点越多。
     core = list(cands)
 
@@ -1488,10 +1523,11 @@ def _pack_single_roll(rects: List[_ItemRect], W: int, L: int, gap: int,
         if progress:
             progress("单卷试排：第 %d 组随机起点…" % (seed_off))
         # 交替试两种策略：_pack_roll 侧重结构质量，_search_first_roll 侧重装满
-        consider(_pack_roll(rects, W, L, gap, 1, seed_off, 0.5))
+        consider(_pack_roll(rects, W, L, gap, 1, seed_off, 0.5,
+                            deadline=lane_deadline))
         if all_fit:
             consider(_search_first_roll(rects, W, L, gap, 1, seed_off, 0.5,
-                                        fill_only=True))
+                                        fill_only=True, deadline=lane_deadline))
         seed_off += 1
 
     # 卷内拆解重排：张数已定，继续压低用布长度（与多卷模式同一收尾步骤，
@@ -1537,7 +1573,12 @@ def _choose_multi_rolls(candidates: List[ImageItem], W: int, L: int, gap: int,
     # 先用车道整带试一次：能一卷装下全部图稿的批次，多卷的跨卷搜索没有意义，
     # 直接交给单卷路径（同一套起点与卷内重排），两条路径结果才对得上，
     # 也不会把预算浪费在多卷试排上。
-    quick = _pack_roll_lanes(rects_all, W, L, gap, 1, prefer_count=True)
+    # 探测阶段只占预算的一小部分：即使排不下全部图稿，后面的多策略试排仍要跑。
+    probe_deadline = None
+    if budget_sec > 0:
+        probe_deadline = min(deadline, time.time() + max(0.5, budget_sec * 0.2))
+    quick = _pack_roll_lanes(rects_all, W, L, gap, 1, prefer_count=True,
+                             deadline=probe_deadline)
     if quick.placements and not quick.unplaced:
         left = max(1.0, deadline - time.time())
         return [_pack_single_roll(rects_all, W, L, gap, left,
@@ -1546,9 +1587,14 @@ def _choose_multi_rolls(candidates: List[ImageItem], W: int, L: int, gap: int,
     def collect(seed_off: int, effort: float,
                 strategies=("lanes", "lanes_h", "maxrects")):
         out = []
-        for strategy in strategies:
+        for i, strategy in enumerate(strategies):
+            sub_deadline = None
+            if budget_sec > 0:
+                # 各策略平分剩余预算，避免第一个策略把时间用完、其余策略直接跳过。
+                left = max(0.0, deadline - time.time())
+                sub_deadline = time.time() + max(0.5, left / (len(strategies) - i))
             packed_rolls, rest = _simulate(candidates, W, L, gap, strategy,
-                                           seed_off, effort)
+                                           seed_off, effort, sub_deadline)
             if not packed_rolls:
                 continue
             used = sum(r.used_height for r in packed_rolls)
@@ -1808,8 +1854,10 @@ def _improve_fill(roll: _PackResult, W: int, L: int, gap: int,
 
 
 def _improve_cpsat(roll: _PackResult, W: int, L: int, gap: int,
-                   budget_sec: float) -> _PackResult:
-    """整体组合搜索：每图可旋转，不重叠，且不长于当前方案。"""
+                   budget_sec: float, allow_rotation: bool = True,
+                   workers: int = 4,
+                   locked_groups: Optional[List[List[int]]] = None) -> _PackResult:
+    """整体组合搜索：不重叠且不长于当前方案；可锁定整组相对位置后回填。"""
     if budget_sec <= 0 or not roll.placements:
         return roll
     try:
@@ -1819,13 +1867,42 @@ def _improve_cpsat(roll: _PackResult, W: int, L: int, gap: int,
     limit = min(L, roll.used_height)
     model = cp_model.CpModel()
     xs, ys, choices = [], [], []
+    locked_choices = []
+    grouped_ids = set()
     height = model.NewIntVar(0, limit, "used_height")
+    by_index = {p.item.index: p for p in roll.placements}
+    for ids in locked_groups or []:
+        members = [by_index[i] for i in ids if i in by_index and i not in grouped_ids]
+        if len(members) < 2 or len(members) != len(ids):
+            continue
+        min_x = min(p.x for p in members)
+        min_y = min(p.y for p in members)
+        group_w = max(p.x + p.w for p in members) - min_x
+        group_h = max(p.y + p.h for p in members) - min_y
+        if group_w > W or group_h > limit:
+            continue
+        gx = model.NewIntVar(0, W - group_w, "group_x_%d" % len(locked_choices))
+        gy = model.NewIntVar(0, limit - group_h, "group_y_%d" % len(locked_choices))
+        model.AddHint(gx, min_x)
+        model.AddHint(gy, min_y)
+        for pl in members:
+            dx, dy = pl.x - min_x, pl.y - min_y
+            xs.append(model.NewFixedSizeIntervalVar(gx + dx, pl.w + gap, "gxi"))
+            ys.append(model.NewFixedSizeIntervalVar(gy + dy, pl.h + gap, "gyi"))
+            model.Add(height >= gy + dy + pl.h)
+            locked_choices.append((pl, gx, gy, dx, dy))
+        grouped_ids.update(ids)
     for index, pl in enumerate(roll.placements):
+        if pl.item.index in grouped_ids:
+            continue
         original_w = cm_to_units(pl.item.actual_w_cm)
         original_h = cm_to_units(pl.item.actual_h_cm)
-        orientations = [(original_w, original_h, False)]
-        if original_w != original_h:
-            orientations.append((original_h, original_w, True))
+        if allow_rotation:
+            orientations = [(original_w, original_h, False)]
+            if original_w != original_h:
+                orientations.append((original_h, original_w, True))
+        else:
+            orientations = [(pl.w, pl.h, pl.rotated)]
         present = []
         for oi, (w, h, rotated) in enumerate(orientations):
             if w > W or h > limit:
@@ -1850,12 +1927,15 @@ def _improve_cpsat(roll: _PackResult, W: int, L: int, gap: int,
     model.AddHint(height, limit)
     solver = cp_model.CpSolver()
     solver.parameters.max_time_in_seconds = budget_sec
-    solver.parameters.num_search_workers = 4
+    solver.parameters.num_search_workers = workers
     status = solver.Solve(model)
     if status not in (cp_model.FEASIBLE, cp_model.OPTIMAL):
         return roll
     placed = [_Packed(item, solver.Value(x), solver.Value(y), w, h, rotated)
               for item, x, y, w, h, rotated, selected in choices if solver.Value(selected)]
+    placed.extend(_Packed(pl.item, solver.Value(gx) + dx, solver.Value(gy) + dy,
+                          pl.w, pl.h, pl.rotated)
+                  for pl, gx, gy, dx, dy in locked_choices)
     if len(placed) != len(roll.placements):
         return roll
     used = max((p.y + p.h for p in placed), default=0)
@@ -1924,6 +2004,55 @@ def _improve_long_small(roll: _PackResult, W: int, L: int, gap: int,
                 best = _PackResult(trial, _free_from_placed(trial, W, L, gap),
                                    list(roll.unplaced), height)
     return best
+
+
+def _improve_group_exchange(roll: _PackResult, W: int, L: int, gap: int,
+                            budget_sec: float) -> _PackResult:
+    """把窄长条及一侧贴合的 1~3 张图锁成组，整组换位并全局回填。
+
+    组内相对位置与朝向保持不变，组的位置和其他图的落点同时求解；不会像
+    逐张重插那样先拆散组合，也不会把腾出的位置留成碎片。仅接受完整、合法
+    且用布严格变短的结果。固定朝向是为了把预算用于整组位置交换，后面的
+    整体组合搜索仍可自由旋转所有未锁组图稿。
+    """
+    if budget_sec <= 0 or len(roll.placements) < 4:
+        return roll
+    strips = [p for p in roll.placements
+              if p.w * 4 <= W and p.h >= 2 * p.w and _is_long_strip(p.w, p.h, W)]
+    strips.sort(key=lambda p: (p.w, -p.h, p.item.index))
+    claimed = set()
+    groups: List[List[int]] = []
+    for strip in strips:
+        if strip.item.index in claimed:
+            continue
+        sides = []
+        for side in ("left", "right"):
+            neighbors = []
+            for q in roll.placements:
+                if q is strip or q.item.index in claimed:
+                    continue
+                if side == "left":
+                    adjacent = abs(q.x + q.w + gap - strip.x) <= 1
+                else:
+                    adjacent = abs(strip.x + strip.w + gap - q.x) <= 1
+                if adjacent and strip.y <= q.y + q.h / 2 <= strip.y + strip.h:
+                    neighbors.append(q)
+            neighbors.sort(key=lambda q: (q.y, q.x, q.item.index))
+            neighbors = neighbors[:3]
+            if neighbors:
+                sides.append((sum(q.w * q.h for q in neighbors), neighbors))
+        if not sides:
+            continue
+        # 只锁贴合更充实的一侧；两侧同时锁定会把窄长条变成过宽的刚性块。
+        neighbors = max(sides, key=lambda entry: entry[0])[1]
+        group = [strip.item.index] + [q.item.index for q in neighbors]
+        groups.append(group)
+        claimed.update(group)
+    if not groups:
+        return roll
+    return _improve_cpsat(roll, W, L, gap, budget_sec,
+                          allow_rotation=False, workers=8,
+                          locked_groups=groups)
 
 
 def _is_long_strip(w: int, h: int, W: int) -> bool:
@@ -2263,6 +2392,14 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
                  budget_sec: float = 3.0,
                  single_roll: bool = False) -> LayoutResult:
     t0 = time.time()
+    deadline_time = t0 + budget_sec if budget_sec > 0 else None
+
+    def _left() -> float:
+        """本轮剩余预算；预算关闭时返回 0（各阶段按 0 跳过时间限制）。"""
+        if deadline_time is None:
+            return 0.0
+        return max(0.0, deadline_time - time.time())
+
     baseline_result = None
     if single_roll and budget_sec > 5.0:
         baseline_result = build_layout(scan, roll_width_cm, roll_length_cm, gap_cm,
@@ -2310,7 +2447,10 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
         if uniform_fast:
             packed = _pack_uniform_squares(rects, W, L, gap)
         else:
-            packed = _pack_single_roll(rects, W, L, gap, budget_sec, progress)
+            # 只把约 2/3 预算交给起排/拆解，剩下约 1/3 留给下面的空档压实阶段
+            # （只接受更短的布局），否则起排阶段会用光预算、压实阶段没有时间。
+            seed_budget = (_left() * 0.68) if budget_sec > 0 else 0.0
+            packed = _pack_single_roll(rects, W, L, gap, seed_budget, progress)
         if baseline_result is not None and len(baseline_result.rolls) == 1:
             base_roll = baseline_result.rolls[0]
             base_placements = [_Packed(p.item, cm_to_units(p.x_cm), cm_to_units(p.y_cm),
@@ -2335,14 +2475,22 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
         if not uniform_fast:
             packed = _improve_tail(packed, W, L, gap)
         if not uniform_fast and packed.used_height > 0 and budget_sec > 0:
-            packed = _improve_shift_right(packed, W, L, gap, min(2.0, budget_sec * 0.3))
+            # 各后处理阶段沿用原来的单阶段预算，但再按本轮剩余时间封顶：
+            # 既保留各阶段足够的搜索深度，又不会让多个阶段各自按总预算计时、
+            # 把实际耗时放大成数倍。
+            packed = _improve_shift_right(packed, W, L, gap,
+                                          min(2.0, budget_sec * 0.3, _left()))
             phase_budget = _interior_search_budget(budget_sec)
-            packed = _improve_interior(packed, W, L, gap, phase_budget)
-            packed = _improve_fill(packed, W, L, gap, phase_budget)
-            packed = _improve_long_small(packed, W, L, gap, min(10.0, budget_sec * 0.5))
+            packed = _improve_interior(packed, W, L, gap,
+                                       min(phase_budget, _left()))
+            packed = _improve_fill(packed, W, L, gap,
+                                   min(phase_budget, _left()))
+            packed = _improve_long_small(packed, W, L, gap,
+                                         min(10.0, budget_sec * 0.5, _left()))
             packed = _improve_combine_long_gap(packed, W, L, gap,
-                                               min(1.5, max(0.15, budget_sec * 0.2)))
-            if budget_sec >= 20 and 2 <= len(packed.placements) <= 60:
+                                               min(1.5, max(0.15, budget_sec * 0.2),
+                                                   _left()))
+            if budget_sec >= 20 and 2 <= len(packed.placements) <= 60 and _left() > 1.0:
                 try:
                     from ortools.sat.python import cp_model as _constraint_solver  # noqa: F401
                 except ImportError:
@@ -2350,21 +2498,26 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
                 else:
                     if progress:
                         progress("正在整体组合搜索：图稿可自由组合和旋转…")
-                    packed = _improve_cpsat(packed, W, L, gap, min(60.0, budget_sec))
+                    packed = _improve_cpsat(packed, W, L, gap, min(60.0, _left()))
         if single_roll:
             remaining_rects = [_ItemRect(i, cm_to_units(i.actual_w_cm), cm_to_units(i.actual_h_cm))
                                for i in candidates]
             packed = _fill_remaining(packed, remaining_rects, W, L, gap)
             if budget_sec > 0:
                 packed = _exchange_remaining(packed, remaining_rects, W, L, gap,
-                                             min(3.0, budget_sec * 0.4))
+                                             min(3.0, _left() * 0.5))
                 packed = _exchange_neighborhood(packed, remaining_rects, W, L, gap,
-                                                min(3.0, budget_sec * 0.4))
+                                                min(3.0, _left() * 0.5))
             # 收尾抛光：此时卷内图稿集合已定，再用任意图确定性找一次能缩短用布的
             # 挪空组合（只接受严格变短，绝不退化）。
             packed = _improve_combine_long_gap(packed, W, L, gap,
                                                min(1.0, budget_sec * 0.15),
                                                long_only=False)
+        # 原搜索链结束后再做整组交换，只使用尚未用完的预算：不挤占原有
+        # 起点和局部改良，时间不足就保留原方案，有严格缩短才采用新方案。
+        if not uniform_fast and packed.used_height > 0 and budget_sec > 0 and _left() > 0.05:
+            packed = _improve_group_exchange(packed, W, L, gap,
+                                             min(15.0, _left()))
         placements = [
             Placement(
                 item=p.item,
@@ -2463,39 +2616,57 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
     return result
 
 
-def add_fillers(layout: LayoutResult, items: List[ImageItem]) -> LayoutResult:
-    """仅在已用卷面插入补图；原图和原用布长度保持不变。"""
+def add_fillers(layout: LayoutResult, items: List[ImageItem],
+                allow_tail: bool = False) -> LayoutResult:
+    """在已用卷面插入补图；原图和原用布长度保持不变。
+
+    allow_tail=True 时，卷内空档放不下的补图可继续排到卷尾剩余，
+    并按补图底部延长实际用布（不超过设定卷长）。
+    """
     from dataclasses import replace
 
     rolls = [replace(r, placements=list(r.placements), free_rects_cm=list(r.free_rects_cm))
              for r in layout.rolls]
+    gap = max(0, cm_to_units(layout.gap_cm))
+    tail_roll = rolls[-1] if (allow_tail and rolls) else None
+
+    def _try_place(roll: RollLayout, item: ImageItem, limit_cm: float,
+                   extend: bool) -> bool:
+        W = cm_to_units(roll.width_cm)
+        L = cm_to_units(limit_cm)
+        packed = [_Packed(p.item, cm_to_units(p.x_cm), cm_to_units(p.y_cm),
+                          cm_to_units(p.w_cm), cm_to_units(p.h_cm), p.rotated)
+                  for p in roll.placements]
+        free = _free_from_placed(packed, W, L, gap)
+        ir = _ItemRect(item, cm_to_units(item.actual_w_cm), cm_to_units(item.actual_h_cm))
+        ok, proposed, _ = _insert_into(packed, free, ir, W, L, gap)
+        if not ok:
+            return False
+        p = proposed[-1]
+        # 再按真实矩形检查，避免边界裁剪或整数取整造成碰撞。
+        if p.x < 0 or p.y < 0 or p.x + p.w > W or p.y + p.h > L:
+            return False
+        if any(not (p.x + p.w + gap <= q.x or q.x + q.w + gap <= p.x or
+                    p.y + p.h + gap <= q.y or q.y + q.h + gap <= p.y)
+               for q in packed):
+            return False
+        roll.placements.append(Placement(item, units_to_cm(p.x), units_to_cm(p.y),
+                                         units_to_cm(p.w), units_to_cm(p.h), p.rotated))
+        if extend:
+            bottom = round(units_to_cm(p.y + p.h), 2)
+            if bottom > roll.used_length_cm:
+                roll.used_length_cm = bottom
+                if layout.page_mode:
+                    roll.max_length_cm = bottom
+        return True
+
     unplaced = list(layout.unplaced)
     for item in items:
-        inserted = False
-        for roll in rolls:
-            W = cm_to_units(roll.width_cm)
-            L = cm_to_units(roll.used_length_cm)
-            gap = max(0, cm_to_units(layout.gap_cm))
-            packed = [_Packed(p.item, cm_to_units(p.x_cm), cm_to_units(p.y_cm),
-                              cm_to_units(p.w_cm), cm_to_units(p.h_cm), p.rotated)
-                      for p in roll.placements]
-            free = _free_from_placed(packed, W, L, gap)
-            ir = _ItemRect(item, cm_to_units(item.actual_w_cm), cm_to_units(item.actual_h_cm))
-            ok, proposed, _ = _insert_into(packed, free, ir, W, L, gap)
-            if not ok:
-                continue
-            p = proposed[-1]
-            # 再按真实矩形检查，避免边界裁剪或整数取整造成碰撞。
-            if p.x < 0 or p.y < 0 or p.x + p.w > W or p.y + p.h > L:
-                continue
-            if any(not (p.x + p.w + gap <= q.x or q.x + q.w + gap <= p.x or
-                        p.y + p.h + gap <= q.y or q.y + q.h + gap <= p.y)
-                   for q in packed):
-                continue
-            roll.placements.append(Placement(item, units_to_cm(p.x), units_to_cm(p.y),
-                                             units_to_cm(p.w), units_to_cm(p.h), p.rotated))
-            inserted = True
-            break
+        inserted = any(_try_place(roll, item, roll.used_length_cm, False) for roll in rolls)
+        if not inserted and tail_roll is not None:
+            limit = (layout.roll_length_cm if layout.page_mode
+                     else max(tail_roll.max_length_cm, tail_roll.used_length_cm))
+            inserted = _try_place(tail_roll, item, limit, True)
         if not inserted:
             unplaced.append(item)
     for roll in rolls:
@@ -2529,9 +2700,14 @@ def remove_fillers(layout: LayoutResult, indices: List[int]) -> LayoutResult:
     rolls = []
     for r in layout.rolls:
         placements = [p for p in r.placements if p.item.index not in drop]
-        rolls.append(replace(r, placements=placements,
+        used = round(max((p.bottom_cm for p in placements), default=0.0), 2)
+        # 多页模式只有最后一页按实际用布截断；删掉卷尾补图后同步收回用布长度。
+        last_roll = layout.rolls and r.index == layout.rolls[-1].index
+        max_len = used if layout.page_mode and last_roll else r.max_length_cm
+        rolls.append(replace(r, placements=placements, used_length_cm=used,
+                             max_length_cm=max_len,
                              free_rects_cm=_free_regions_cm(
-                                 placements, r.width_cm, r.max_length_cm)))
+                                 placements, r.width_cm, max_len)))
     filler_indices = [i for i in layout.filler_indices if i not in drop]
     suggestions = []
     for roll in rolls:

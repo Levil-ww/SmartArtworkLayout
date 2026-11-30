@@ -404,6 +404,18 @@ class LayoutResult:
         return sum(r.remaining_length_cm for r in self.rolls)
 
     @property
+    def tail_available_cm(self) -> float:
+        """设定卷长内尚未使用的尾部长度（可用于补图）。
+
+        多页模式下最后一页按实际用布截断，这里按设定卷长计算真正剩余的卷料。
+        """
+        if not self.rolls:
+            return 0.0
+        if self.page_mode:
+            return max(0.0, self.roll_length_cm - self.rolls[-1].used_length_cm)
+        return self.rolls[-1].remaining_length_cm
+
+    @property
     def interior_free_area_cm2(self) -> float:
         return sum(r.interior_free_area_cm2 for r in self.rolls)
 
