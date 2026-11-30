@@ -147,6 +147,32 @@ def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec
         trials += current.search_trials
         placed = {p.item.index for p in page.placements}
         pending = [item for item in pending if item.index not in placed]
+    # 尾页优化：如果尾页利用率太低（按页面上限算 <70%），和前一页合并重排
+    # 必须在尾页 max_length 缩短之前做（否则利用率计算会永远偏高）
+    for _ in range(2):  # 最多合并两轮（处理倒数第二页也低利用率的情况）
+        if len(pages) < 2:
+            break
+        tail = pages[-1]
+        if not tail.placements:
+            break
+        tail_util = (sum(p.w_cm * p.h_cm for p in tail.placements)
+                     / (tail.width_cm * page_cm) * 100)  # 用原始 page_cm 算，不是 max_length
+        if tail_util >= 70.0:
+            break
+        prev = pages[-2]
+        combined_items = [p.item for p in prev.placements] + [p.item for p in tail.placements]
+        if len(combined_items) < 2:
+            break
+        combined_scan = replace(scan, items=combined_items)
+        combined_layout = build_layout(combined_scan, width_cm, page_cm, gap_cm,
+                                       budget_sec=max(per_page_budget, 1.0),
+                                       single_roll=True)
+        if combined_layout.rolls and combined_layout.rolls[0].placements:
+            new_page = combined_layout.rolls[0]
+            if len(new_page.placements) == len(combined_items):
+                pages[-2] = replace(new_page, index=prev.index)
+                pages.pop()
+                break
     if pages:
         pages[-1] = replace(pages[-1], max_length_cm=pages[-1].used_length_cm)
     unplaced = [i for i in scan.items if not i.excluded and (id(i) in oversized_ids or i in pending)]
