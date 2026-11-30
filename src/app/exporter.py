@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""导出 150dpi TIFF：分块渲染、流式写入，单文件按 4GB 保守上限自动分段。"""
+"""导出 150dpi TIFF：分块渲染、流式写入，按实际文件大小判断是否需要分段。"""
 from __future__ import annotations
 
 import io
@@ -141,58 +141,133 @@ def _plan_segments(roll: RollLayout, used_rows: int, max_rows: int, avoid_cut: b
     return segs
 
 
-def _iter_tiles(roll: RollLayout, start_row: int, end_row: int, Wpx: int,
-                cache: _ImageCache,
-                progress: Optional[Callable[[int], None]],
-                cancel: Optional[Callable[[], bool]]):
-    height = end_row - start_row
+def _render_band(placements, band_start: int, band_end: int, Wpx: int,
+                 cache: _ImageCache) -> "np.ndarray":
+    """渲染 [band_start, band_end) 这一横带（白底 + 图稿块）。"""
+    rows = band_end - band_start
+    band = np.full((rows, Wpx, 3), 255, dtype=np.uint8)
+
+    for p, x0, y0, x1, y1 in placements:
+        if y1 <= band_start or y0 >= band_end:
+            continue
+        rs = max(y0, band_start)
+        re = min(y1, band_end)
+        if re <= rs:
+            continue
+        src = cache.get(p.item.path, p.rotated)
+        sw, sh = src.size
+        tw = x1 - x0
+        ph = y1 - y0
+
+        # 上下各多渲染 2 行，减少分块接缝
+        margin = 2
+        rs2 = max(y0, band_start - margin, rs - margin)
+        re2 = min(y1, band_end + margin, re + margin)
+        fy0 = (rs2 - y0) / ph
+        fy1 = (re2 - y0) / ph
+        th = re2 - rs2
+        chunk = src.resize(
+            (tw, th),
+            Image.Resampling.LANCZOS,
+            box=(0, fy0 * sh, sw, fy1 * sh),
+        )
+        arr = np.asarray(chunk)
+        off = (rs - rs2)
+        band[rs - band_start:re - band_start, x0:x1] = \
+            arr[off:off + (re - rs), :, :]
+    return band
+
+
+def _band_placements(roll: RollLayout, Wpx: int):
     placements = []
     for p in roll.placements:
         x0, y0, x1, y1 = _placement_px(p, Wpx)
         if x1 > x0 and y1 > y0:
             placements.append((p, x0, y0, x1, y1))
+    return placements
 
+
+def _iter_tiles(roll: RollLayout, start_row: int, end_row: int, Wpx: int,
+                cache: _ImageCache,
+                progress: Optional[Callable[[int], None]],
+                cancel: Optional[Callable[[], bool]]):
+    placements = _band_placements(roll, Wpx)
     for band_start in range(start_row, end_row, TILE):
         if cancel and cancel():
             raise ExportCancelled()
         band_end = min(end_row, band_start + TILE)
-        rows = band_end - band_start
-        band = np.full((rows, Wpx, 3), 255, dtype=np.uint8)
-
-        for p, x0, y0, x1, y1 in placements:
-            if y1 <= band_start or y0 >= band_end:
-                continue
-            rs = max(y0, band_start)
-            re = min(y1, band_end)
-            if re <= rs:
-                continue
-            src = cache.get(p.item.path, p.rotated)
-            sw, sh = src.size
-            tw = x1 - x0
-            ph = y1 - y0
-
-            # 上下各多渲染 2 行，减少分块接缝
-            margin = 2
-            rs2 = max(y0, band_start - margin, rs - margin)
-            re2 = min(y1, band_end + margin, re + margin)
-            fy0 = (rs2 - y0) / ph
-            fy1 = (re2 - y0) / ph
-            th = re2 - rs2
-            chunk = src.resize(
-                (tw, th),
-                Image.Resampling.LANCZOS,
-                box=(0, fy0 * sh, sw, fy1 * sh),
-            )
-            arr = np.asarray(chunk)
-            off = (rs - rs2)
-            band[rs - band_start:re - band_start, x0:x1] = \
-                arr[off:off + (re - rs), :, :]
+        band = _render_band(placements, band_start, band_end, Wpx, cache)
 
         for x in range(0, Wpx, TILE):
             yield np.ascontiguousarray(band[:, x:x + TILE, :])
 
         if progress:
-            progress(rows)
+            progress(band_end - band_start)
+
+
+def _estimate_bytes_per_row(roll: RollLayout, used_rows: int, width_px: int,
+                            cache: _ImageCache, comp: str) -> float:
+    """抽样压缩若干横带，估算压缩后每行字节数（取最差样本并留安全余量）。"""
+    placements = _band_placements(roll, width_px)
+    samples = 6
+    worst = 0.0
+    for k in range(samples):
+        center = int(used_rows * (k + 0.5) / samples)
+        b0 = max(0, min(used_rows - TILE, center - TILE // 2))
+        b1 = min(used_rows, b0 + TILE)
+        if b1 <= b0:
+            continue
+        band = _render_band(placements, b0, b1, width_px, cache)
+        buf = io.BytesIO()
+        tifffile.imwrite(buf, band, tile=(TILE, TILE), compression=comp,
+                         photometric="rgb", metadata=None)
+        worst = max(worst, buf.tell() / (b1 - b0))
+    return max(worst, 1.0) * 1.2
+
+
+def _write_tiff(path: Path, roll: RollLayout, s0: int, s1: int, width_px: int,
+                cache: _ImageCache, comp: Optional[str], desc: str,
+                on_rows: Callable[[int], None],
+                cancel: Optional[Callable[[], bool]]) -> None:
+    """流式写入一个 TIFF 文件；失败时删除半成品。"""
+    fh = open(path, "wb")
+    ok = False
+    try:
+        tif = tifffile.TiffWriter(fh, bigtiff=False)
+        tif.write(
+            _iter_tiles(roll, s0, s1, width_px, cache, on_rows, cancel),
+            shape=(s1 - s0, width_px, 3),
+            dtype=np.uint8,
+            tile=(TILE, TILE),
+            compression=comp,
+            photometric="rgb",
+            resolution=(DPI, DPI),
+            resolutionunit="INCH",
+            software="AutoLayoutTool 1.0",
+            description=desc,
+        )
+        tif.close()
+        ok = True
+    finally:
+        fh.close()
+        if not ok:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+
+def _file_path(out_base: Path, layout: LayoutResult, roll: RollLayout,
+               plan_count: int, seg_index: int, seg_count: int) -> Path:
+    if layout.page_mode:
+        if seg_count == 1:
+            return out_base.with_name("%s_第%d页.tif" % (out_base.name, roll.index))
+        return out_base.with_name(
+            "%s_第%d页-第%d段.tif" % (out_base.name, roll.index, seg_index))
+    if plan_count == 1 and seg_count == 1:
+        return out_base.with_name(out_base.name + ".tif")
+    return out_base.with_name(
+        "%s_卷%d-第%d段.tif" % (out_base.name, roll.index, seg_index))
 
 
 def export_layout(layout: LayoutResult, out_base: Path,
@@ -200,7 +275,7 @@ def export_layout(layout: LayoutResult, out_base: Path,
                   max_file_bytes: int = MAX_FILE_BYTES,
                   progress: Optional[Callable[[float, str], None]] = None,
                   cancel: Optional[Callable[[], bool]] = None) -> ExportResult:
-    """按卷导出 TIFF。out_base 可带或不带 .tif 后缀。"""
+    """按页/卷导出 TIFF。out_base 可带或不带 .tif 后缀。"""
     out_base = Path(out_base)
     if out_base.suffix.lower() in (".tif", ".tiff"):
         out_base = out_base.with_suffix("")
@@ -210,26 +285,24 @@ def export_layout(layout: LayoutResult, out_base: Path,
     row_bytes = width_px * 3
     max_rows = max(1, int((max_file_bytes - 2_000_000) // row_bytes))
 
-    plans = []          # (roll, [(start,end,cut_through)], used_rows)
+    comp = None
+    if compression in ("lzw", "LZW"):
+        comp = "lzw"
+    elif compression in ("deflate", "zip", "zlib", "ZIP"):
+        comp = "zlib"
+
+    plans = []          # (roll, used_rows)
     total_rows = 0
     for roll in layout.rolls:
         if not roll.placements and not layout.page_mode:
             continue
         used_rows = (int(round(roll.max_length_cm * PX_PER_CM))
                      if layout.page_mode else _roll_used_rows(roll))
-        segs = _plan_segments(roll, used_rows, max_rows, avoid_cut=layout.page_mode)
-        plans.append((roll, segs, used_rows))
+        plans.append((roll, used_rows))
         total_rows += used_rows
 
-    total_segments = sum(len(s[1]) for s in plans)
-    if total_segments == 0:
+    if not plans:
         raise ValueError("没有可导出的图稿。")
-
-    comp = None
-    if compression in ("lzw", "LZW"):
-        comp = "lzw"
-    elif compression in ("deflate", "zip", "zlib", "ZIP"):
-        comp = "zlib"
 
     cache = _ImageCache()
     files: List[ExportedFile] = []
@@ -237,62 +310,41 @@ def export_layout(layout: LayoutResult, out_base: Path,
     warnings: List[str] = []
     done_rows = 0
 
-    for roll, segs, used_rows in plans:
+    for roll, used_rows in plans:
+        unit = "第 %d 页" % roll.index if layout.page_mode else "第 %d 卷" % roll.index
+
+        def on_rows(rows, _unit=unit):
+            nonlocal done_rows
+            done_rows += rows
+            if progress:
+                frac = done_rows / total_rows if total_rows else 1.0
+                progress(min(frac, 1.0),
+                         "正在写入%s（%d 行 / 共 %d 行）"
+                         % (_unit, done_rows, total_rows))
+
+        # 按压缩后的实际大小估算可放入一个文件的行数；估不出来时按原始像素算
+        fit_rows = max_rows
+        if comp is not None and used_rows > max_rows:
+            bytes_per_row = _estimate_bytes_per_row(
+                roll, used_rows, width_px, cache, comp)
+            fit_rows = max(1, int(max_file_bytes * 0.95 / bytes_per_row))
+        if fit_rows >= used_rows:
+            segs = [(0, used_rows, False)]
+        else:
+            segs = _plan_segments(roll, used_rows, fit_rows,
+                                  avoid_cut=layout.page_mode)
+
         for si, (s0, s1, cut_through) in enumerate(segs, start=1):
-            if layout.page_mode:
-                path = out_base.with_name("%s_第%d页-第%d段.tif" % (out_base.name, roll.index, si))
-            elif total_segments == 1:
-                path = out_base.with_name(out_base.name + ".tif")
-            else:
-                path = out_base.with_name(
-                    "%s_卷%d-第%d段.tif" % (out_base.name, roll.index, si))
-
-            desc = "AutoLayoutTool roll %d segment %d/%d 150dpi" % (
-                roll.index, si, len(segs))
-            height = s1 - s0
-
-            def on_rows(rows_done, _s0=s0):
-                nonlocal done_rows
-                done_rows += rows_done
-                if progress:
-                    frac = done_rows / total_rows if total_rows else 1.0
-                    progress(min(frac, 1.0),
-                             "正在写入第 %d 卷 第 %d/%d 段（%d 行 / 共 %d 行）"
-                             % (roll.index, si, len(segs), done_rows, total_rows))
-
-            try:
-                with tifffile.TiffWriter(str(path), bigtiff=False) as tif:
-                    tif.write(
-                        _iter_tiles(roll, s0, s1, width_px, cache, on_rows, cancel),
-                        shape=(height, width_px, 3),
-                        dtype=np.uint8,
-                        tile=(TILE, TILE),
-                        compression=comp,
-                        photometric="rgb",
-                        resolution=(DPI, DPI),
-                        resolutionunit="INCH",
-                        software="AutoLayoutTool 1.0",
-                        description=desc,
-                    )
-            except ExportCancelled:
-                try:
-                    if path.exists():
-                        os.remove(path)
-                except OSError:
-                    pass
-                raise
-            except Exception:
-                try:
-                    if path.exists():
-                        os.remove(path)
-                except OSError:
-                    pass
-                raise
+            path = _file_path(out_base, layout, roll, len(plans), si, len(segs))
+            _write_tiff(path, roll, s0, s1, width_px, cache, comp,
+                        "AutoLayoutTool roll %d segment %d/%d 150dpi"
+                        % (roll.index, si, len(segs)),
+                        on_rows, cancel)
 
             size_bytes = path.stat().st_size
             files.append(ExportedFile(
                 path=path, roll_index=roll.index, segment_index=si,
-                segment_count=len(segs), width_px=width_px, height_px=height,
+                segment_count=len(segs), width_px=width_px, height_px=s1 - s0,
                 size_bytes=size_bytes, cut_through_image=cut_through,
             ))
             segments.append(SegmentInfo(
@@ -301,15 +353,15 @@ def export_layout(layout: LayoutResult, out_base: Path,
             ))
             if cut_through:
                 warnings.append(
-                    "第 %d 卷第 %d 段因 4GB 上限在图中切开（第 %.1f cm 处），"
+                    "%s第 %d 段因单文件大小上限在图中切开（第 %.1f cm 处），"
                     "该处图稿会被分成两段打印，请留意拼接"
-                    % (roll.index, si, s1 / PX_PER_CM))
+                    % (unit, si, s1 / PX_PER_CM))
             if size_bytes >= max_file_bytes:
-                warnings.append("第 %d 卷第 %d 段文件接近上限：%.2f GB"
-                                % (roll.index, si, size_bytes / 1e9))
+                warnings.append("%s第 %d 段文件接近上限：%.2f GB"
+                                % (unit, si, size_bytes / 1e9))
 
             if progress:
                 progress(min(done_rows / total_rows if total_rows else 1.0, 1.0),
-                         "已完成第 %d 卷第 %d 段" % (roll.index, si))
+                         "已完成%s第 %d 段" % (unit, si))
 
     return ExportResult(files=files, segments=segments, warnings=warnings)
