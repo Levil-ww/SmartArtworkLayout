@@ -5,7 +5,8 @@ from __future__ import annotations
 import queue
 import threading
 import traceback
-from collections import OrderedDict
+from collections import Counter, OrderedDict
+from dataclasses import replace
 from pathlib import Path
 from typing import List, Optional
 
@@ -29,6 +30,7 @@ from PyQt5.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -39,6 +41,7 @@ from PyQt5.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QSpinBox,
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
@@ -52,7 +55,7 @@ from .exporter import ExportCancelled, export_layout
 from .models import UTIL_TARGET, ExportResult, ImageItem, LayoutResult, ScanResult
 from .packer import add_fillers, build_layout, plan_fillers, remove_fillers
 from .anytime import search_until_stopped
-from .report import build_report_html, write_report
+from .report import build_report_html
 from .naming import natural_key
 from .scanner import SUPPORTED_EXTS, apply_exclusion, scan_files, scan_folder
 
@@ -135,9 +138,6 @@ class ExportWorker(QThread):
                 progress=lambda f, m: self.progress.emit(int(f * 100), m),
                 cancel=self.cancel_event.is_set,
             )
-            report_path = self.out_base.with_name(self.out_base.stem + "_排版报表.txt")
-            write_report(self.layout, report_path, self.scan, result)
-            result.report_path = report_path
         except ExportCancelled:
             self.cancelled.emit()
         except Exception:  # noqa: BLE001
@@ -306,6 +306,66 @@ class FillerRemoveDialog(QDialog):
     def _delete_all(self):
         self.picked = [self.list.item(i).data(Qt.UserRole) for i in range(self.list.count())]
         self.accept()
+
+
+class FillerQuantityDialog(QDialog):
+    """上传补图时为每个文件指定数量，避免重复上传相同尺寸的图稿。"""
+
+    def __init__(self, items: List[ImageItem], parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("补图数量")
+        self.resize(580, 360)
+        self._spins: List[QSpinBox] = []
+        v = QVBoxLayout(self)
+        tip = QLabel("为每张补图指定要排入的数量（打印标品时同一文件只需上传一次，"
+                     "在此输入数量即可）。数量 ≥ 1。")
+        tip.setWordWrap(True)
+        tip.setStyleSheet("color:#5b6676;")
+        v.addWidget(tip)
+        table = QTableWidget(len(items), 4)
+        table.setHorizontalHeaderLabels(["文件名", "尺寸(mm)", "命名规格", "数量"])
+        table.verticalHeader().setVisible(False)
+        table.setEditTriggers(QTableWidget.NoEditTriggers)
+        table.setSelectionBehavior(QTableWidget.SelectRows)
+        table.setAlternatingRowColors(True)
+        header = table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.Stretch)
+        header.setMinimumHeight(28)
+        table.setColumnWidth(1, 110)
+        table.setColumnWidth(2, 90)
+        table.setColumnWidth(3, 80)
+        for row, it in enumerate(items):
+            vals = [it.filename,
+                    "%.1f×%.1f" % (it.actual_w_cm * 10, it.actual_h_cm * 10),
+                    it.named_text]
+            for col, val in enumerate(vals):
+                cell = QTableWidgetItem(val)
+                if col == 0:
+                    cell.setToolTip(str(it.path))
+                if col in (1, 2):
+                    cell.setTextAlignment(Qt.AlignCenter)
+                table.setItem(row, col, cell)
+            spin = QSpinBox()
+            spin.setRange(1, 999)
+            spin.setValue(1)
+            spin.setAlignment(Qt.AlignCenter)
+            table.setCellWidget(row, 3, spin)
+            self._spins.append(spin)
+        v.addWidget(table, 1)
+        btns = QHBoxLayout()
+        btns.addStretch(1)
+        b_cancel = QPushButton("取消")
+        b_cancel.clicked.connect(self.reject)
+        b_ok = QPushButton("确定")
+        b_ok.setDefault(True)
+        b_ok.clicked.connect(self.accept)
+        btns.addWidget(b_cancel)
+        btns.addWidget(b_ok)
+        v.addLayout(btns)
+
+    @property
+    def quantities(self) -> List[int]:
+        return [s.value() for s in self._spins]
 
 
 THUMB_BUCKETS = (96, 160, 256, 384, 512, 768, 1024, 1536, 2048, 3072)
@@ -839,6 +899,7 @@ class MainWindow(QMainWindow):
         self.export_worker: Optional[ExportWorker] = None
         self._last_dir = str(Path.home())
         self._pending_fillers: List[ImageItem] = []
+        self._fillers_use_tail = False
 
         self.setWindowTitle("图稿自动智能排版")
         self.resize(1420, 920)
@@ -993,9 +1054,9 @@ class MainWindow(QMainWindow):
         list_head.addWidget(self.lbl_list_summary)
         left_layout.addLayout(list_head)
 
-        self.art_table = QTableWidget(0, 5)
+        self.art_table = QTableWidget(0, 6)
         self.art_table.setHorizontalHeaderLabels(
-            ["编号", "文件名", "尺寸(mm)", "命名规格", "状态"])
+            ["编号", "文件名", "尺寸(mm)", "命名规格", "数量", "状态"])
         self.art_table.verticalHeader().setVisible(False)
         self.art_table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.art_table.setSelectionBehavior(QTableWidget.SelectRows)
@@ -1005,11 +1066,13 @@ class MainWindow(QMainWindow):
         header = self.art_table.horizontalHeader()
         header.setSectionResizeMode(1, QHeaderView.Stretch)
         header.setMinimumHeight(28)
-        self.art_table.setColumnWidth(0, 38)
+        self.art_table.setColumnWidth(0, 44)
         self.art_table.setColumnWidth(2, 110)
         self.art_table.setColumnWidth(3, 66)
-        self.art_table.setColumnWidth(4, 52)
-        self.art_table.setToolTip("双击任意一行可删除：补图只移除补图块；原图会从批次移除，需重新排版")
+        self.art_table.setColumnWidth(4, 56)
+        self.art_table.setColumnWidth(5, 100)
+        self.art_table.setToolTip(
+            "双击「数量」可修改补图数量；双击其它列删除：补图移除该组补图块；原图会从批次移除，需重新排版")
         self.art_table.cellDoubleClicked.connect(self._on_art_double_clicked)
         left_layout.addWidget(self.art_table, 1)
         left.setMinimumWidth(300)
@@ -1237,6 +1300,7 @@ class MainWindow(QMainWindow):
         self.layout_result = None
         self.export_result = None
         self._pending_fillers = []
+        self._fillers_use_tail = False
         self.canvas.set_layout(None)
         self.btn_select_printed.setChecked(False)
         self.btn_select_printed.setEnabled(False)
@@ -1267,53 +1331,73 @@ class MainWindow(QMainWindow):
         return "　".join(parts)
 
     def _populate_art_table(self, layout: Optional[LayoutResult] = None):
-        """刷新左侧图稿清单，状态列标出每张图稿是否已排入；补图单列在末尾。"""
+        """刷新左侧图稿清单；补图按文件聚合成一行，数量列显示该文件排入张数。"""
         scan = self.scan_result
         originals = list(scan.items) if scan is not None else []
-        packed = set()
-        fillers = []
+        packed_counter: Counter = Counter()
+        filler_groups: "OrderedDict" = OrderedDict()
         if layout is not None:
-            packed = {p.item.index for r in layout.rolls for p in r.placements}
+            packed_counter = Counter(p.item.index for r in layout.rolls for p in r.placements)
             fillers = sorted((i for i in layout.items if i.index in layout.filler_indices),
                              key=lambda i: i.index)
-        rows = [(it, False) for it in originals] + [(it, True) for it in fillers]
+            for it in fillers:
+                key = (str(it.path.resolve()), round(it.actual_w_cm, 2),
+                       round(it.actual_h_cm, 2))
+                filler_groups.setdefault(key, []).append(it)
+
+        # 行数据：原图逐张一行；补图按文件聚合一行（label/indices/路径/尺寸/规格/数量）
+        rows = []
+        for it in originals:
+            rows.append((str(it.index), [it.index], it.path, it.filename,
+                         "%.1f×%.1f" % (it.actual_w_cm * 10, it.actual_h_cm * 10),
+                         it.named_text, 1, False, it.excluded))
+        for group in filler_groups.values():
+            first = group[0]
+            indices = [i.index for i in group]
+            lo, hi = min(indices), max(indices)
+            label = str(lo) if lo == hi else "%d~%d" % (lo, hi)
+            rows.append((label, indices, first.path, first.filename,
+                         "%.1f×%.1f" % (first.actual_w_cm * 10, first.actual_h_cm * 10),
+                         first.named_text, len(group), True, False))
+
         table = self.art_table
         table.setRowCount(len(rows))
-        packed_n = unplaced_n = excluded_n = filler_packed_n = 0
-        for row, (it, is_filler) in enumerate(rows):
+        packed_n = unplaced_n = excluded_n = filler_packed_n = filler_total_n = 0
+        for row, (label, indices, path, filename, size_text, named_text,
+                  qty, is_filler, excluded) in enumerate(rows):
             if layout is None:
                 status, color = "未排", "#7a8595"
             elif is_filler:
-                if it.index in packed:
-                    status, color = "补图·已排入", "#b26a00"
-                    filler_packed_n += 1
-                else:
+                placed = sum(packed_counter.get(idx, 0) for idx in indices)
+                filler_total_n += qty
+                filler_packed_n += placed
+                if placed <= 0:
                     status, color = "补图·未排入", "#c0392b"
-            elif it.excluded:
+                elif placed < qty:
+                    status, color = "补图·已排入 %d/%d" % (placed, qty), "#b26a00"
+                else:
+                    status, color = "补图·已排入", "#1e7d32"
+            elif excluded:
                 status, color = "已排除", "#7a8595"
-            elif it.index in packed:
+                excluded_n += 1
+            elif packed_counter.get(indices[0], 0) > 0:
                 status, color = "已排入", "#1e7d32"
+                packed_n += 1
             else:
                 status, color = "未排入", "#c0392b"
-            if status == "已排入":
-                packed_n += 1
-            elif status == "未排入":
                 unplaced_n += 1
-            elif status == "已排除":
-                excluded_n += 1
-            values = [str(it.index), it.filename,
-                      "%.1f×%.1f" % (it.actual_w_cm * 10, it.actual_h_cm * 10),
-                      it.named_text, status]
+            values = [label, filename, size_text, named_text, str(qty), status]
             for col, val in enumerate(values):
                 cell = QTableWidgetItem(val)
                 if col == 0:
-                    cell.setData(Qt.UserRole, it.index)
+                    cell.setData(Qt.UserRole, indices[0])
                     cell.setData(Qt.UserRole + 1, is_filler)
+                    cell.setData(Qt.UserRole + 2, indices)
                 if col == 1:
-                    cell.setToolTip(str(it.path))
-                if col in (0, 2, 3, 4):
+                    cell.setToolTip(str(path))
+                if col in (0, 2, 3, 4, 5):
                     cell.setTextAlignment(Qt.AlignCenter)
-                if col == 4:
+                if col == 5:
                     cell.setForeground(QColor(color))
                 table.setItem(row, col, cell)
         if layout is None:
@@ -1322,37 +1406,71 @@ class MainWindow(QMainWindow):
             summary = "共 %d 张 · 已排 %d · 未排 %d" % (len(originals), packed_n, unplaced_n)
             if excluded_n:
                 summary += " · 已排除 %d" % excluded_n
-            if fillers:
-                summary += " · 补图 %d（已排 %d）" % (len(fillers), filler_packed_n)
+            if filler_total_n:
+                summary += " · 补图 %d（已排 %d）" % (filler_total_n, filler_packed_n)
             self.lbl_list_summary.setText(summary)
 
-    def _on_art_double_clicked(self, row: int, _col: int):
-        """双击图稿清单：补图只移除补图块；原图从批次移除后需重新排版。"""
+    @staticmethod
+    def _expand_clones(template: ImageItem, count: int, start_index: int) -> List[ImageItem]:
+        """把一个图稿模板复制成 count 张，每张分配连续独立编号。"""
+        return [replace(template, index=start_index + k) for k in range(count)]
+
+    def _edit_filler_quantity(self, group: List[ImageItem]) -> None:
+        """双击数量列：调整某组补图的张数（移除旧副本后按新数量重新补入）。"""
+        layout = self.layout_result
+        if layout is None or not group:
+            return
+        template = group[0]
+        old_count = len(group)
+        new_qty, ok = QInputDialog.getInt(
+            self, "补图数量", "「%s」要排入多少张（1~999）？" % template.filename,
+            old_count, 1, 999)
+        if not ok or new_qty == old_count:
+            return
+        res = remove_fillers(layout, [i.index for i in group])
+        next_index = max((i.index for i in res.items), default=0) + 1
+        clones = self._expand_clones(template, new_qty, next_index)
+        clone_ids = {c.index for c in clones}
+        res = add_fillers(res, clones, allow_tail=self._fillers_use_tail)
+        self._layout_done(res, post_checks=False)
+        placed = sum(1 for r in res.rolls for p in r.placements if p.item.index in clone_ids)
+        self.lbl_status.setText(
+            "已将补图「%s」数量调整为 %d 张，成功排入 %d 张；原图位置与用布长度不变"
+            % (template.filename, new_qty, placed))
+
+    def _on_art_double_clicked(self, row: int, col: int):
+        """双击图稿清单：数量列修改补图数量；其它列删除（补图移除该组，原图移出批次）。"""
         cell = self.art_table.item(row, 0)
         if cell is None:
             return
         index = cell.data(Qt.UserRole)
         if index is None:
             return
+        indices = cell.data(Qt.UserRole + 2) or [index]
         is_filler = bool(cell.data(Qt.UserRole + 1))
         layout = self.layout_result
 
         if is_filler:
             if layout is None:
                 return
-            item = next((i for i in layout.items if i.index == index), None)
-            if item is None:
+            group = [i for i in layout.items if i.index in set(indices)]
+            if not group:
+                return
+            if col == 4:  # 数量列
+                self._edit_filler_quantity(group)
                 return
             if QMessageBox.question(
                     self, "删除补图",
-                    "从当前排版中删除补图「%s」？\n"
-                    "只移除这张补图，原图位置与用布长度不变。" % item.filename,
+                    "从当前排版中删除补图「%s」共 %d 张？\n"
+                    "只移除该组补图，原图位置与用布长度不变。"
+                    % (group[0].filename, len(group)),
                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
                 return
-            result = remove_fillers(layout, [index])
+            result = remove_fillers(layout, indices)
             self._layout_done(result, post_checks=False)
             self.lbl_status.setText(
-                "已删除补图「%s」；原图位置与用布长度不变" % item.filename)
+                "已删除补图「%s」%d 张；原图位置与用布长度不变"
+                % (group[0].filename, len(group)))
             return
 
         scan = self.scan_result
@@ -1459,10 +1577,10 @@ class MainWindow(QMainWindow):
         next_index = max((i.index for i in layout.items), default=0) + 1
         for offset, item in enumerate(fillers):
             item.index = next_index + offset
-        result = add_fillers(layout, fillers)
+        result = add_fillers(layout, fillers, allow_tail=self._fillers_use_tail)
         self._layout_done(result)
         self.lbl_status.setText(
-            "排版完成，已重新插入补图 %d/%d 张（补图只填空档，原图位置未变）"
+            "排版完成，已重新插入补图 %d/%d 张（卷内空档优先，原图位置未变）"
             % (result.filler_packed_count, len(fillers)))
 
     def _layout_done(self, layout: LayoutResult, post_checks: bool = True):
@@ -1520,7 +1638,7 @@ class MainWindow(QMainWindow):
                               max(1.0, layout.roll_width_cm * layout.total_used_length_cm))
             bound = ("　<b>卷内空档：</b>%.2f㎡（%.1f%%）　<b>卷尾剩余：</b>%.0f mm"
                      % (layout.interior_free_area_cm2 / 10000.0, interior_ratio * 100,
-                        layout.tail_length_cm * 10.0))
+                        layout.tail_available_cm * 10.0))
         if layout.page_mode:
             pages_txt = "、".join("第%d页 %.2fm/%d张" % (r.index, r.max_length_cm / 100.0, len(r.placements))
                                   for r in layout.rolls[:6])
@@ -1556,7 +1674,7 @@ class MainWindow(QMainWindow):
             self.lbl_status.setText(
                 "%s　卷内空档 %.2f㎡（%.1f%%）；卷尾剩余 %.0f mm（不计入利用率，详见左侧报表）"
                 % (self.lbl_status.text(), layout.interior_free_area_cm2 / 10000.0,
-                   ratio * 100, layout.tail_length_cm * 10.0))
+                   ratio * 100, layout.tail_available_cm * 10.0))
 
         if layout.count_mismatch:
             QMessageBox.warning(
@@ -1632,14 +1750,23 @@ class MainWindow(QMainWindow):
             return
         existing = {i.path.resolve() for i in self.layout_result.items}
         unique = []
+        seen = set()
+        repeated = 0
         for name in paths:
             path = Path(name).resolve()
-            if path not in existing:
-                unique.append(path)
-                existing.add(path)
-        if not unique:
-            QMessageBox.information(self, "补图", "所选文件已在当前排版中。")
-            return
+            if path in seen:
+                continue
+            seen.add(path)
+            unique.append(path)
+            if path in existing:
+                repeated += 1
+        if repeated:
+            if QMessageBox.question(
+                    self, "重复补图",
+                    "所选文件中有 %d 张已在当前排版中（原图或已补图）。\n"
+                    "是否再补入一张相同图稿？" % repeated,
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes) != QMessageBox.Yes:
+                return
         scan = scan_files(unique, label="补图")
         if scan.warnings:
             QMessageBox.warning(self, "补图读取提示", "\n".join(scan.warnings))
@@ -1651,31 +1778,56 @@ class MainWindow(QMainWindow):
                 return
             apply_exclusion(scan, dlg.mode == MismatchDialog.MODE_EXCLUDE)
         items = [i for i in scan.items if not i.excluded]
-        next_index = max((i.index for i in self.layout_result.items), default=0) + 1
-        for offset, item in enumerate(items):
-            item.index = next_index + offset
         if not items:
+            return
+        qty_dlg = FillerQuantityDialog(items, self)
+        if qty_dlg.exec_() != QDialog.Accepted:
+            return
+        quantities = qty_dlg.quantities
+        # 按数量把每个文件展开成独立张数（同一标品只需上传一次），逐张分配连续编号
+        next_index = max((i.index for i in self.layout_result.items), default=0) + 1
+        clones: List[ImageItem] = []
+        for item, qty in zip(items, quantities):
+            qty = max(1, int(qty))
+            clones.extend(self._expand_clones(item, qty, next_index))
+            next_index += qty
+        if not clones:
             return
         self._last_dir = str(unique[0].parent)
         self._previous_fill_count = self.layout_result.filler_packed_count
-        result = add_fillers(self.layout_result, items)
+        layout = self.layout_result
+        result = add_fillers(layout, clones)
+        # 卷内空档放不下时，询问是否排到卷尾剩余（会延长实际用布）。
+        placed = {p.item.index for r in result.rolls for p in r.placements}
+        missing = [i for i in clones if i.index not in placed]
+        tail_cm = layout.tail_available_cm
+        if missing and tail_cm >= 5.0:
+            if not self._fillers_use_tail:
+                self._fillers_use_tail = QMessageBox.question(
+                    self, "排到卷尾剩余？",
+                    "卷内空档放不下 %d 张补图，但卷尾还剩约 %.0f mm 未用。\n"
+                    "是否把这些补图排到卷尾？会延长实际用布，利用率按新的用布重算。"
+                    % (len(missing), tail_cm * 10.0),
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes) == QMessageBox.Yes
+            if self._fillers_use_tail:
+                result = add_fillers(layout, clones, allow_tail=True)
         self._layout_done(result, post_checks=False)
         inserted = result.filler_packed_count - self._previous_fill_count
         if inserted:
             self.lbl_status.setText(
-                "补图完成：%d 张插入卷内空档，原图位置与用布长度未变；误传可点「删除补图…」撤回"
+                "补图完成：%d 张插入空档/卷尾，原图位置未变；误传可点「删除补图…」撤回"
                 % inserted)
             QMessageBox.information(
                 self, "补图结果",
-                "本次选择 %d 张，成功插入卷内空档 %d 张（原图位置不变）；"
+                "本次选择 %d 个文件共 %d 张，成功排入 %d 张（卷内空档优先）；"
                 "未排入补图可在报表中查看。\n若选错文件，可点「删除补图…」撤回。"
-                % (len(items), inserted))
+                % (len(items), len(clones), inserted))
         else:
-            self.lbl_status.setText("补图未排入：卷内没有足够大的空档")
+            self.lbl_status.setText("补图未排入：卷内空档和卷尾都放不下")
             QMessageBox.warning(
                 self, "补图未排入",
-                "本次选择的 %d 张补图都放不进当前卷内空档（卷尾剩余不计入，避免拉长用布）。\n"
-                "原图位置与用布长度未变；如需撤回，可点「删除补图…」。" % len(items))
+                "本次选择的 %d 张补图都放不进卷内空档或卷尾剩余。\n"
+                "原图位置与用布长度未变；如需撤回，可点「删除补图…」。" % len(clones))
 
     def delete_fillers(self):
         """删除当前排版中的补图；只移除补图块，不重排原图。"""
@@ -1809,8 +1961,6 @@ class MainWindow(QMainWindow):
             lines.append("")
             lines.append("分段说明：")
             lines.extend("  • " + w for w in result.warnings)
-        lines.append("")
-        lines.append("报表：%s" % (result.report_path.name if result.report_path else ""))
 
         box = QMessageBox(self)
         box.setWindowTitle("导出完成")
