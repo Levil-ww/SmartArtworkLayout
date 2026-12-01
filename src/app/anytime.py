@@ -12,12 +12,22 @@ def search_until_stopped(scan, width, length, gap, single_roll, stop_event,
                          build=build_layout, on_best=None, on_progress=None,
                          on_error=None, stagnant_rounds=4, max_search_sec=150,
                          clock=time.monotonic,
-                         budgets=(90.0, 30.0, 20.0, 10.0, 5.0)):
+                         budgets=(130.0, 15.0)):
     """自动多轮试排：首轮用大预算把原始顺序排深，再用较小预算做多起点扰动，
     取最佳完整方案。
 
-    低于 95% 时不再按「连续未改进」提前结束，而是继续搜索直到时间上限：
-    低利用率往往需要更大预算的卷内拆解重排才能改善。
+    首轮 130s（150s 上限内取 0.9 余量）：让卷内多起点重启 / LNS / CP-SAT 有
+    足够时间发现并压缩出好结构。多起点重启是确定性的（每个 seed 跑完整），但
+    一轮内能跑完多少个重启取决于 CPU 速度，首轮越深、越可能跑完发现好结构所
+    需的重启数——实测首轮预算低于 ~125s 时，32 张这类批次会稳定卡在更松的
+    布局（~907cm / 94.3%），≥130s 才常能压到 ~895cm（95.6%）。剩余约 20s 给
+    1 轮短扰动（打乱图序），跨轮保留最优；短扰动只接受更短用布，不会退化。
+    对 >60 张（CP-SAT 被跳过）的批次，单轮深挖也比拆成多轮浅搜更不劣（实测
+    多轮浅搜会让大批次利用率回退），故统一用深首轮。
+
+    每轮取剩余时间的 0.9 封顶，留 10% 余量防止 build_layout 阶段越过 deadline
+    导致总时长超出上限。低于 95% 时不按「连续未改进」提前结束，而是继续搜索
+    直到时间上限：低利用率往往需要更大预算的卷内重排才能改善。
     """
     started = clock()
     best = None
@@ -31,8 +41,8 @@ def search_until_stopped(scan, width, length, gap, single_roll, stop_event,
             break
         round_budget = budgets[min(round_no, len(budgets) - 1)]
         if remaining > 0:
-            # 预算已按轮次分配到各阶段；这里只保留少量收尾余量，
-            # 让剩余时间真正用于（更深一轮的）卷内重排，而不是被拆成很多小轮。
+            # 留 10% 余量防止 build_layout 阶段越过 deadline 导致总时长超出上限，
+            # 同时把首轮做大（130s），剩余时间给 1-2 轮扰动以覆盖不同图序。
             round_budget = min(round_budget, max(2.0, remaining * 0.9))
         items = list(scan.items)
         if round_no:
