@@ -1533,14 +1533,24 @@ def _family_lane_layout(rects: List[_ItemRect], W: int, L: int, gap: int,
             rest = [r for r in rest if id(r) not in used_ids]
         return used
 
-    region(list(rects), W, None, seed, 0)
-    if len({p[0] for p in out}) < len(rects):
-        return None
+    # 顶部区域以卷长 L 为高度上限：装不下的图稿留到未排，绝不超出卷长。
+    # 原先传 Hr=None 会把全部图稿塞进一条任意长的卷，造成超布长（用布超过
+    # 设定卷长），下游打印缩放进而导致图稿变形。
+    region(list(rects), W, L, seed, 0)
     placements = [_Packed(rect_by_id[rid].item, x, y, w, h, rot)
                   for rid, x, y, w, h, rot in out]
     placements = _compact(placements, W, L, gap)
+    # 兜底：压实取整后仍越界的图稿剔除，计入未排
+    kept = []
+    for p in placements:
+        if p.x < 0 or p.y < 0 or p.x + p.w > W or p.y + p.h > L:
+            continue
+        kept.append(p)
+    placements = kept
+    placed_ids = {id(p.item) for p in placements}
+    unplaced = [r for r in rects if id(r.item) not in placed_ids]
     used = max((p.y + p.h for p in placements), default=0)
-    return _PackResult(placements, [], [], used)
+    return _PackResult(placements, [], unplaced, used)
 
 
 def _family_lane_candidates(rects: List[_ItemRect], W: int, L: int, gap: int,
@@ -1708,6 +1718,20 @@ def _pack_single_roll(rects: List[_ItemRect], W: int, L: int, gap: int,
             best = better
 
     best.placements = _compact(best.placements, W, L, gap)
+    # 硬约束：剔除任何超出卷宽/卷长的图稿，避免超布长。超布长会让下游打印
+    # 把整卷缩放以塞进设定卷长，造成图稿拉伸变形，因此这里绝不保留越界图稿。
+    rect_by_id = {id(r.item): r for r in rects}
+    unplaced_ids = {id(r.item) for r in best.unplaced}
+    kept = []
+    for p in best.placements:
+        if p.x < 0 or p.y < 0 or p.x + p.w > W or p.y + p.h > L:
+            r = rect_by_id.get(id(p.item))
+            if r is not None and id(r.item) not in unplaced_ids:
+                best.unplaced.append(r)
+                unplaced_ids.add(id(r.item))
+            continue
+        kept.append(p)
+    best.placements = kept
     best.used_height = max((p.y + p.h for p in best.placements), default=0)
     best.free_rects = _free_from_placed(best.placements, W, L, gap)
     return best
@@ -2823,7 +2847,24 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
             )
             for p in packed.placements
         ]
-        used_cm = round(units_to_cm(packed.used_height), 2)
+        # 硬约束（出卷前最终守卫）：图稿不得超出卷宽/卷长。越界图稿从本卷
+        # 剔除并计入未排，杜绝超布长——用布超过设定卷长时，下游打印会把整卷
+        # 缩放塞进卷长，导致图稿拉伸变形。
+        kept_placements = []
+        overflow_names = []
+        for p in placements:
+            if (p.x_cm < -1e-6 or p.y_cm < -1e-6 or
+                    p.x_cm + p.w_cm > roll_width_cm + 1e-6 or
+                    p.y_cm + p.h_cm > roll_length_cm + 1e-6):
+                overflow_names.append(p.item.filename)
+                continue
+            kept_placements.append(p)
+        if overflow_names:
+            warnings.append("第 %d 卷剔除 %d 张超出卷长的图稿（未排入）：%s"
+                            % (len(rolls) + 1, len(overflow_names),
+                               "、".join(overflow_names[:8])))
+        placements = kept_placements
+        used_cm = round(max((p.bottom_cm for p in placements), default=0.0), 2)
         free_cm = _free_regions_cm(placements, roll_width_cm, roll_length_cm)
         roll = RollLayout(
             index=len(rolls) + 1,
@@ -2958,9 +2999,8 @@ def add_fillers(layout: LayoutResult, items: List[ImageItem],
     for item in items:
         inserted = any(_try_place(roll, item, roll.used_length_cm, False) for roll in rolls)
         if not inserted and tail_roll is not None:
-            limit = (layout.roll_length_cm if layout.page_mode
-                     else max(tail_roll.max_length_cm, tail_roll.used_length_cm))
-            inserted = _try_place(tail_roll, item, limit, True)
+            # 卷尾补图最多延长到设定卷长，不得超出（否则超布长，下游打印缩放变形）。
+            inserted = _try_place(tail_roll, item, layout.roll_length_cm, True)
         if not inserted:
             unplaced.append(item)
     for roll in rolls:
