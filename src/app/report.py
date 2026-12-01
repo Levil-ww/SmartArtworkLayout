@@ -66,7 +66,12 @@ def build_report_text(layout: LayoutResult, scan: Optional[ScanResult] = None,
         (len(layout.items), layout.packed_count, len(layout.unplaced)))
     add("  已排除：  %d 张" % len(layout.excluded))
     add(("  页数：    %d 页" if layout.page_mode else "  卷数：    %d 卷") % len(layout.rolls))
-    add("  利用率：  %s" % _fmt_util(layout.overall_utilization))
+    if layout.page_mode and len(layout.rolls) > 1:
+        add("  利用率：")
+        for r in layout.rolls:
+            add("    第 %d 页：%s" % (r.index, _fmt_util(r.utilization_used)))
+    else:
+        add("  利用率：  %s" % _fmt_util(layout.overall_utilization))
     if layout.rolls:
         hole = layout.hole_area_cm2
         fill = layout.fillable_hole_area_cm2
@@ -273,10 +278,18 @@ def build_report_html(layout: LayoutResult, scan: Optional[ScanResult] = None,
          % (len(layout.items), layout.packed_count, unplaced_html)),
         ("卷数", "<b>%d 卷</b>" % len(layout.rolls)),
         ("实际用布", "%s" % _fmt_len(layout.total_used_length_cm)),
-        ("利用率", "<b>%s</b>" % _fmt_util(layout.overall_utilization)),
     ]
     if layout.page_mode:
         summary_rows[1] = ("页数", "%d 页" % len(layout.rolls))
+        if len(layout.rolls) > 1:
+            # 多页：每行一页利用率
+            util_lines = ["第 %d 页：<b>%s</b>" % (r.index, _fmt_util(r.utilization_used))
+                          for r in layout.rolls]
+            summary_rows.append(("利用率", "<br>".join(util_lines)))
+        else:
+            summary_rows.append(("利用率", "<b>%s</b>" % _fmt_util(layout.overall_utilization)))
+    else:
+        summary_rows.append(("利用率", "<b>%s</b>" % _fmt_util(layout.overall_utilization)))
     if layout.rolls:
         hole = layout.hole_area_cm2
         fill = layout.fillable_hole_area_cm2
