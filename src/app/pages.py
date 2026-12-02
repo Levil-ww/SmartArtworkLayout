@@ -503,6 +503,11 @@ def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec
             page_budget = max(0.001, min(per_page_budget,
                                         max(0.0, page_pool - allocated) / 2,
                                         remaining()))
+            if estimated_pages <= 1:
+                # 整批只需一页（如 32 张只占 9 米）：多页模式的「35% 再平分」
+                # 会让这一页只拿到约 17.5% 预算，用布明显变松。这里给首轮
+                # 大部分剩余时间，仍留 25% 给可能出现的后续页。
+                page_budget = max(page_budget, remaining() * 0.75)
             allocated += page_budget
         current = build_layout(replace(scan, items=pending), width_cm, page_cm, gap_cm,
                                budget_sec=page_budget, single_roll=True)
