@@ -18,6 +18,17 @@ def _fmt_util(v: float) -> str:
 def unplaced_reason(it, layout: "LayoutResult") -> str:
     """未排入原因：单图本身超卷面，还是卷面已无匹配空档。"""
     if layout.page_mode:
+        short_ = min(it.actual_w_cm, it.actual_h_cm)
+        long_ = max(it.actual_w_cm, it.actual_h_cm)
+        if short_ > layout.roll_width_cm:
+            return ("单图 %.0f×%.0f mm 超出卷宽 %.0f mm（旋转也放不下），"
+                    "任何页面都排不下，需换更宽卷或缩小图稿"
+                    % (it.actual_w_cm * 10, it.actual_h_cm * 10,
+                       layout.roll_width_cm * 10))
+        if long_ > layout.roll_length_cm:
+            return ("单图 %.0f×%.0f mm 超出页长 %.0f mm，任何页面都排不下"
+                    % (it.actual_w_cm * 10, it.actual_h_cm * 10,
+                       layout.roll_length_cm * 10))
         return "未能放入任何页面（尺寸或页面空档不足）"
     if it.index in layout.filler_indices:
         return "补图未能放入现有卷内空档"
@@ -72,19 +83,6 @@ def build_report_text(layout: LayoutResult, scan: Optional[ScanResult] = None,
             add("    第 %d 页：%s" % (r.index, _fmt_util(r.utilization_used)))
     else:
         add("  利用率：  %s" % _fmt_util(layout.overall_utilization))
-    if layout.rolls:
-        hole = layout.hole_area_cm2
-        fill = layout.fillable_hole_area_cm2
-        if hole > 0:
-            if fill <= hole * 0.02:
-                lw, lh = layout.largest_hole_cm
-                add("  空档可回填性：无可回填空档（最大空档 %.1f×%.1f cm，"
-                    "本批图稿没有一种朝向能放进去；不是排法没优化，而是放不下）。"
-                    % (lw, lh))
-            else:
-                add("  空档可回填性：可回填 %.2f㎡，窄条空档 %.2f㎡（窄于最窄图 %s，放不进）。"
-                    % (fill / 10000.0, (hole - fill) / 10000.0,
-                       _fmt_len(layout.min_artwork_side_cm)))
     if layout.original_utilization is not None:
         add("  原图排版利用率：%s；补图 %d 张（已排 %d，未排 %d）" %
             (_fmt_util(layout.original_utilization), layout.filler_count, layout.filler_packed_count,
@@ -290,22 +288,6 @@ def build_report_html(layout: LayoutResult, scan: Optional[ScanResult] = None,
             summary_rows.append(("利用率", "<b>%s</b>" % _fmt_util(layout.overall_utilization)))
     else:
         summary_rows.append(("利用率", "<b>%s</b>" % _fmt_util(layout.overall_utilization)))
-    if layout.rolls:
-        hole = layout.hole_area_cm2
-        fill = layout.fillable_hole_area_cm2
-        if hole > 0:
-            if fill <= hole * 0.02:
-                lw, lh = layout.largest_hole_cm
-                summary_rows.append((
-                    "空档可回填性",
-                    "无（最大空档 %.1f×%.1f cm，放不进任何图稿）"
-                    % (lw, lh)))
-            else:
-                summary_rows.append((
-                    "空档可回填性",
-                    "可回填 %.2f㎡；窄条 %.2f㎡（窄于最窄图 %s）"
-                    % (fill / 10000.0, (hole - fill) / 10000.0,
-                       _fmt_len(layout.min_artwork_side_cm))))
     if layout.original_utilization is not None:
         summary_rows += [("原图排版利用率", _fmt_util(layout.original_utilization)),
                          ("补图", "%d 张（已排 %d，未排 %d）" %
