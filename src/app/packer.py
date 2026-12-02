@@ -183,7 +183,8 @@ def _pair_units(items: List[_ItemRect], W: int, L: int, gap: int,
 def _pack_once(W: int, L: int, gap: int,
                order: Sequence[_ItemRect], mode: str,
                rot_pref: Optional[bool] = None,
-               pairing: bool = False) -> _PackResult:
+               pairing: bool = False,
+               spine_priority: bool = False) -> _PackResult:
     _bump_trials()
     free: List[Rect] = [(0, 0, W, L)]
     placed: List[_Packed] = []
@@ -191,6 +192,43 @@ def _pack_once(W: int, L: int, gap: int,
 
     def try_place(ir: _ItemRect) -> bool:
         nonlocal free
+        # 长条右侧强制优先：能塞进长条右侧的图强制放那里
+        if spine_priority:
+            for p in placed:
+                if max(p.w, p.h) > W and p.h > p.w:
+                    sx = p.x + p.w + gap
+                    sw = W - sx
+                    sy = p.y
+                    sh = p.h
+                    if sw <= 0:
+                        continue
+                    in_strip = [q for q in placed
+                                if q.x >= sx and q.y >= sy and q.y + q.h <= sy + sh and q is not p]
+                    occupied = sorted([(q.y, q.y + q.h) for q in in_strip])
+                    free_intervals = []
+                    cur_y = sy
+                    for y0, y1 in occupied:
+                        if y0 > cur_y:
+                            free_intervals.append((cur_y, y0 - cur_y))
+                        cur_y = max(cur_y, y1)
+                    if cur_y < sy + sh:
+                        free_intervals.append((cur_y, sy + sh - cur_y))
+                    for w, h, rot in ((ir.w, ir.h, False), (ir.h, ir.w, True)):
+                        if w > sw:
+                            continue
+                        for fy, fh in free_intervals:
+                            if h <= fh:
+                                overlap = False
+                                for q in in_strip:
+                                    if not (fy + h + gap <= q.y or q.y + q.h + gap <= fy):
+                                        overlap = True
+                                        break
+                                if not overlap:
+                                    placed.append(_Packed(ir.item, sx, fy, w, h, rot))
+                                    zw, zh, xoff, yoff = _zone_for(w, h, W, L, gap)
+                                    free = _split_free(free, (sx - xoff, fy - yoff, zw, zh))
+                                    return True
+
         best = None
         best_score = None
         # 每张图同时评估原方向与旋转 90° 两种朝向，取整体落点最优者
@@ -348,6 +386,571 @@ def _column_paired_orders(rects: List[_ItemRect], W: int, L: int,
     return orders
 
 
+def _spine_fill_orders(rects: List[_ItemRect], W: int, L: int,
+                       gap: int) -> List[List[_ItemRect]]:
+    """柱芯-右侧叠放排序：长条图竖放占整行，右侧条带纵向叠放互补宽度的图。
+
+    与 _column_paired_orders 的区别：精确计算每张柱芯右侧条带宽度，
+    只挑能塞进该条带的 filler，且 filler 总高度尽量接近柱芯高度。
+    这样 MaxRects bl 落点会自然形成「柱芯 + 右侧叠放」的紧凑结构，
+    不会把 filler 挤到别处导致结构散架。
+    """
+    # 柱芯：长边 > 卷宽（必须竖放），短边 <= 卷宽
+    spines = []
+    for r in rects:
+        long_side = max(r.w, r.h)
+        short_side = min(r.w, r.h)
+        if long_side > W and short_side <= W:
+            spines.append(r)
+    if not spines:
+        return []
+    spine_ids = {id(r) for r in spines}
+    rest = [r for r in rects if id(r) not in spine_ids]
+    if not rest:
+        return []
+
+    # 柱芯按高度降序：先排最高的，右侧条带空间最大
+    spines.sort(key=lambda r: -max(r.w, r.h))
+    orders: List[List[_ItemRect]] = []
+
+    for mode in ("height", "width", "area"):
+        remaining = list(rest)
+        order: List[_ItemRect] = []
+        for spine in spines:
+            order.append(spine)
+            strip_w = W - min(spine.w, spine.h)  # 右侧条带宽度（units）
+            spine_h = max(spine.w, spine.h)       # 柱芯高度（竖放后）
+            # 从 remaining 里挑能塞进条带的 filler
+            # 条件：某种朝向下宽度 <= strip_w 且高度 <= spine_h
+            used_h = 0
+            picked = []
+            for r in sorted(remaining, key=lambda r: _fill_key(r, mode)):
+                if strip_w <= 0:
+                    break
+                # 检查两种朝向
+                best_fit = None
+                for w, h in ((r.w, r.h), (r.h, r.w)):
+                    if w <= strip_w and h <= spine_h - used_h:
+                        # 优先高度大的（填满柱芯）
+                        score = h
+                        if best_fit is None or score > best_fit[0]:
+                            best_fit = (score, w, h)
+                if best_fit is not None:
+                    picked.append(r)
+                    used_h += best_fit[2] + gap
+                    if used_h >= spine_h:
+                        break
+            for r in picked:
+                order.append(r)
+                remaining.remove(r)
+        # 剩余图按面积降序追加
+        order.extend(sorted(remaining, key=lambda r: -(r.w * r.h)))
+        orders.append(order)
+    return orders
+
+
+def _fill_key(r: _ItemRect, mode: str) -> float:
+    if mode == "height":
+        return -max(r.w, r.h)
+    if mode == "width":
+        return -min(r.w, r.h)
+    return -(r.w * r.h)
+
+
+def _pack_spine_pairs(rects: List[_ItemRect], W: int, L: int,
+                      gap: int) -> Optional[_PackResult]:
+    """长条配对排布：把长条图两两配对并排，右侧空间叠放小图。
+
+    窄长条和宽长条配对，使每对总宽度尽量接近卷宽，右侧空间能利用。
+    每对长条占一行（行高=两者最大高度），右侧条带纵向叠放小图。
+    配对比率：宽+窄、次宽+次窄... 保证每对都有足够的右侧空间。
+    """
+    spines = []
+    for r in rects:
+        long_side = max(r.w, r.h)
+        short_side = min(r.w, r.h)
+        if long_side > W and short_side <= W:
+            spines.append(r)
+    if len(spines) < 2:
+        return None
+    spine_ids = {id(r) for r in spines}
+    rest = [r for r in rects if id(r) not in spine_ids]
+
+    # 按短边宽度排序
+    spines.sort(key=lambda r: min(r.w, r.h))
+    # 配对：最窄 + 最宽，次窄 + 次宽...
+    pairs = []
+    i, j = 0, len(spines) - 1
+    while i < j:
+        pairs.append((spines[i], spines[j]))
+        i += 1
+        j -= 1
+    if i == j:
+        pairs.append((spines[i], None))
+
+    placed: List[_Packed] = []
+    unplaced: List[_ItemRect] = []
+    y_cursor = 0
+
+    for a, b in pairs:
+        # a 竖放
+        aw, ah = min(a.w, a.h), max(a.w, a.h)
+        if y_cursor + ah > L:
+            unplaced.append(a)
+            if b:
+                unplaced.append(b)
+            continue
+        placed.append(_Packed(a.item, 0, y_cursor, aw, ah, a.w > a.h))
+
+        row_h = ah
+        x_next = aw + gap
+        if b is not None:
+            bw, bh = min(b.w, b.h), max(b.w, b.h)
+            if x_next + bw <= W and y_cursor + bh <= L:
+                placed.append(_Packed(b.item, x_next, y_cursor, bw, bh, b.w > b.h))
+                row_h = max(row_h, bh)
+                x_next += bw + gap
+            else:
+                unplaced.append(b)
+
+        # 右侧条带
+        strip_w = W - x_next
+        strip_remaining = row_h
+        fillers = []
+        for r in sorted(rest, key=lambda r: -(r.w * r.h)):
+            if strip_remaining <= 0:
+                break
+            best = None
+            for w, h in ((r.w, r.h), (r.h, r.w)):
+                if w <= strip_w and h <= strip_remaining:
+                    score = w * h
+                    if best is None or score > best[0]:
+                        best = (score, w, h)
+            if best is not None:
+                _, w, h = best
+                fillers.append((r, w, h))
+                strip_remaining -= h + gap
+
+        fy = y_cursor
+        for r, w, h in fillers:
+            placed.append(_Packed(r.item, x_next, fy, w, h, r.w != w))
+            fy += h + gap
+            rest.remove(r)
+
+        y_cursor += row_h + gap
+
+    # 剩余图 MaxRects 插入
+    if rest:
+        free = _free_from_placed(placed, W, L, gap)
+        for r in sorted(rest, key=lambda r: -(r.w * r.h)):
+            ok, placed, free = _insert_into(placed, free, r, W, L, gap, "bl")
+            if not ok:
+                unplaced.append(r)
+
+    used = max((p.y + p.h for p in placed), default=0)
+    if not placed:
+        return None
+    return _PackResult(placed, _free_from_placed(placed, W, L, gap),
+                       unplaced, used)
+
+
+def _pack_spine_fill(rects: List[_ItemRect], W: int, L: int,
+                     gap: int) -> Optional[_PackResult]:
+    """柱芯-右侧叠放：直接按列排布，不依赖 MaxRects 贪心落点。
+
+    每张长条图（长边>W）竖放占一行，右侧条带纵向叠放互补宽度的图。
+    柱芯按高度降序排列，每张柱芯独占一行高度，右侧条带尽量填满。
+    返回 None 表示此策略不适用（无柱芯或排不下）。
+    """
+    spines = []
+    for r in rects:
+        long_side = max(r.w, r.h)
+        short_side = min(r.w, r.h)
+        if long_side > W and short_side <= W:
+            spines.append(r)
+    if not spines:
+        return None
+    spine_ids = {id(r) for r in spines}
+    rest = [r for r in rects if id(r) not in spine_ids]
+    if not rest:
+        return None
+
+    spines.sort(key=lambda r: -max(r.w, r.h))
+    placed: List[_Packed] = []
+    unplaced: List[_ItemRect] = []
+    y_cursor = 0
+
+    for spine in spines:
+        sw = min(spine.w, spine.h)   # 竖放宽度
+        sh = max(spine.w, spine.h)   # 竖放高度
+        if y_cursor + sh > L:
+            unplaced.append(spine)
+            continue
+        # 竖放 spine
+        placed.append(_Packed(spine.item, 0, y_cursor, sw, sh, spine.w > spine.h))
+        strip_w = W - sw - gap       # 右侧条带宽度
+        strip_x = sw + gap
+        strip_y = y_cursor
+        strip_remaining = sh
+
+        # 在条带里纵向叠放 filler
+        fillers = []
+        for r in sorted(rest, key=lambda r: -(r.w * r.h)):
+            if strip_remaining <= 0:
+                break
+            # 两种朝向都试
+            best = None
+            for w, h in ((r.w, r.h), (r.h, r.w)):
+                if w <= strip_w and h <= strip_remaining:
+                    score = w * h  # 面积最大优先
+                    if best is None or score > best[0]:
+                        best = (score, w, h)
+            if best is not None:
+                _, w, h = best
+                fillers.append((r, w, h))
+                strip_remaining -= h + gap
+
+        fy = strip_y
+        for r, w, h in fillers:
+            placed.append(_Packed(r.item, strip_x, fy, w, h, r.w != w))
+            fy += h + gap
+            rest.remove(r)
+
+        y_cursor += sh + gap
+
+    # 剩余图用 MaxRects 追加
+    if rest:
+        free = _free_from_placed(placed, W, L, gap)
+        for r in sorted(rest, key=lambda r: -(r.w * r.h)):
+            ok, placed, free = _insert_into(placed, free, r, W, L, gap, "bl")
+            if not ok:
+                unplaced.append(r)
+
+    used = max((p.y + p.h for p in placed), default=0)
+    if not placed:
+        return None
+    return _PackResult(placed, _free_from_placed(placed, W, L, gap),
+                       unplaced, used)
+
+
+def _pack_spine_hybrid(rects: List[_ItemRect], W: int, L: int,
+                       gap: int) -> Optional[_PackResult]:
+    """混合策略：长条配对作为虚拟块参与 MaxRects，其余图自由穿插。
+
+    1. 长条图按高度排序，高度接近的（差<30cm）两两配对
+    2. 每对长条组成虚拟块：宽=w1+w2+gap，高=max(h1,h2)
+    3. 虚拟块内部右侧条带预填小图（宽度<=条带宽，高度<=块高）
+    4. 虚拟块和其余图一起用 MaxRects 排布
+    5. 展开虚拟块得到实际排布
+    """
+    spines = []
+    for r in rects:
+        long_side = max(r.w, r.h)
+        short_side = min(r.w, r.h)
+        if long_side > W and short_side <= W:
+            spines.append(r)
+    if len(spines) < 2:
+        return None
+    spine_ids = {id(r) for r in spines}
+    rest = [r for r in rects if id(r) not in spine_ids]
+
+    # 按高度排序，高度接近的配对
+    spines.sort(key=lambda r: max(r.w, r.h))
+    pairs = []
+    used = set()
+    for i, a in enumerate(spines):
+        if i in used:
+            continue
+        ah = max(a.w, a.h)
+        best_j = None
+        best_diff = None
+        for j in range(i + 1, len(spines)):
+            if j in used:
+                continue
+            b = spines[j]
+            bh = max(b.w, b.h)
+            diff = abs(ah - bh)
+            # 高度差 < 30cm 且总宽度 <= W
+            aw = min(a.w, a.h)
+            bw = min(b.w, b.h)
+            if diff <= 3000 and aw + bw + gap <= W:  # 3000 units = 30cm
+                if best_diff is None or diff < best_diff:
+                    best_diff = diff
+                    best_j = j
+        if best_j is not None:
+            pairs.append((a, spines[best_j]))
+            used.add(i)
+            used.add(best_j)
+
+    # 未配对的长条
+    unpaired = [spines[i] for i in range(len(spines)) if i not in used]
+
+    if not pairs:
+        return None
+
+    # 构造虚拟块：每对长条 + 右侧预填小图
+    virtual_blocks = []  # (block_w, block_h, [(item, x, y, w, h, rot), ...])
+    block_spine_ids = set()
+    for a, b in pairs:
+        aw, ah = min(a.w, a.h), max(a.w, a.h)
+        bw, bh = min(b.w, b.h), max(b.w, b.h)
+        block_w = aw + bw + gap
+        block_h = max(ah, bh)
+        block_spine_ids.add(id(a))
+        block_spine_ids.add(id(b))
+
+        # 块内排布：a 在左，b 在右
+        items_in_block = [
+            (a, 0, 0, aw, ah, a.w > a.h),
+            (b, aw + gap, 0, bw, bh, b.w > b.h),
+        ]
+
+        # 右侧条带预填小图
+        strip_w = W - block_w
+        if strip_w > 500:  # 条带宽 > 5cm 才填
+            strip_x = block_w + gap
+            strip_remaining = block_h
+            # 从 rest 里挑能塞进的
+            fillers = []
+            for r in sorted(rest, key=lambda r: -(r.w * r.h)):
+                if id(r) in block_spine_ids:
+                    continue
+                if strip_remaining <= 0:
+                    break
+                best_fit = None
+                for w, h in ((r.w, r.h), (r.h, r.w)):
+                    if w <= strip_w and h <= strip_remaining:
+                        score = w * h
+                        if best_fit is None or score > best_fit[0]:
+                            best_fit = (score, w, h)
+                if best_fit is not None:
+                    _, w, h = best_fit
+                    fillers.append((r, w, h))
+                    strip_remaining -= h + gap
+
+            fy = 0
+            for r, w, h in fillers:
+                items_in_block.append((r, strip_x, fy, w, h, r.w != w))
+                fy += h + gap
+                block_spine_ids.add(id(r))
+
+        virtual_blocks.append((block_w, block_h, items_in_block))
+
+    # 未配对长条也作为虚拟块（单张）
+    for s in unpaired:
+        sw, sh = min(s.w, s.h), max(s.w, s.h)
+        virtual_blocks.append((sw, sh, [(s, 0, 0, sw, sh, s.w > s.h)]))
+        block_spine_ids.add(id(s))
+
+    # 其余图（未被块占用的）
+    other_rects = [r for r in rest if id(r) not in block_spine_ids]
+
+    # 把虚拟块当作特殊 item 参与 MaxRects
+    # 用一个简单的策略：虚拟块按面积降序，和其他图交替
+    all_items = []
+    for bw, bh, items_in_block in virtual_blocks:
+        # 创建虚拟 item
+        class _VirtualItem:
+            def __init__(self, w, h, items):
+                self.w = w
+                self.h = h
+                self.items = items
+                self.index = -1
+        vi = _VirtualItem(bw, bh, items_in_block)
+        all_items.append((vi, bw, bh))
+
+    # 按面积降序排
+    all_items.sort(key=lambda x: -(x[1] * x[2]))
+    other_rects.sort(key=lambda r: -(r.w * r.h))
+
+    # 交替：虚拟块, 其他图×3, 虚拟块, ...
+    order = []
+    vi_idx = 0
+    oi_idx = 0
+    while vi_idx < len(all_items) or oi_idx < len(other_rects):
+        if vi_idx < len(all_items):
+            order.append(all_items[vi_idx])
+            vi_idx += 1
+        for _ in range(3):
+            if oi_idx < len(other_rects):
+                order.append(other_rects[oi_idx])
+                oi_idx += 1
+
+    # 用 MaxRects 排布
+    placed: List[_Packed] = []
+    free: List[Rect] = [(0, 0, W, L)]
+
+    for item in order:
+        if isinstance(item, tuple) and len(item) == 3:
+            # 虚拟块
+            vi, bw, bh = item
+            # 找最佳落点
+            best = None
+            best_score = None
+            for w, h in ((bw, bh), (bh, bw)):
+                if w > W or h > L:
+                    continue
+                zw, zh, xoff, yoff = _zone_for(w, h, W, L, gap)
+                for fr in free:
+                    fx, fy, fw, fh = fr
+                    if zw > fw or zh > fh:
+                        continue
+                    dw, dh = fw - zw, fh - zh
+                    score = (fy, fx, min(dw, dh), max(dw, dh))
+                    if best_score is None or score < best_score:
+                        best_score = score
+                        best = (fx, fy, w, h, zw, zh, xoff, yoff)
+            if best is None:
+                # 块放不下，展开为单张
+                for r, _, _, _, _, _ in vi.items:
+                    ok, placed, free = _insert_into(placed, free, r, W, L, gap, "bl")
+                continue
+            fx, fy, w, h, zw, zh, xoff, yoff = best
+            # 展开块内图
+            for r, bx, by, bww, bhh, rot in vi.items:
+                placed.append(_Packed(r.item, int(round(fx + xoff + bx)),
+                                      int(round(fy + yoff + by)), bww, bhh, rot))
+            free = _split_free(free, (fx, fy, zw, zh))
+        else:
+            # 普通图
+            ok, placed, free = _insert_into(placed, free, item, W, L, gap, "bl")
+
+    used = max((p.y + p.h for p in placed), default=0)
+    if not placed:
+        return None
+    return _PackResult(placed, _free_from_placed(placed, W, L, gap),
+                       list(rects), used)  # unplaced 简化处理
+
+
+def _improve_spine_backfill(roll: _PackResult, W: int, L: int,
+                            gap: int, budget_sec: float) -> _PackResult:
+    """长条右侧空档回填：把后面的图移到长条右侧空档，减少总用布。
+
+    扫描所有竖放长条图（长边>W），计算其右侧空档矩形，尝试把
+    y 坐标大于长条底部的图移入这些空档。仅接受用布严格变短的结果。
+    """
+    if budget_sec <= 0 or len(roll.placements) < 4:
+        return roll
+    deadline = time.monotonic() + budget_sec
+    best = roll
+    current = list(roll.placements)
+
+    # 找出所有竖放长条图
+    spines = [p for p in current if max(p.w, p.h) > W and p.h > p.w]
+    if not spines:
+        return roll
+
+    rng = random.Random(777)
+
+    while time.monotonic() < deadline:
+        # 随机选一张长条图
+        spine = rng.choice(spines)
+        spine_bottom = spine.y + spine.h
+        spine_right = spine.x + spine.w
+
+        # 计算长条右侧空档（简化：右侧矩形区域）
+        strip_x = spine_right + gap
+        strip_w = W - strip_x
+        strip_y = spine.y
+        strip_h = spine.h
+
+        if strip_w <= 0:
+            continue
+
+        # 找出在长条右侧条带内的已排图
+        in_strip = [p for p in current
+                    if p.x >= strip_x and p.y >= strip_y
+                    and p.y + p.h <= strip_y + strip_h
+                    and p is not spine]
+        # 条带内已被占用的 y 区间
+        occupied = []
+        for p in in_strip:
+            occupied.append((p.y, p.y + p.h))
+        occupied.sort()
+
+        # 计算条带内的空闲 y 区间
+        free_intervals = []
+        cur_y = strip_y
+        for y0, y1 in occupied:
+            if y0 > cur_y:
+                free_intervals.append((cur_y, y0 - cur_y))
+            cur_y = max(cur_y, y1)
+        if cur_y < strip_y + strip_h:
+            free_intervals.append((cur_y, strip_y + strip_h - cur_y))
+
+        if not free_intervals:
+            continue
+
+        # 找出可以移动的图：y 坐标大于长条底部 且 能塞进某个空档
+        movable = [p for p in current
+                   if p.y >= spine_bottom and p is not spine
+                   and p not in in_strip]
+        if not movable:
+            continue
+
+        # 随机选几张尝试移动
+        rng.shuffle(movable)
+        moved = []
+        for p in movable[:8]:
+            # 尝试两种朝向
+            for w, h in ((p.w, p.h), (p.h, p.w)):
+                if w > strip_w:
+                    continue
+                # 找一个能塞进的空档
+                for fy, fh in free_intervals:
+                    if h <= fh:
+                        # 检查是否与条带内其他图重叠
+                        overlap = False
+                        for q in in_strip:
+                            if not (fy + h + gap <= q.y or q.y + q.h + gap <= fy):
+                                overlap = True
+                                break
+                        if not overlap:
+                            moved.append((p, strip_x, fy, w, h))
+                            # 更新空档
+                            free_intervals = [(y, hh) for y, hh in free_intervals
+                                              if not (y == fy and hh == fh)]
+                            free_intervals.append((fy + h + gap, fh - h - gap))
+                            free_intervals = [(y, hh) for y, hh in free_intervals if hh > 0]
+                            break
+                if moved and moved[-1][0] is p:
+                    break
+
+        if not moved:
+            continue
+
+        # 构造新排布
+        moved_ids = {id(p) for p, _, _, _, _ in moved}
+        trial = [p for p in current if id(p) not in moved_ids]
+        for p, nx, ny, nw, nh in moved:
+            trial.append(_Packed(p.item, nx, ny, nw, nh, p.w != nw))
+
+        trial = _compact(trial, W, L, gap)
+        height = max((p.y + p.h for p in trial), default=0)
+        if height < best.used_height:
+            # 验证无重叠无越界
+            valid = True
+            for i, p in enumerate(trial):
+                if p.x < 0 or p.y < 0 or p.x + p.w > W or p.y + p.h > L:
+                    valid = False
+                    break
+                for q in trial[i+1:]:
+                    if not (p.x + p.w + gap <= q.x or q.x + q.w + gap <= p.x or
+                            p.y + p.h + gap <= q.y or q.y + q.h + gap <= p.y):
+                        valid = False
+                        break
+                if not valid:
+                    break
+            if valid:
+                current = trial
+                best = _PackResult(trial, _free_from_placed(trial, W, L, gap),
+                                   list(roll.unplaced), height)
+                # 更新 spine 列表（位置可能变了）
+                spines = [p for p in current if max(p.w, p.h) > W and p.h > p.w]
+
+    return best
+
+
 def _pack_roll_top(rects: List[_ItemRect], W: int, L: int, gap: int,
                    roll_index: int, top: int = 1,
                    seed_off: int = 0, effort: float = 1.0,
@@ -361,9 +964,10 @@ def _pack_roll_top(rects: List[_ItemRect], W: int, L: int, gap: int,
     """
     found: List[_PackResult] = []
     by_items = {}
+    _trials = [0]
 
-    def consider(result: _PackResult):
-        if not result.placements:
+    def consider(result):
+        if result is None or not result.placements:
             return
         key = frozenset(p.item.index for p in result.placements)
         result.placements = _compact(result.placements, W, L, gap)
@@ -375,19 +979,42 @@ def _pack_roll_top(rects: List[_ItemRect], W: int, L: int, gap: int,
         elif result.used_height < found[old].used_height:
             found[old] = result
 
+    def _trial(*args, **kwargs):
+        # 截止时间到达后停止启动新的试排，避免超出调用方预算；
+        # 但至少跑一次确定性试排，保证有可用结果。
+        if _trials[0] >= 1 and deadline is not None and time.time() > deadline:
+            return None
+        _trials[0] += 1
+        return _pack_once(*args, **kwargs)
+
     for order in _orders(rects, roll_index, seed_off):
         for mode in ("bssf", "baf", "bl"):
-            consider(_pack_once(W, L, gap, order, mode))
+            consider(_trial(W, L, gap, order, mode))
 
     # 横向配对候选：优先把两张宽度互补的图并排填满卷宽
     for order in _orders(rects, roll_index, seed_off)[:5]:
-        consider(_pack_once(W, L, gap, order, "bssf", pairing=True))
-        consider(_pack_once(W, L, gap, order, "bssf", pairing="group"))
+        consider(_trial(W, L, gap, order, "bssf", pairing=True))
+        consider(_trial(W, L, gap, order, "bssf", pairing="group"))
 
     # 柱状配对排序：长图与右侧填充图交替 + bl 低位落点（贪心难以自发形成）
     for col_order in _column_paired_orders(rects, W, L, gap):
-        consider(_pack_once(W, L, gap, col_order, "bl", rot_pref=False))
-        consider(_pack_once(W, L, gap, col_order, "bssf", rot_pref=False))
+        consider(_trial(W, L, gap, col_order, "bl", rot_pref=False))
+        consider(_trial(W, L, gap, col_order, "bssf", rot_pref=False))
+
+    # 柱芯-右侧叠放：直接列排布，不依赖 MaxRects 贪心落点
+    consider(_pack_spine_fill(rects, W, L, gap))
+    # 长条配对：窄+宽配对并排，右侧空间叠放小图
+    consider(_pack_spine_pairs(rects, W, L, gap))
+    # 混合策略：长条配对作为虚拟块参与 MaxRects
+    consider(_pack_spine_hybrid(rects, W, L, gap))
+
+    # 柱芯-右侧叠放排序：精确匹配长条右侧条带宽度，filler 高度填满柱芯
+    for sf_order in _spine_fill_orders(rects, W, L, gap):
+        consider(_trial(W, L, gap, sf_order, "bl", rot_pref=False))
+        consider(_trial(W, L, gap, sf_order, "bssf", rot_pref=False))
+
+    # 长条右侧强制优先：仅在确定性排序里试，避免随机重启退化
+    consider(_trial(W, L, gap, _orders(rects, roll_index, seed_off)[0], "bl", spine_priority=True))
 
     # 随机重启：随机序 + 随机朝向偏好，扩大搜索面（种子固定，结果可复现）。
     # 抖动幅度分四档（0.6~1.5 / 0.3~2.5 / 0.1~4.0 / 0.05~8）与四种排序键交叉组合：
@@ -418,8 +1045,8 @@ def _pack_roll_top(rects: List[_ItemRect], W: int, L: int, gap: int,
             o = sorted(rects, key=lambda r: keyf(r) * rng.uniform(lo, hi))
         mode = ("bssf", "baf", "bl")[k % 3]
         pref = (True, None, False)[(k // 3) % 3]
-        consider(_pack_once(W, L, gap, o, mode, rot_pref=pref,
-                            pairing=(k % 6 == 0)))
+        consider(_trial(W, L, gap, o, mode, rot_pref=pref,
+                        pairing=(k % 6 == 0)))
 
     if not found:
         return [_PackResult([], [], list(rects), 0)]
@@ -1051,23 +1678,31 @@ def _search_first_roll(rects: List[_ItemRect], W: int, L: int, gap: int,
     attempts = max(20, int(attempts * max(0.0, effort)))
     rng = random.Random(44017 + seed_off * 7919 + roll_index * 101)
     pool = {}
+    _trials = [0]
 
-    def record(result: _PackResult):
-        if not result.placements:
+    def record(result):
+        if result is None or not result.placements:
             return
         key = frozenset(p.item.index for p in result.placements)
         old = pool.get(key)
         if old is None or result.used_height < old.used_height:
             pool[key] = result
 
+    def _trial(*args, **kwargs):
+        # 截止时间到达后停止启动新的试排，但至少保留一次确定性结果。
+        if _trials[0] >= 1 and deadline is not None and time.time() > deadline:
+            return None
+        _trials[0] += 1
+        return _pack_once(*args, **kwargs)
+
     for order in _orders(rects, roll_index, seed_off):
         for mode in ("bssf", "baf", "bl"):
-            record(_pack_once(W, L, gap, order, mode))
+            record(_trial(W, L, gap, order, mode))
 
     # 横向配对候选：优先把两张宽度互补的图并排填满卷宽
     for order in _orders(rects, roll_index, seed_off)[:5]:
-        record(_pack_once(W, L, gap, order, "bssf", pairing=True))
-        record(_pack_once(W, L, gap, order, "bssf", pairing="group"))
+        record(_trial(W, L, gap, order, "bssf", pairing=True))
+        record(_trial(W, L, gap, order, "bssf", pairing="group"))
 
     for k in range(attempts):
         if deadline is not None and time.time() > deadline:
@@ -1083,9 +1718,9 @@ def _search_first_roll(rects: List[_ItemRect], W: int, L: int, gap: int,
             o = list(rects)
             rng.shuffle(o)
         mode = ("bssf", "baf", "bl")[k % 3]
-        record(_pack_once(W, L, gap, o, mode,
-                          rot_pref=(True, None, False)[(k // 3) % 3],
-                          pairing=(k % 6 == 0)))
+        record(_trial(W, L, gap, o, mode,
+                      rot_pref=(True, None, False)[(k // 3) % 3],
+                      pairing=(k % 6 == 0)))
 
     if not pool:
         return _PackResult([], [], list(rects), 0)
@@ -1491,7 +2126,7 @@ def _family_lane_layout(rects: List[_ItemRect], W: int, L: int, gap: int,
                 used += need
                 placed.append(r)
             if placed:
-                cands.append((used - gap, s, placed))
+                cands.append((used, s, placed))
         if not cands:
             return 0
         cands.sort(key=lambda t: (-t[0], -t[1]))
@@ -1505,7 +2140,7 @@ def _family_lane_layout(rects: List[_ItemRect], W: int, L: int, gap: int,
         ids = set()
         for r in placed:
             h = max(r.w, r.h)
-            out.append((id(r), 0, y, s, h, False))
+            out.append((id(r), 0, y, s, h, r.w != s))
             ids.add(id(r))
             y += h + gap
         rest = [r for r in rem if id(r) not in ids]
@@ -1620,7 +2255,7 @@ def _pack_single_roll(rects: List[_ItemRect], W: int, L: int, gap: int,
             best = res
 
     # 多卷搜索的首卷 + 结构各试一次（车道装满优先；全装下时车道口径相同，不必重复）
-    lane_deadline = seed_deadline if budget_sec > 0 else None
+    lane_deadline = seed_deadline
     consider(seed_roll)
     consider(_pack_roll_lanes(rects, W, L, gap, 1, prefer_count=True,
                               deadline=lane_deadline))
@@ -1631,34 +2266,62 @@ def _pack_single_roll(rects: List[_ItemRect], W: int, L: int, gap: int,
     # 这类结构贪心 MaxRects 很难自发形成，作为独立候选参与选优与卷内重排。
     for fam in _family_lane_candidates(rects, W, L, gap, 1.0, lane_deadline):
         consider(fam)
-    # 已有多卷方案提供的首卷时，不再单跑一次 MaxRects（多卷已试过该策略）
-    if seed_roll is None:
+    # 已有多卷方案提供的首卷时，不再单跑一次 MaxRects（多卷已试过该策略）。
+    # 搜索预算为 0（关闭）时不启动这些无期限随机起点，避免卡死。
+    if seed_roll is None and budget_sec > 0:
         # benchmark 发现低 effort 的随机起点能给出远好于确定性的方案
         # （如 162cm 下 gap 从 557cm 降到 348cm），优先试这些。
-        # 这些起点必须跑完整：给 deadline 会让同一 seed 在不同预算/机器负载下
-        # 被截断到不同进度，结果不可复现、且预算加大可能变松。
-        consider(_pack_roll(rects, W, L, gap, 1, 0, 1.0, deadline=None))
-        consider(_pack_roll(rects, W, L, gap, 1, 4, 0.5, deadline=None))
-        consider(_pack_roll(rects, W, L, gap, 1, 0, 0.5, deadline=None))
+        seeds = ((0, 1.0), (1, 0.5), (4, 0.5), (0, 0.5))
+        for index, (seed, effort) in enumerate(seeds):
+            if best is not None and time.time() >= seed_deadline:
+                break
+            trial_deadline = seed_deadline
+            if budget_sec >= 5.0:
+                remaining = max(0.0, seed_deadline - time.time())
+                trial_deadline = min(seed_deadline, time.time() + min(2.0, remaining / (len(seeds) - index)))
+            consider(_pack_roll(rects, W, L, gap, 1, seed, effort,
+                                deadline=trial_deadline))
     # 柱状配对排序必须无条件尝试：即使已有 seed_roll（多卷首卷/车道整带），
     # 贪心也排不出「长图柱芯 + 右侧纵向叠放」结构，不补这几组会漏掉关键候选。
     # 但只在确实更短时才收进候选池，避免差结构污染后面的卷内重排（LNS）。
     for col_order in _column_paired_orders(rects, W, L, gap):
         for col_mode in ("bl", "bssf"):
+            if best is not None and time.time() >= seed_deadline:
+                break
             col = _pack_once(W, L, gap, col_order, col_mode, rot_pref=False)
             if col.placements and (best is None or col.used_height < best.used_height):
                 consider(col)
+    # 柱芯-右侧叠放：直接列排布
+    if best is None or time.time() < seed_deadline:
+        sf_direct = _pack_spine_fill(rects, W, L, gap)
+        if sf_direct is not None and sf_direct.placements:
+            consider(sf_direct)
+        sp_direct = _pack_spine_pairs(rects, W, L, gap)
+        if sp_direct is not None and sp_direct.placements:
+            consider(sp_direct)
+        sh_direct = _pack_spine_hybrid(rects, W, L, gap)
+        if sh_direct is not None and sh_direct.placements:
+            consider(sh_direct)
+    # 柱芯-右侧叠放：精确匹配 filler 到 spine 右侧条带
+    for sf_order in _spine_fill_orders(rects, W, L, gap):
+        for sf_mode in ("bl", "bssf"):
+            if best is not None and time.time() >= seed_deadline:
+                break
+            sf = _pack_once(W, L, gap, sf_order, sf_mode, rot_pref=False)
+            if sf.placements and (best is None or sf.used_height < best.used_height):
+                consider(sf)
     # 本卷能装下全部图稿时，再做一次首卷搜索（装满口径）把用布压短。
-    if best is not None and not best.unplaced:
+    if best is not None and not best.unplaced and time.time() < seed_deadline:
         consider(_search_first_roll(rects, W, L, gap, 1, 0, 1.0,
                                     fill_only=True, deadline=lane_deadline))
-        consider(_search_first_roll(rects, W, L, gap, 1, 4, 0.5,
-                                    fill_only=True, deadline=lane_deadline))
+        if time.time() < seed_deadline:
+            consider(_search_first_roll(rects, W, L, gap, 1, 4, 0.5,
+                                        fill_only=True, deadline=lane_deadline))
     # 把当前 best 解喂给 CP-SAT 做一次 5s 精修，作为额外候选。
     # CP-SAT 能跳出 MaxRects 贪心的局部最优（特别在穿插堆叠方面），
     # 但从零开始太慢；以 best 为 hint 热启动能在几秒内找到更紧凑的结构。
-    if best is not None and not best.unplaced and budget_sec > 3.0:
-        cpsat_budget = min(5.0, max(0.5, budget_sec * 0.1))
+    if best is not None and not best.unplaced and budget_sec > 3.0 and time.time() < seed_deadline:
+        cpsat_budget = min(5.0, max(0.5, budget_sec * 0.1), seed_deadline - time.time())
         cpsat_deadline = time.time() + cpsat_budget
         try:
             cpsat_better = _improve_cpsat(best, W, L, gap, budget_sec=cpsat_budget,
@@ -1690,13 +2353,11 @@ def _pack_single_roll(rects: List[_ItemRect], W: int, L: int, gap: int,
         if progress:
             progress("单卷试排：第 %d 组随机起点…" % (seed_off))
         # 交替试两种策略：_pack_roll 侧重结构质量，_search_first_roll 侧重装满。
-        # 每次调用跑完整（deadline=None），预算只决定「跑多少组」而不是把某组
-        # 截断到一半：这样预算加大是在原有起点序列上追加，结果单调不劣。
         consider(_pack_roll(rects, W, L, gap, 1, seed_off, 0.5,
-                            deadline=None))
-        if all_fit:
+                            deadline=seed_deadline))
+        if all_fit and time.time() < seed_deadline:
             consider(_search_first_roll(rects, W, L, gap, 1, seed_off, 0.5,
-                                        fill_only=True, deadline=None))
+                                        fill_only=True, deadline=seed_deadline))
         seed_off += 1
 
     # 卷内拆解重排：张数已定，继续压低用布长度（与多卷模式同一收尾步骤，
@@ -2135,6 +2796,227 @@ def _improve_cpsat(roll: _PackResult, W: int, L: int, gap: int,
                        list(roll.unplaced), used)
 
 
+def _improve_cpsat_neighborhood(roll: _PackResult, W: int, L: int, gap: int,
+                                budget_sec: float, seed: int = 20261201,
+                                max_active: int = 16) -> _PackResult:
+    """用小型 CP-SAT 子问题联合重排邻域，其余图稿作为固定障碍。
+
+    每次只撤出少量图，但这些图可以在整卷内换位并自由旋转；固定图也参与
+    NoOverlap2D，避免子集内部合法、整卷却重叠。模型直接要求用布至少缩短一个
+    单位，因此任何可行解都是严格改进，超时或无解则原样返回。
+    """
+    if budget_sec <= 0 or len(roll.placements) < 4 or roll.used_height <= 1:
+        return roll
+    try:
+        from ortools.sat.python import cp_model
+    except ImportError:
+        return roll
+
+    placements = list(roll.placements)
+    count = min(len(placements), max(4, min(24, max_active)))
+    mandatory = [p for p in placements if p.y + p.h >= roll.used_height]
+    if len(mandatory) > count:
+        return roll
+    mandatory_ids = {id(p) for p in mandatory}
+    rng = random.Random(seed)
+
+    groups = []
+
+    def add_group(ranked):
+        chosen = list(mandatory)
+        chosen_ids = set(mandatory_ids)
+        for p in ranked:
+            if id(p) in chosen_ids:
+                continue
+            chosen.append(p)
+            chosen_ids.add(id(p))
+            if len(chosen) >= count:
+                break
+        if len(chosen) < 4:
+            return
+        key = tuple(sorted(p.item.index for p in chosen))
+        if key not in {g[0] for g in groups}:
+            groups.append((key, chosen))
+
+    by_bottom = sorted(placements, key=lambda p: (-(p.y + p.h), -p.w * p.h,
+                                                  p.item.index))
+    anchor = by_bottom[0]
+    anchor_x = anchor.x + anchor.w / 2.0
+    anchor_y = anchor.y + anchor.h / 2.0
+
+    def anchor_distance(p):
+        cx, cy = p.x + p.w / 2.0, p.y + p.h / 2.0
+        return ((cx - anchor_x) ** 2 + (cy - anchor_y) ** 2,
+                -(p.y + p.h), p.item.index)
+
+    # 连续空间邻域比在全卷挑若干 deepest 图更容易形成可行的大幅换位。
+    add_group(sorted(placements, key=anchor_distance))
+
+    free = _free_from_placed(placements, W, roll.used_height, gap)
+    largest_holes = sorted(free, key=lambda r: (-(r[2] * r[3]), r[1], r[0]))[:5]
+    largest_holes.sort(key=lambda r: ((r[0] + r[2] / 2.0 - anchor_x) ** 2 +
+                                      (r[1] + r[3] / 2.0 - anchor_y) ** 2))
+    for hx, hy, hw, hh in largest_holes[:1]:
+        def distance_key(p, rect=(hx, hy, hw, hh)):
+            rx, ry, rw, rh = rect
+            cx, cy = p.x + p.w / 2.0, p.y + p.h / 2.0
+            dx = max(rx - cx, 0.0, cx - (rx + rw))
+            dy = max(ry - cy, 0.0, cy - (ry + rh))
+            return (dx * dx + dy * dy, -(p.y + p.h), p.item.index)
+
+        add_group(sorted(placements, key=distance_key))
+
+    add_group(by_bottom)
+    shuffled = list(placements)
+    rng.shuffle(shuffled)
+    add_group(shuffled)
+
+    if not groups:
+        return roll
+    deadline = time.monotonic() + budget_sec
+    original_ids = sorted(p.item.index for p in placements)
+
+    for group_pos, (_key, active) in enumerate(groups):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.05:
+            break
+        active_ids = {id(p) for p in active}
+        fixed = [p for p in placements if id(p) not in active_ids]
+        fixed_height = max((p.y + p.h for p in fixed), default=0)
+        limit = min(L, roll.used_height - 1)
+        # 固定图若已经顶住当前底边，这个子集不可能缩短整卷。
+        if fixed_height > limit:
+            continue
+
+        model = cp_model.CpModel()
+        height = model.NewIntVar(fixed_height, limit, "neighborhood_height")
+        xs, ys, choices = [], [], []
+        for index, p in enumerate(fixed):
+            xs.append(model.NewFixedSizeIntervalVar(p.x, p.w + gap,
+                                                    "fixed_x_%d" % index))
+            ys.append(model.NewFixedSizeIntervalVar(p.y, p.h + gap,
+                                                    "fixed_y_%d" % index))
+        for index, p in enumerate(active):
+            original_w = cm_to_units(p.item.actual_w_cm)
+            original_h = cm_to_units(p.item.actual_h_cm)
+            orientations = [(original_w, original_h, False)]
+            if original_w != original_h:
+                orientations.append((original_h, original_w, True))
+            present = []
+            for oi, (w, h, rotated) in enumerate(orientations):
+                if w > W or h > limit:
+                    continue
+                selected = model.NewBoolVar("n_selected_%d_%d" % (index, oi))
+                x = model.NewIntVar(0, W - w, "n_x_%d_%d" % (index, oi))
+                y = model.NewIntVar(0, limit - h, "n_y_%d_%d" % (index, oi))
+                xs.append(model.NewOptionalFixedSizeIntervalVar(
+                    x, w + gap, selected, "n_xi_%d_%d" % (index, oi)))
+                ys.append(model.NewOptionalFixedSizeIntervalVar(
+                    y, h + gap, selected, "n_yi_%d_%d" % (index, oi)))
+                model.Add(height >= y + h).OnlyEnforceIf(selected)
+                chosen = w == p.w and h == p.h
+                model.AddHint(selected, int(chosen))
+                model.AddHint(x, p.x if chosen else 0)
+                model.AddHint(y, p.y if chosen and p.y + p.h <= limit else 0)
+                present.append(selected)
+                choices.append((p.item, x, y, w, h, rotated, selected))
+            if not present:
+                break
+            model.AddExactlyOne(present)
+        else:
+            model.AddNoOverlap2D(xs, ys)
+            model.Minimize(height)
+            model.AddHint(height, limit)
+            solver = cp_model.CpSolver()
+            solver.parameters.max_time_in_seconds = min(2.0, remaining)
+            solver.parameters.num_search_workers = 4
+            solver.parameters.random_seed = (seed + group_pos) % 100000
+            try:
+                status = solver.Solve(model)
+            except Exception:
+                continue
+            if status not in (cp_model.FEASIBLE, cp_model.OPTIMAL):
+                continue
+            moved = [_Packed(item, solver.Value(x), solver.Value(y), w, h, rotated)
+                     for item, x, y, w, h, rotated, selected in choices
+                     if solver.Value(selected)]
+            trial = _compact(fixed + moved, W, L, gap)
+            used = max((p.y + p.h for p in trial), default=0)
+            if used >= roll.used_height or sorted(p.item.index for p in trial) != original_ids:
+                continue
+            valid = True
+            for i, p in enumerate(trial):
+                original_w = cm_to_units(p.item.actual_w_cm)
+                original_h = cm_to_units(p.item.actual_h_cm)
+                if (p.x < 0 or p.y < 0 or p.x + p.w > W or p.y + p.h > L or
+                        (p.w, p.h) not in ((original_w, original_h),
+                                           (original_h, original_w))):
+                    valid = False
+                    break
+                if any(not (p.x + p.w + gap <= q.x or q.x + q.w + gap <= p.x or
+                            p.y + p.h + gap <= q.y or q.y + q.h + gap <= p.y)
+                       for q in trial[i + 1:]):
+                    valid = False
+                    break
+            if valid:
+                return _PackResult(trial, _free_from_placed(trial, W, L, gap),
+                                   list(roll.unplaced), used)
+    return roll
+
+
+def _refine_adjacent_bands(roll: _PackResult, W: int, L: int, gap: int,
+                           budget_sec: float) -> _PackResult:
+    """Join neighbouring horizontal bands and allow their pieces to interleave."""
+    if budget_sec <= 0 or roll.unplaced or len(roll.placements) < 2:
+        return roll
+    deadline = time.monotonic() + budget_sec
+    current = roll
+    attempted = set()
+    while time.monotonic() < deadline:
+        bands = []
+        for p in sorted(current.placements, key=lambda p: (p.y, p.x)):
+            if not bands or p.y >= bands[-1][1]:
+                bands.append([p.y, p.y + p.h, [p]])
+            else:
+                bands[-1][1] = max(bands[-1][1], p.y + p.h)
+                bands[-1][2].append(p)
+        candidates = []
+        for i in range(len(bands) - 1):
+            lo, hi = bands[i][0], bands[i + 1][1]
+            members = bands[i][2] + bands[i + 1][2]
+            key = frozenset(id(p.item) for p in members)
+            if key in attempted or len(members) > 30:
+                continue
+            waste = (hi - lo) * W - sum(p.w * p.h for p in members)
+            candidates.append((waste, lo, hi, members, key))
+        if not candidates:
+            break
+        candidates.sort(key=lambda c: -c[0])
+        _, lo, hi, members, key = candidates[0]
+        attempted.add(key)
+        local = [_Packed(p.item, p.x, p.y - lo, p.w, p.h, p.rotated) for p in members]
+        initial = _PackResult(local, [], [], hi - lo)
+        left = max(0.0, deadline - time.monotonic())
+        slot = min(6.0, left / min(3, len(candidates)))
+        improved = _improve_cpsat(initial, W, hi - lo, gap, slot, workers=4)
+        delta = initial.used_height - improved.used_height
+        if delta <= 0:
+            continue
+        picked = {id(p.item) for p in members}
+        updated = [_Packed(p.item, p.x, p.y + lo, p.w, p.h, p.rotated)
+                   for p in improved.placements]
+        updated += [_Packed(p.item, p.x, p.y - delta if p.y >= hi else p.y,
+                            p.w, p.h, p.rotated)
+                    for p in current.placements if id(p.item) not in picked]
+        if any(p.x < 0 or p.y < 0 or p.x + p.w > W or p.y + p.h > L or
+               any(not (p.x + p.w + gap <= q.x or q.x + q.w + gap <= p.x or
+                        p.y + p.h + gap <= q.y or q.y + q.h + gap <= p.y)
+                   for q in updated[i + 1:]) for i, p in enumerate(updated)):
+            continue
+        current = _PackResult(updated, [], [], max(p.y + p.h for p in updated))
+    return current
+
+
 def _improve_cpsat_divide_from_rects(rects: List[_ItemRect], W: int, L: int, gap: int,
                                       budget_sec: float) -> Optional[_PackResult]:
     """分治 CP-SAT：从原始 rects 列表出发（不受贪心旋转方向影响），
@@ -2197,14 +3079,21 @@ def _improve_cpsat_divide_from_rects(rects: List[_ItemRect], W: int, L: int, gap
         solver.parameters.max_time_in_seconds = group_budget
         solver.parameters.num_search_workers = 8
         status = solver.Solve(model)
-        if status not in (cp_model.FEASIBLE, cp_model.OPTIMAL):
-            return None
-        cur_h = solver.Value(h_var)
-        cur_pls = [_Packed(item, solver.Value(x), solver.Value(y), w, h, rot)
-                   for idx, item, x, y, w, h, rot, sel in choices
-                   if solver.Value(sel)]
-        if len(cur_pls) != len(grects):
-            return None
+        cur_pls = None
+        cur_h = None
+        if status in (cp_model.FEASIBLE, cp_model.OPTIMAL):
+            cur_h = solver.Value(h_var)
+            cur_pls = [_Packed(item, solver.Value(x), solver.Value(y), w, h, rot)
+                       for idx, item, x, y, w, h, rot, sel in choices
+                       if solver.Value(sel)]
+        if cur_pls is None or len(cur_pls) != len(grects):
+            # 求解超时或未放完：回退到贪心快速排版，保留这一组的可行候选，
+            # 避免整批分组方案因单组超时被整体丢弃。
+            greedy = _pack_roll_fast(grects, W, L, gap)
+            if len(greedy.placements) != len(grects):
+                return None
+            cur_pls = greedy.placements
+            cur_h = greedy.used_height
         group_pls.append(cur_pls)
         group_hs.append(cur_h)
 
@@ -2670,7 +3559,7 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
     baseline_result = None
     if single_roll and budget_sec > 5.0:
         baseline_result = build_layout(scan, roll_width_cm, roll_length_cm, gap_cm,
-                                       progress=progress, budget_sec=5.0, single_roll=True)
+                                       progress=progress, budget_sec=min(5.0, budget_sec * 0.15), single_roll=True)
     _tls.trials = 0
     W = cm_to_units(roll_width_cm)
     L = cm_to_units(roll_length_cm)
@@ -2758,8 +3647,9 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
         if no_plan_warn:
             warnings.append(no_plan_warn)
 
+    accepted_item_ids = set()
     for packed in packed_rolls:
-        if not uniform_fast:
+        if not uniform_fast and budget_sec > 0 and _left() > 0.05:
             packed = _improve_tail(packed, W, L, gap)
         # 为高价值的全局优化（CP-SAT / 整组交换）预留预算，前置的局部改良再按
         # 「剩余时间 − 预留量」封顶。否则 interior / long_small 等会按固定预算
@@ -2785,7 +3675,7 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
             reserve_group = 0.0
 
             def _cap(phase_budget: float) -> float:
-                return phase_budget
+                return min(phase_budget, _left())
 
         if not uniform_fast and packed.used_height > 0 and budget_sec > 0:
             packed = _improve_shift_right(packed, W, L, gap,
@@ -2797,11 +3687,14 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
                 # long_small 实测常吃满预算却零改进，硬上限压低，把时间让给 CP-SAT
                 long_small_budget = _cap(min(4.0, budget_sec * 0.12))
             else:
-                long_small_budget = min(10.0, budget_sec * 0.5)
+                long_small_budget = _cap(min(10.0, budget_sec * 0.5))
             packed = _improve_long_small(packed, W, L, gap, long_small_budget)
             packed = _improve_combine_long_gap(
                 packed, W, L, gap,
                 _cap(min(1.5, max(0.15, budget_sec * 0.2))))
+            # 长条右侧空档回填：把后面的图移到长条右侧空档
+            packed = _improve_spine_backfill(packed, W, L, gap,
+                                              _cap(min(5.0, budget_sec * 0.15)))
             if cpsat_eligible and _left() > 1.0:
                 try:
                     from ortools.sat.python import cp_model as _constraint_solver  # noqa: F401
@@ -2852,17 +3745,36 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
         # 缩放塞进卷长，导致图稿拉伸变形。
         kept_placements = []
         overflow_names = []
+        invalid_names = []
         for p in placements:
             if (p.x_cm < -1e-6 or p.y_cm < -1e-6 or
                     p.x_cm + p.w_cm > roll_width_cm + 1e-6 or
                     p.y_cm + p.h_cm > roll_length_cm + 1e-6):
                 overflow_names.append(p.item.filename)
                 continue
+            actual_w = cm_to_units(p.item.actual_w_cm)
+            actual_h = cm_to_units(p.item.actual_h_cm)
+            expected = (actual_h, actual_w) if p.rotated else (actual_w, actual_h)
+            x, y = cm_to_units(p.x_cm), cm_to_units(p.y_cm)
+            w, h = cm_to_units(p.w_cm), cm_to_units(p.h_cm)
+            if ((w, h) != expected or id(p.item) in accepted_item_ids or
+                    any(not (x + w + gap <= cm_to_units(q.x_cm) or
+                             cm_to_units(q.x_cm) + cm_to_units(q.w_cm) + gap <= x or
+                             y + h + gap <= cm_to_units(q.y_cm) or
+                             cm_to_units(q.y_cm) + cm_to_units(q.h_cm) + gap <= y)
+                        for q in kept_placements)):
+                invalid_names.append(p.item.filename)
+                continue
             kept_placements.append(p)
+            accepted_item_ids.add(id(p.item))
         if overflow_names:
             warnings.append("第 %d 卷剔除 %d 张超出卷长的图稿（未排入）：%s"
                             % (len(rolls) + 1, len(overflow_names),
                                "、".join(overflow_names[:8])))
+        if invalid_names:
+            warnings.append("第 %d 卷剔除 %d 张不符合排版合法性（尺寸、间距或重复）的图稿：%s"
+                            % (len(rolls) + 1, len(invalid_names),
+                               "、".join(invalid_names[:8])))
         placements = kept_placements
         used_cm = round(max((p.bottom_cm for p in placements), default=0.0), 2)
         free_cm = _free_regions_cm(placements, roll_width_cm, roll_length_cm)
