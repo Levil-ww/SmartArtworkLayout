@@ -144,9 +144,23 @@ class RollLayout:
 
     @property
     def interior_free_rects_cm(self) -> List[Tuple[float, float, float, float]]:
-        """卷内空档：完全落在实际用布长度内的空档，不含卷尾剩余。"""
-        limit = self.used_length_cm + 0.01
-        return [fr for fr in self.free_rects_cm if fr[1] + fr[3] <= limit]
+        """卷内空档：落在实际用布长度内的空档，不含卷尾剩余。
+
+        对跨越 used_length 边界的空闲矩形做截断，只保留用布内的部分；
+        y_start 本身就在用布之外的矩形（纯卷尾）直接丢弃。
+        """
+        limit = self.used_length_cm
+        out: List[Tuple[float, float, float, float]] = []
+        for fx, fy, fw, fh in self.free_rects_cm:
+            if fy >= limit:
+                continue
+            fe = fy + fh
+            if fe <= limit + 0.01:
+                out.append((fx, fy, fw, fh))
+            else:
+                # 跨越边界：截断到 used_length
+                out.append((fx, fy, fw, round(limit - fy, 2)))
+        return out
 
     @property
     def interior_free_area_cm2(self) -> float:
