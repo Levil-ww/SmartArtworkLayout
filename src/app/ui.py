@@ -71,6 +71,17 @@ def _fmt_util(v: float) -> str:
     return "%.1f%%" % (v * 100)
 
 
+def _can_upload_fillers(layout: Optional[LayoutResult]) -> bool:
+    """当前排版是否还能补图。
+
+    利用率达到 95% 后，只要卷内仍有 ≥5cm 的可补空档，就允许继续补图；
+    利用率低于 95% 时保持原有行为。
+    """
+    if layout is None or not layout.rolls:
+        return False
+    return layout.overall_utilization < UTIL_TARGET or layout.max_fillable_hole_cm >= 5.0
+
+
 from .pages import build_fixed_pages
 
 
@@ -1600,7 +1611,7 @@ class MainWindow(QMainWindow):
             layout.single_roll and not layout.page_mode
             and bool(layout.unplaced_originals))
         self.btn_detail.setEnabled(True)
-        self.btn_fill.setEnabled(bool(layout.rolls) and layout.overall_utilization < 0.95)
+        self.btn_fill.setEnabled(_can_upload_fillers(layout))
         self.btn_remove_fill.setEnabled(bool(layout.filler_indices))
         self._set_report_html(build_report_html(layout, self.scan_result))
         self._populate_art_table(layout)
@@ -1771,7 +1782,7 @@ class MainWindow(QMainWindow):
             self.upload_fillers()
 
     def upload_fillers(self):
-        if self.layout_result is None or self.layout_result.overall_utilization >= UTIL_TARGET:
+        if not _can_upload_fillers(self.layout_result):
             return
         paths, _ = QFileDialog.getOpenFileNames(self, "选择补图", self._last_dir,
                                                "图稿 (*.jpg *.jpeg *.png)")
@@ -2083,7 +2094,7 @@ class MainWindow(QMainWindow):
     def _set_busy(self, busy: bool, status: Optional[str] = None):
         self.btn_choose.setEnabled(not busy)
         self.btn_choose_files.setEnabled(not busy)
-        self.btn_fill.setEnabled(not busy and self.layout_result is not None and bool(self.layout_result.rolls) and self.layout_result.overall_utilization < 0.95)
+        self.btn_fill.setEnabled(not busy and _can_upload_fillers(self.layout_result))
         self.btn_remove_fill.setEnabled(not busy and self.layout_result is not None and bool(self.layout_result.filler_indices))
         self.btn_start.setEnabled(not busy)
         self.btn_select_printed.setEnabled(not busy and self.layout_result is not None and bool(self.layout_result.packed_count))
