@@ -1613,7 +1613,15 @@ class MainWindow(QMainWindow):
         self.btn_detail.setEnabled(True)
         self.btn_fill.setEnabled(_can_upload_fillers(layout))
         self.btn_remove_fill.setEnabled(bool(layout.filler_indices))
-        self._set_report_html(build_report_html(layout, self.scan_result))
+        try:
+            self._set_report_html(build_report_html(layout, self.scan_result))
+        except Exception:
+            import html as _html
+            err = traceback.format_exc()
+            self._set_report_html(
+                "<h3 style='color:#c0392b'>排版结果生成出错</h3>"
+                "<pre style='font-size:8pt;color:#c0392b;white-space:pre-wrap;'>%s</pre>"
+                % _html.escape(err))
         self._populate_art_table(layout)
         unit = "页" if layout.page_mode else "卷"
         if layout.page_mode and len(layout.rolls) > 1:
