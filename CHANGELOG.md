@@ -59,3 +59,10 @@
   - `build_layout` 出卷前增加最终硬约束守卫：越界图稿从本卷剔除、计入未排，并按剔除后的实际底部重算用布长度。
   - 补图卷尾排布封顶在设定卷长内，不再延长用布超过卷长。
 - 验证：复现批次 `26120107(双面格-单件)70+1张` 修复后用布 29543mm（< 30000mm）、0 张越界，每张图稿放置尺寸与原图一致无变形；单页模式装不下的图稿进入未排清单，多页模式正确分页；`main.py --selftest` 与 `work/test_packer.py` 通过。
+
+## 2026-12-01 修复 TIFF 导出非等比缩放导致的图稿变形
+
+- 问题：修复超布长后仍有批次的导出 TIFF 出现肉眼可见的图稿变形（长条图被轻微压扁、方形图被轻微拉长），变形幅度约 0.04%（每边差 1-2 像素）。
+- 根因：`exporter._placement_px` 计算画布像素坐标时用两段式 round：`tw = round((x_cm + w_cm) * PX) - round(x_cm * PX)`、`th = round((y_cm + h_cm) * PX) - round(y_cm * PX)`。每次 round 有 ±0.5 像素误差，两次相减可累积出 ±1.5 像素差——对于 51cm 宽的图（tw≈3012），`round(143.77*PX) - round(92.77*PX) = 3011` 而直接 `round(51.00*PX) = 3012`，差 1 像素就足以打破 tw/th = sw/sh 的等比关系，`_render_band` 里 `resize((tw, th), LANCZOS)` 于是做了非等比缩放。
+- 修复（`src/app/exporter.py`）：`_placement_px` 改为直接 round 宽度/高度：`tw = round(p.w_cm * PX)`、`th = round(p.h_cm * PX)`，然后 `x1 = x0 + tw`、`y1 = y0 + th`。这样 tw/th 与 packer 内部 `cm_to_units` 的 round 结果完全一致，不再有两段 round 的累积误差。
+- 验证：精确检查 `tw/sw vs th/sh` 的相对差从 10/29 张非等比（最大 0.041%）降为 **0/29 张**；`main.py --selftest` 与 `work/test_packer.py` 通过。
