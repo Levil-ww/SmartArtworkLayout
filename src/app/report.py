@@ -342,14 +342,12 @@ def build_report_html(layout: LayoutResult, scan: Optional[ScanResult] = None,
                     "style='%s' bgcolor='%s'" % (css_td, row_bg), v))
     h.append("</table>")
 
-    # ---- 补图建议区（合并原来的 95% 目标、可补尺寸、空档建议、卷尾）----
+    # ---- 补图建议区 ----
     plan = plan_fillers(layout) if layout.overall_utilization < UTIL_TARGET else None
-    examples = _fitting_filler_examples(layout)
     tail_cm = layout.tail_available_cm
     has_tail = tail_cm >= 5.0 and layout.roll_width_cm > 0
 
-    # 只有当确实有补图相关的建议要给时才显示这块
-    if plan is not None or examples or has_tail:
+    if plan is not None or has_tail:
         h.append("<h3 style='margin:16px 0 6px 0;color:#b26a00;font-size:11pt;'>"
                  "补图建议</h3>")
 
@@ -369,19 +367,20 @@ def build_report_html(layout: LayoutResult, scan: Optional[ScanResult] = None,
                          % _fmt_len(plan.min_artwork_side_cm))
 
             if plan.specs:
-                # 明确的补图计划：合并同类尺寸显示数量
-                spec_counts = {}
+                # 合并同类尺寸，竖版每条一行
+                spec_counts: dict = {}
                 for s in plan.specs:
-                    key = (s.w_cm, s.h_cm)
-                    spec_counts[key] = spec_counts.get(key, 0) + 1
-                spec_texts = []
-                for (sw, sh), cnt in spec_counts.items():
-                    spec_texts.append("%d 张 %.1f×%.1f cm" % (cnt, sw, sh))
+                    spec_counts[(s.w_cm, s.h_cm)] = spec_counts.get((s.w_cm, s.h_cm), 0) + 1
+                h.append("<div style='margin:4px 0 2px 0;'><b>建议补图：</b></div>")
+                h.append("<ul style='margin:2px 0 6px 0 16px;padding:0;'>")
+                for key, cnt in spec_counts.items():
+                    h.append("<li style='margin:1px 0;'>%.1f×%.1f cm — <b>%d 张</b></li>"
+                             % (key[0], key[1], cnt))
+                h.append("</ul>")
                 h.append("<div style='margin-bottom:2px;'>"
-                         "<b>建议补图：</b>%s → 预计 %s%s</div>"
-                         % ("，".join(spec_texts),
-                            _fmt_util(plan.projected_utilization),
-                            "（达 95%）" if plan.reaches_target else ""))
+                         "按以上尺寸补入，预计利用率 <b>%s</b>%s</div>"
+                         % (_fmt_util(plan.projected_utilization),
+                            "（达 95%%）" if plan.reaches_target else ""))
             else:
                 h.append("<div style='margin-bottom:2px;color:#b26a00;'>"
                          "卷内无 ≥5cm 可补空档，补图无法在当前用布内达标。</div>")
@@ -390,16 +389,6 @@ def build_report_html(layout: LayoutResult, scan: Optional[ScanResult] = None,
                 h.append("<div style='margin-bottom:4px;color:#c0392b;'>"
                          "空档补满最高 %s，仍达不到 95%%。</div>"
                          % _fmt_util(plan.max_utilization))
-
-        # 可补尺寸参考：给出实际文件尺寸，与上面的计划尺寸互补
-        if examples:
-            h.append("<div style='margin-top:4px;margin-bottom:2px;color:#5b6676;'>"
-                     "<b>可补尺寸示例</b>（实际尺寸，已计入 %.1f mm 图间距；可旋转，"
-                     "不是宽度上限）：</div>" % (layout.gap_cm * 10))
-            h.append("<div style='color:#5b6676;'>%s cm</div>"
-                     % esc('、'.join('%.1f×%.1f' % size for size in examples)))
-            h.append("<div style='color:#9aa4b2;font-size:8.5pt;'>"
-                     "以下每种尺寸分别试排通过，不代表可同时排入。</div>")
 
         # 卷尾单独提示（仅当上面没提及时）
         if has_tail and plan is None:
