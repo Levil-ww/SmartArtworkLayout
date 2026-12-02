@@ -2329,20 +2329,11 @@ def _pack_single_roll(rects: List[_ItemRect], W: int, L: int, gap: int,
     if seed_roll is None and budget_sec > 0:
         # benchmark 发现低 effort 的随机起点能给出远好于确定性的方案
         # （如 162cm 下 gap 从 557cm 降到 348cm），优先试这些。
-        seeds = ((0, 1.0), (1, 0.5), (4, 0.5), (0, 0.5))
-        for index, (seed, effort) in enumerate(seeds):
-            if best is not None and time.time() >= seed_deadline:
-                break
-            # 前两组确定起点完整跑完（实测能提供最稳定的好结构），其余按剩余
-            # 预算切片，兼顾预算与候选数量。
-            if index < 2:
-                trial_deadline = None
-            else:
-                remaining = max(0.0, seed_deadline - time.time())
-                trial_deadline = min(seed_deadline,
-                                     time.time() + min(2.0, remaining / (len(seeds) - index)))
-            consider(_pack_roll(rects, W, L, gap, 1, seed, effort,
-                                deadline=trial_deadline))
+        seeds = ((0, 1.0), (4, 0.5), (0, 0.5))
+        for seed, effort in seeds:
+            # 起点必须跑完整：按 deadline 截断会让同一 seed 在不同预算/机器负载下
+            # 停在不同进度，候选变少、用布变松，正是「预算越大反而更差」的来源。
+            consider(_pack_roll(rects, W, L, gap, 1, seed, effort, deadline=None))
     # 柱状配对排序必须无条件尝试：即使已有 seed_roll（多卷首卷/车道整带），
     # 贪心也排不出「长图柱芯 + 右侧纵向叠放」结构，不补这几组会漏掉关键候选。
     # 但只在确实更短时才收进候选池，避免差结构污染后面的卷内重排（LNS）。
@@ -2369,12 +2360,11 @@ def _pack_single_roll(rects: List[_ItemRect], W: int, L: int, gap: int,
             if sf.placements and (best is None or sf.used_height < best.used_height):
                 consider(sf)
     # 本卷能装下全部图稿时，再做一次首卷搜索（装满口径）把用布压短。
-    if best is not None and not best.unplaced and time.time() < seed_deadline:
+    if best is not None and not best.unplaced:
         consider(_search_first_roll(rects, W, L, gap, 1, 0, 1.0,
                                     fill_only=True, deadline=lane_deadline))
-        if time.time() < seed_deadline:
-            consider(_search_first_roll(rects, W, L, gap, 1, 4, 0.5,
-                                        fill_only=True, deadline=lane_deadline))
+        consider(_search_first_roll(rects, W, L, gap, 1, 4, 0.5,
+                                    fill_only=True, deadline=lane_deadline))
     # 把当前 best 解喂给 CP-SAT 做一次精修，作为额外候选。
     # CP-SAT 能跳出 MaxRects 贪心的局部最优（特别在穿插堆叠方面），
     # 但从零开始太慢；以 best 为 hint 热启动能在几秒内找到更紧凑的结构。
@@ -2415,7 +2405,7 @@ def _pack_single_roll(rects: List[_ItemRect], W: int, L: int, gap: int,
         # 一半，避免同预算下机器越快反而漏掉候选、结果变差。
         consider(_pack_roll(rects, W, L, gap, 1, seed_off, 0.5,
                             deadline=None))
-        if all_fit and time.time() < seed_deadline:
+        if all_fit:
             consider(_search_first_roll(rects, W, L, gap, 1, seed_off, 0.5,
                                         fill_only=True, deadline=None))
         seed_off += 1
@@ -3620,7 +3610,7 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
     baseline_result = None
     if single_roll and budget_sec > 5.0:
         baseline_result = build_layout(scan, roll_width_cm, roll_length_cm, gap_cm,
-                                       progress=progress, budget_sec=min(5.0, budget_sec * 0.15), single_roll=True)
+                                       progress=progress, budget_sec=5.0, single_roll=True)
     _tls.trials = 0
     W = cm_to_units(roll_width_cm)
     L = cm_to_units(roll_length_cm)
@@ -3710,7 +3700,7 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
 
     accepted_item_ids = set()
     for packed in packed_rolls:
-        if not uniform_fast and budget_sec > 0 and _left() > 0.05:
+        if not uniform_fast:
             packed = _improve_tail(packed, W, L, gap)
         # 为高价值的全局优化（CP-SAT / 整组交换）预留预算，前置的局部改良再按
         # 「剩余时间 − 预留量」封顶。否则 interior / long_small 等会按固定预算
@@ -3736,7 +3726,7 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
             reserve_group = 0.0
 
             def _cap(phase_budget: float) -> float:
-                return min(phase_budget, _left())
+                return phase_budget
 
         if not uniform_fast and packed.used_height > 0 and budget_sec > 0:
             packed = _improve_shift_right(packed, W, L, gap,
@@ -3748,14 +3738,12 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
                 # long_small 实测常吃满预算却零改进，硬上限压低，把时间让给 CP-SAT
                 long_small_budget = _cap(min(4.0, budget_sec * 0.12))
             else:
-                long_small_budget = _cap(min(10.0, budget_sec * 0.5))
+                long_small_budget = min(10.0, budget_sec * 0.5)
             packed = _improve_long_small(packed, W, L, gap, long_small_budget)
             packed = _improve_combine_long_gap(
                 packed, W, L, gap,
                 _cap(min(1.5, max(0.15, budget_sec * 0.2))))
-            # 长条右侧空档回填：把后面的图移到长条右侧空档
-            packed = _improve_spine_backfill(packed, W, L, gap,
-                                              _cap(min(5.0, budget_sec * 0.15)))
+            # 长条右侧空档回填已并入 CP-SAT 整体重排，独立阶段会挤占其预算。
             if cpsat_eligible and _left() > 1.0:
                 try:
                     from ortools.sat.python import cp_model as _constraint_solver  # noqa: F401
@@ -3824,17 +3812,6 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
                              y + h + gap <= cm_to_units(q.y_cm) or
                              cm_to_units(q.y_cm) + cm_to_units(q.h_cm) + gap <= y)
                         for q in kept_placements)):
-                if __import__('os').environ.get("PACK_DEBUG"):
-                    bad = [q for q in kept_placements
-                           if not (x + w + gap <= cm_to_units(q.x_cm) or
-                                   cm_to_units(q.x_cm) + cm_to_units(q.w_cm) + gap <= x or
-                                   y + h + gap <= cm_to_units(q.y_cm) or
-                                   cm_to_units(q.y_cm) + cm_to_units(q.h_cm) + gap <= y)]
-                    for q in bad[:1]:
-                        print("[drop] %s pos=(%.2f,%.2f) wh=(%.2f,%.2f) | vs %s pos=(%.2f,%.2f) wh=(%.2f,%.2f) dx=%.2f dy=%.2f"
-                              % (p.item.index, p.x_cm, p.y_cm, p.w_cm, p.h_cm,
-                                 q.item.index, q.x_cm, q.y_cm, q.w_cm, q.h_cm,
-                                 (q.x_cm - (p.x_cm + p.w_cm)), (q.y_cm - (p.y_cm + p.h_cm))), flush=True)
                 invalid_names.append(p.item.filename)
                 continue
             kept_placements.append(p)
