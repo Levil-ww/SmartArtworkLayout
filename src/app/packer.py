@@ -3727,7 +3727,39 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
             warnings.append(no_plan_warn)
 
     accepted_item_ids = set()
-    for packed in packed_rolls:
+    for roll_i, packed in enumerate(packed_rolls):
+        # 多卷装法定稿后，每卷图组再做多起点重排取最短：跨卷规划给出的卷内
+        # 排布来自贪心模拟，同一图组换起点结果差异大（实测 67 张卷
+        # 2919~2956cm），补几轮多起点试排可直接缩短用布。只接受完整且更短
+        # 的结果，绝不退化。CP-SAT 适用（预算充足且 ≤60 张）的卷不做：
+        # 这里的耗时会把整体组合搜索的预留预算吃掉，得不偿失。
+        if (not uniform_fast and not single_roll and packed.placements
+                and not (budget_sec >= 20
+                         and 2 <= len(packed.placements) <= 60)):
+            roll_rects = [_ItemRect(p.item, cm_to_units(p.item.actual_w_cm),
+                                    cm_to_units(p.item.actual_h_cm))
+                          for p in packed.placements]
+            slice_deadline = (time.time() + min(20.0, max(6.0, budget_sec * 0.3))
+                              if budget_sec > 0 else None)
+            base_used = packed.used_height
+            for seed_off in range(8):
+                if (seed_off > 0 and slice_deadline is not None
+                        and time.time() > slice_deadline):
+                    break
+                # 首轮不限时跑完整：随机重启是多起点重排的价值所在，截断后
+                # 结果不比贪心模拟好（实测 6s slice 内 67 张卷无改进）；
+                # 后续轮次按 slice 门控，避免无限膨胀。
+                cand = _pack_roll(roll_rects, W, L, gap, roll_i + 1,
+                                  seed_off=seed_off,
+                                  deadline=slice_deadline if seed_off > 0 else None)
+                if (cand.placements and not cand.unplaced
+                        and len(cand.placements) == len(roll_rects)
+                        and cand.used_height < packed.used_height):
+                    packed = cand
+            if packed.used_height < base_used and progress:
+                progress("卷内多起点重排：第 %d 卷 %.1fcm → %.1fcm"
+                         % (roll_i + 1, units_to_cm(base_used),
+                            units_to_cm(packed.used_height)))
         if not uniform_fast:
             packed = _improve_tail(packed, W, L, gap)
         # 为高价值的全局优化（CP-SAT / 整组交换）预留预算，前置的局部改良再按
