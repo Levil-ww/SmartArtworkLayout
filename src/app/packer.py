@@ -954,7 +954,8 @@ def _improve_spine_backfill(roll: _PackResult, W: int, L: int,
 def _pack_roll_top(rects: List[_ItemRect], W: int, L: int, gap: int,
                    roll_index: int, top: int = 1,
                    seed_off: int = 0, effort: float = 1.0,
-                   deadline: Optional[float] = None) -> List[_PackResult]:
+                   deadline: Optional[float] = None,
+                   spine_trials: bool = True) -> List[_PackResult]:
     """多排序 × 多落点评分 × 确定性随机重启，返回最优的前 top 种方案。
 
     排序键为（排入面积大、用布短、张数多）。前几种方案用于整批的滚动前瞻：
@@ -987,34 +988,39 @@ def _pack_roll_top(rects: List[_ItemRect], W: int, L: int, gap: int,
         _trials[0] += 1
         return _pack_once(*args, **kwargs)
 
+    # 确定性结构候选数量有限，始终完整试完，不按 deadline 截断：
+    # 否则同一预算下机器越快/负载不同会漏掉固定结构，结果不可复现且变差。
     for order in _orders(rects, roll_index, seed_off):
         for mode in ("bssf", "baf", "bl"):
-            consider(_trial(W, L, gap, order, mode))
+            consider(_pack_once(W, L, gap, order, mode))
 
     # 横向配对候选：优先把两张宽度互补的图并排填满卷宽
     for order in _orders(rects, roll_index, seed_off)[:5]:
-        consider(_trial(W, L, gap, order, "bssf", pairing=True))
-        consider(_trial(W, L, gap, order, "bssf", pairing="group"))
+        consider(_pack_once(W, L, gap, order, "bssf", pairing=True))
+        consider(_pack_once(W, L, gap, order, "bssf", pairing="group"))
 
     # 柱状配对排序：长图与右侧填充图交替 + bl 低位落点（贪心难以自发形成）
     for col_order in _column_paired_orders(rects, W, L, gap):
-        consider(_trial(W, L, gap, col_order, "bl", rot_pref=False))
-        consider(_trial(W, L, gap, col_order, "bssf", rot_pref=False))
+        consider(_pack_once(W, L, gap, col_order, "bl", rot_pref=False))
+        consider(_pack_once(W, L, gap, col_order, "bssf", rot_pref=False))
 
-    # 柱芯-右侧叠放：直接列排布，不依赖 MaxRects 贪心落点
-    consider(_pack_spine_fill(rects, W, L, gap))
-    # 长条配对：窄+宽配对并排，右侧空间叠放小图
-    consider(_pack_spine_pairs(rects, W, L, gap))
-    # 混合策略：长条配对作为虚拟块参与 MaxRects
-    consider(_pack_spine_hybrid(rects, W, L, gap))
+    # 柱芯-右侧叠放候选：多卷规划阶段关闭，避免这些确定性构造挤占随机
+    # 重启的探索时间、改变跨卷装法选择；单卷路径仍完整使用。
+    if spine_trials:
+        # 柱芯-右侧叠放：直接列排布，不依赖 MaxRects 贪心落点
+        consider(_pack_spine_fill(rects, W, L, gap))
+        # 长条配对：窄+宽配对并排，右侧空间叠放小图
+        consider(_pack_spine_pairs(rects, W, L, gap))
+        # 混合策略：长条配对作为虚拟块参与 MaxRects
+        consider(_pack_spine_hybrid(rects, W, L, gap))
 
-    # 柱芯-右侧叠放排序：精确匹配长条右侧条带宽度，filler 高度填满柱芯
-    for sf_order in _spine_fill_orders(rects, W, L, gap):
-        consider(_trial(W, L, gap, sf_order, "bl", rot_pref=False))
-        consider(_trial(W, L, gap, sf_order, "bssf", rot_pref=False))
+        # 柱芯-右侧叠放排序：精确匹配长条右侧条带宽度，filler 高度填满柱芯
+        for sf_order in _spine_fill_orders(rects, W, L, gap):
+            consider(_pack_once(W, L, gap, sf_order, "bl", rot_pref=False))
+            consider(_pack_once(W, L, gap, sf_order, "bssf", rot_pref=False))
 
-    # 长条右侧强制优先：仅在确定性排序里试，避免随机重启退化
-    consider(_trial(W, L, gap, _orders(rects, roll_index, seed_off)[0], "bl", spine_priority=True))
+        # 长条右侧强制优先：仅在确定性排序里试，避免随机重启退化
+        consider(_pack_once(W, L, gap, _orders(rects, roll_index, seed_off)[0], "bl", spine_priority=True))
 
     # 随机重启：随机序 + 随机朝向偏好，扩大搜索面（种子固定，结果可复现）。
     # 抖动幅度分四档（0.6~1.5 / 0.3~2.5 / 0.1~4.0 / 0.05~8）与四种排序键交叉组合：
@@ -1062,11 +1068,12 @@ def _pack_roll_top(rects: List[_ItemRect], W: int, L: int, gap: int,
 def _pack_roll(rects: List[_ItemRect], W: int, L: int, gap: int,
                roll_index: int, seed_off: int = 0,
                effort: float = 1.0,
-               deadline: Optional[float] = None) -> _PackResult:
+               deadline: Optional[float] = None,
+               spine_trials: bool = True) -> _PackResult:
     """取本卷最优的一种排布。"""
     return _pack_roll_top(rects, W, L, gap, roll_index, top=1,
                           seed_off=seed_off, effort=effort,
-                          deadline=deadline)[0]
+                          deadline=deadline, spine_trials=spine_trials)[0]
 
 
 def _pack_roll_fast(rects: List[_ItemRect], W: int, L: int, gap: int) -> _PackResult:
@@ -1695,14 +1702,15 @@ def _search_first_roll(rects: List[_ItemRect], W: int, L: int, gap: int,
         _trials[0] += 1
         return _pack_once(*args, **kwargs)
 
+    # 确定性结构候选数量有限，始终完整试完，不按 deadline 截断。
     for order in _orders(rects, roll_index, seed_off):
         for mode in ("bssf", "baf", "bl"):
-            record(_trial(W, L, gap, order, mode))
+            record(_pack_once(W, L, gap, order, mode))
 
     # 横向配对候选：优先把两张宽度互补的图并排填满卷宽
     for order in _orders(rects, roll_index, seed_off)[:5]:
-        record(_trial(W, L, gap, order, "bssf", pairing=True))
-        record(_trial(W, L, gap, order, "bssf", pairing="group"))
+        record(_pack_once(W, L, gap, order, "bssf", pairing=True))
+        record(_pack_once(W, L, gap, order, "bssf", pairing="group"))
 
     for k in range(attempts):
         if deadline is not None and time.time() > deadline:
@@ -1999,10 +2007,10 @@ def _simulate_rects(rects: List[_ItemRect], W: int, L: int, gap: int,
                                       deadline=deadline)
             if not packed.placements:
                 packed = _pack_roll(rects, W, L, gap, roll_index,
-                                    seed_off, effort)
+                                    seed_off, effort, spine_trials=False)
         else:
             packed = _pack_roll(rects, W, L, gap, roll_index, seed_off, effort,
-                                deadline=deadline)
+                                deadline=deadline, spine_trials=False)
         if not packed.placements:
             break
         results.append(packed)
@@ -2249,6 +2257,10 @@ def _pack_single_roll(rects: List[_ItemRect], W: int, L: int, gap: int,
         if res is None or not res.placements:
             return
         cands.append(res)
+        if __import__('os').environ.get("PACK_DEBUG"):
+            print("[consider] n=%d area=%.0f used=%.1f" % (
+                len(res.placements), res.packed_area, units_to_cm(res.used_height)),
+                flush=True)
         key = (-res.packed_area, -len(res.placements), res.used_height)
         if best_key is None or key < best_key:
             best_key = key
@@ -2275,38 +2287,38 @@ def _pack_single_roll(rects: List[_ItemRect], W: int, L: int, gap: int,
         for index, (seed, effort) in enumerate(seeds):
             if best is not None and time.time() >= seed_deadline:
                 break
-            trial_deadline = seed_deadline
-            if budget_sec >= 5.0:
+            # 前两组确定起点完整跑完（实测能提供最稳定的好结构），其余按剩余
+            # 预算切片，兼顾预算与候选数量。
+            if index < 2:
+                trial_deadline = None
+            else:
                 remaining = max(0.0, seed_deadline - time.time())
-                trial_deadline = min(seed_deadline, time.time() + min(2.0, remaining / (len(seeds) - index)))
+                trial_deadline = min(seed_deadline,
+                                     time.time() + min(2.0, remaining / (len(seeds) - index)))
             consider(_pack_roll(rects, W, L, gap, 1, seed, effort,
                                 deadline=trial_deadline))
     # 柱状配对排序必须无条件尝试：即使已有 seed_roll（多卷首卷/车道整带），
     # 贪心也排不出「长图柱芯 + 右侧纵向叠放」结构，不补这几组会漏掉关键候选。
     # 但只在确实更短时才收进候选池，避免差结构污染后面的卷内重排（LNS）。
+    # 确定性排序数量有限，完整试完，不按 deadline 截断。
     for col_order in _column_paired_orders(rects, W, L, gap):
         for col_mode in ("bl", "bssf"):
-            if best is not None and time.time() >= seed_deadline:
-                break
             col = _pack_once(W, L, gap, col_order, col_mode, rot_pref=False)
             if col.placements and (best is None or col.used_height < best.used_height):
                 consider(col)
-    # 柱芯-右侧叠放：直接列排布
-    if best is None or time.time() < seed_deadline:
-        sf_direct = _pack_spine_fill(rects, W, L, gap)
-        if sf_direct is not None and sf_direct.placements:
-            consider(sf_direct)
-        sp_direct = _pack_spine_pairs(rects, W, L, gap)
-        if sp_direct is not None and sp_direct.placements:
-            consider(sp_direct)
-        sh_direct = _pack_spine_hybrid(rects, W, L, gap)
-        if sh_direct is not None and sh_direct.placements:
-            consider(sh_direct)
+    # 柱芯-右侧叠放：直接列排布（确定性构造，完整执行）
+    sf_direct = _pack_spine_fill(rects, W, L, gap)
+    if sf_direct is not None and sf_direct.placements:
+        consider(sf_direct)
+    sp_direct = _pack_spine_pairs(rects, W, L, gap)
+    if sp_direct is not None and sp_direct.placements:
+        consider(sp_direct)
+    sh_direct = _pack_spine_hybrid(rects, W, L, gap)
+    if sh_direct is not None and sh_direct.placements:
+        consider(sh_direct)
     # 柱芯-右侧叠放：精确匹配 filler 到 spine 右侧条带
     for sf_order in _spine_fill_orders(rects, W, L, gap):
         for sf_mode in ("bl", "bssf"):
-            if best is not None and time.time() >= seed_deadline:
-                break
             sf = _pack_once(W, L, gap, sf_order, sf_mode, rot_pref=False)
             if sf.placements and (best is None or sf.used_height < best.used_height):
                 consider(sf)
@@ -2317,11 +2329,11 @@ def _pack_single_roll(rects: List[_ItemRect], W: int, L: int, gap: int,
         if time.time() < seed_deadline:
             consider(_search_first_roll(rects, W, L, gap, 1, 4, 0.5,
                                         fill_only=True, deadline=lane_deadline))
-    # 把当前 best 解喂给 CP-SAT 做一次 5s 精修，作为额外候选。
+    # 把当前 best 解喂给 CP-SAT 做一次精修，作为额外候选。
     # CP-SAT 能跳出 MaxRects 贪心的局部最优（特别在穿插堆叠方面），
     # 但从零开始太慢；以 best 为 hint 热启动能在几秒内找到更紧凑的结构。
-    if best is not None and not best.unplaced and budget_sec > 3.0 and time.time() < seed_deadline:
-        cpsat_budget = min(5.0, max(0.5, budget_sec * 0.1), seed_deadline - time.time())
+    if best is not None and not best.unplaced and budget_sec > 3.0:
+        cpsat_budget = min(5.0, max(0.5, budget_sec * 0.1))
         cpsat_deadline = time.time() + cpsat_budget
         try:
             cpsat_better = _improve_cpsat(best, W, L, gap, budget_sec=cpsat_budget,
@@ -2353,11 +2365,13 @@ def _pack_single_roll(rects: List[_ItemRect], W: int, L: int, gap: int,
         if progress:
             progress("单卷试排：第 %d 组随机起点…" % (seed_off))
         # 交替试两种策略：_pack_roll 侧重结构质量，_search_first_roll 侧重装满。
+        # 每组跑完整（deadline=None）：预算只决定「跑多少组」而不是把某组截断到
+        # 一半，避免同预算下机器越快反而漏掉候选、结果变差。
         consider(_pack_roll(rects, W, L, gap, 1, seed_off, 0.5,
-                            deadline=seed_deadline))
+                            deadline=None))
         if all_fit and time.time() < seed_deadline:
             consider(_search_first_roll(rects, W, L, gap, 1, seed_off, 0.5,
-                                        fill_only=True, deadline=seed_deadline))
+                                        fill_only=True, deadline=None))
         seed_off += 1
 
     # 卷内拆解重排：张数已定，继续压低用布长度（与多卷模式同一收尾步骤，
@@ -3545,7 +3559,7 @@ def _improve_tail(roll: _PackResult, W: int, L: int, gap: int) -> _PackResult:
 def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
                  gap_cm: float,
                  progress: Optional[Callable[[str], None]] = None,
-                 budget_sec: float = 3.0,
+                 budget_sec: float = 10.0,
                  single_roll: bool = False) -> LayoutResult:
     t0 = time.time()
     deadline_time = t0 + budget_sec if budget_sec > 0 else None
@@ -3763,6 +3777,17 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
                              y + h + gap <= cm_to_units(q.y_cm) or
                              cm_to_units(q.y_cm) + cm_to_units(q.h_cm) + gap <= y)
                         for q in kept_placements)):
+                if __import__('os').environ.get("PACK_DEBUG"):
+                    bad = [q for q in kept_placements
+                           if not (x + w + gap <= cm_to_units(q.x_cm) or
+                                   cm_to_units(q.x_cm) + cm_to_units(q.w_cm) + gap <= x or
+                                   y + h + gap <= cm_to_units(q.y_cm) or
+                                   cm_to_units(q.y_cm) + cm_to_units(q.h_cm) + gap <= y)]
+                    for q in bad[:1]:
+                        print("[drop] %s pos=(%.2f,%.2f) wh=(%.2f,%.2f) | vs %s pos=(%.2f,%.2f) wh=(%.2f,%.2f) dx=%.2f dy=%.2f"
+                              % (p.item.index, p.x_cm, p.y_cm, p.w_cm, p.h_cm,
+                                 q.item.index, q.x_cm, q.y_cm, q.w_cm, q.h_cm,
+                                 (q.x_cm - (p.x_cm + p.w_cm)), (q.y_cm - (p.y_cm + p.h_cm))), flush=True)
                 invalid_names.append(p.item.filename)
                 continue
             kept_placements.append(p)
