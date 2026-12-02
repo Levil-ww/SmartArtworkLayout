@@ -1523,6 +1523,34 @@ def _pack_lanes_once(order: List[_ItemRect], W: int, L: int, gap: int,
         else:
             wide.append(ir)
 
+    # 窄组"提升"：有些图虽然宽度 ≤ max_lane 能塞进车道，但放到车道里会让
+    # 右侧大片空间浪费；如果它能放进整卷（w ≤ W）且右侧剩余空间足够容纳
+    # 最窄的窄图，把它提升为 wide band，用右侧条带回填小图更紧凑。
+    if narrow:
+        # 窄图最小宽度（任一朝向），用来判断 band 右侧够不够填
+        min_narrow_w = min(
+            min(_orientations(ir.w, ir.h), key=lambda o: o[0])[0]
+            for ir in narrow
+        ) if narrow else 0
+        promoted: List[_ItemRect] = []
+        kept: List[_ItemRect] = []
+        for ir in narrow:
+            # 该图作为 band 时的最佳宽度（旋转到更矮的朝向）
+            opts = [(w, h) for w, h, _ in _orientations(ir.w, ir.h)
+                    if w <= W and h <= L]
+            if not opts:
+                kept.append(ir)
+                continue
+            bw = min(opts, key=lambda o: o[1])[0]  # 取最矮朝向的宽度
+            strip_w = W - bw
+            # 条件：右侧够填最窄窄图 + gap，且 band 宽度超过卷宽一半
+            if strip_w >= min_narrow_w + gap and bw >= W // 2:
+                promoted.append(ir)
+            else:
+                kept.append(ir)
+        narrow = kept
+        wide.extend(promoted)
+
     # 宽幅整带：旋转到更矮的朝向
     bands = []
     for ir in wide:
