@@ -63,6 +63,13 @@ def search_until_stopped(scan, width, length, gap, single_roll, stop_event,
             break
         if single_roll:
             key = (-result.packed_area_cm2, -result.packed_count, result.total_used_length_cm)
+        elif result.page_mode:
+            from .pages import _page_quality_key
+            # With every item placed, tiny orientation/rounding differences in
+            # the summed area must not outweigh the quality of the pages.
+            area_key = -result.packed_area_cm2 if result.unplaced else 0.0
+            key = (len(result.unplaced), area_key,
+                   len(result.rolls), *_page_quality_key(result.rolls))
         else:
             key = (len(result.unplaced), -result.packed_area_cm2,
                    result.total_used_length_cm, len(result.rolls))

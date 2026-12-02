@@ -100,7 +100,9 @@ class LayoutWorker(QThread):
                 result = search_until_stopped(
                     self.scan, self.width_cm, self.length_cm, self.gap_cm,
                     False if self.page_mode else self.single_roll, self.stop_event,
-                    build=build_fixed_pages if self.page_mode else build_layout, on_progress=self.progress.emit, on_error=errors.append)
+                    build=build_fixed_pages if self.page_mode else build_layout,
+                    on_progress=self.progress.emit, on_error=errors.append,
+                    budgets=(45.0, 80.0, 15.0) if self.page_mode else (130.0, 15.0))
                 if errors:
                     result.warnings.append('后续搜索失败，已保留之前的最佳方案：' + errors[0])
             else:

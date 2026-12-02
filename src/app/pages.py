@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """一卷内不同长度页面的整卷候选搜索。"""
 import math
-from itertools import permutations
+from itertools import permutations, combinations
+import random
 import time
 
 from .models import LayoutResult, Placement, RollLayout, cm_to_units, units_to_cm
@@ -118,6 +119,356 @@ def paginate_layout(layout, lengths_cm):
     return replace(layout, rolls=pages, page_mode=True, suggestions=[])
 
 
+def _page_quality_key(pages):
+    """Penalize gaps on every used page; use material length as tiebreaker."""
+    penalty = sum((2.0 if i == 0 else 1.0) * max(0.0, 0.98 - r.utilization_used) ** 2
+                  for i, r in enumerate(pages))
+    return penalty, sum(r.used_length_cm for r in pages)
+
+
+def _could_fit_single_page(items, width_cm, page_cm, gap_cm):
+    """Necessary area bound including the space between rectangles."""
+    W, L, gap = map(cm_to_units, (width_cm, page_cm, gap_cm))
+    return sum((cm_to_units(i.actual_w_cm) + gap) *
+               (cm_to_units(i.actual_h_cm) + gap) for i in items) <= (W + gap) * (L + gap)
+
+
+def _global_packed_pages(packed, width_cm, page_cm, gap_cm):
+    """Split a complete continuous layout at clear horizontal bands."""
+    if not packed or packed.unplaced or not packed.placements:
+        return None
+    W, L, gap = map(cm_to_units, (width_cm, page_cm, gap_cm))
+    ordered = sorted(packed.placements, key=lambda p: (p.y, p.x))
+    bands = []
+    for p in ordered:
+        if p.x < 0 or p.y < 0 or p.x + p.w > W:
+            return None
+        if not bands or p.y >= bands[-1][1]:
+            bands.append([p.y, p.y + p.h, [p]])
+        else:
+            bands[-1][1] = max(bands[-1][1], p.y + p.h)
+            bands[-1][2].append(p)
+    for i, p in enumerate(ordered):
+        if any(not (p.x + p.w + gap <= q.x or q.x + q.w + gap <= p.x or
+                    p.y + p.h + gap <= q.y or q.y + q.h + gap <= p.y)
+               for q in ordered[i + 1:]):
+            return None
+    if any(end - start > L for start, end, _ in bands):
+        return None
+    best = None
+    rng = random.Random(20261201)
+    trials = 1 if len(bands) <= 1 else (48 if len(bands) <= 100 else 12)
+    for trial in range(trials):
+        ordered_bands = list(bands)
+        if trial:
+            rng.shuffle(ordered_bands)
+        if trial % 2 == 0:
+            ordered_bands.sort(key=lambda b: b[1] - b[0], reverse=True)
+        buckets = []
+        for start, end, members in ordered_bands:
+            height = end - start
+            target = next((b for b in buckets if b[0] + gap + height <= L), None)
+            if target is None:
+                target = [0, 0, []]
+                buckets.append(target)
+            offset = target[0] + (gap if target[2] else 0)
+            target[2].append((start, offset, members))
+            target[0] = offset + height
+            target[1] += sum(p.w * p.h for p in members)
+        buckets.sort(key=lambda b: b[0], reverse=True)
+        penalty = sum((2.0 if i == 0 else 1.0) *
+                      max(0.0, 0.98 - area / (W * height)) ** 2
+                      for i, (height, area, _) in enumerate(buckets))
+        key = (len(buckets), penalty, sum(b[0] for b in buckets))
+        if best is None or key < best[0]:
+            best = (key, buckets)
+    result = []
+    for i, (height, _, assigned) in enumerate(best[1], 1):
+        placements = [Placement(p.item, units_to_cm(p.x), units_to_cm(p.y - start + offset),
+                                units_to_cm(p.w), units_to_cm(p.h), p.rotated)
+                      for start, offset, members in assigned for p in members]
+        result.append(RollLayout(i, width_cm, page_cm, placements,
+                                 _free_regions_cm(placements, width_cm, page_cm), units_to_cm(height)))
+    return result
+
+
+def _stuff_tail_into_holes(pages, width_cm, page_cm, gap_cm):
+    """把尾页图稿直接塞进前页现有的纯空隙（零冲突），无需移动其他图稿。
+
+    前页贪心排满后会留下不少零散孔洞（图与图之间的狭长竖缝），这些孔洞的位置
+    不一定对齐任何图稿边缘，因此基于边缘推导候选位置的插入会漏掉它们。这里直接
+    用前页的自由矩形作为槽位，尾页图稿能整块放下就放进去，再重排剩余尾页。
+    """
+    if len(pages) < 2 or not pages[-1].placements:
+        return pages
+    from .packer import _pack_roll_fast, _free_regions_cm
+    W, L, gap = map(cm_to_units, (width_cm, page_cm, gap_cm))
+    result = list(pages)
+
+    def free_interior(placements):
+        used = max((p.bottom_cm for p in placements), default=0.0)
+        return [fr for fr in _free_regions_cm(placements, width_cm, page_cm)
+                if fr[1] + fr[3] <= used + 0.01]
+
+    for target_idx in range(len(result) - 1):
+        target = result[target_idx]
+        tail = result[-1]
+        tail_items = [p.item for p in tail.placements]
+        if not tail_items:
+            break
+        current = list(target.placements)
+        free = free_interior(current)
+        placed_new = []  # (item, x, y, w, h, rotated) in cm
+        remaining_items = list(tail_items)
+        # 面积降序：大孔先塞大图，避免小孔被大图占住
+        for item in sorted(tail_items, key=lambda i: -i.area_cm2):
+            if item not in remaining_items:
+                continue
+            iw, ih = item.actual_w_cm, item.actual_h_cm
+            fit = None
+            for fx, fy, fw, fh in sorted(free, key=lambda r: -(r[2] * r[3])):
+                for w, h, rot in ((iw, ih, False), (ih, iw, True)):
+                    if w <= 0 or h <= 0:
+                        continue
+                    # 四周内缩一个间距，保证与相邻图稿不打架
+                    if w > fw - 2 * gap_cm or h > fh - 2 * gap_cm:
+                        continue
+                    fit = (fx + gap_cm, fy + gap_cm, w, h, rot)
+                    break
+                if fit:
+                    break
+            if fit is None:
+                continue
+            x, y, w, h, rot = fit
+            current.append(Placement(item, x, y, w, h, rot))
+            placed_new.append((item, x, y, w, h, rot))
+            remaining_items.remove(item)
+            free = free_interior(current)
+        if not placed_new:
+            continue
+        new_target = RollLayout(
+            target.index, width_cm, page_cm, current,
+            _free_regions_cm(current, width_cm, page_cm),
+            max((p.bottom_cm for p in current), default=0.0))
+        # 重排尾页剩余图稿；放不完则保守放弃这次改动
+        if remaining_items:
+            rects = [_ItemRect(i, cm_to_units(i.actual_w_cm), cm_to_units(i.actual_h_cm))
+                     for i in remaining_items]
+            packed = _pack_roll_fast(rects, W, L, gap)
+            if packed.unplaced:
+                continue
+            tail_placements = [Placement(p.item, units_to_cm(p.x), units_to_cm(p.y),
+                                         units_to_cm(p.w), units_to_cm(p.h), p.rotated)
+                               for p in packed.placements]
+            new_tail = RollLayout(tail.index, width_cm, page_cm, tail_placements,
+                                  _free_regions_cm(tail_placements, width_cm, page_cm),
+                                  units_to_cm(packed.used_height))
+            trial = [new_target, new_tail]
+        else:
+            new_tail = None
+            trial = [new_target]
+        baseline = target.used_length_cm + tail.used_length_cm
+        new_total = new_target.used_length_cm + (new_tail.used_length_cm if new_tail else 0.0)
+        if (new_total < baseline - 0.001
+                and _page_quality_key(trial) <= _page_quality_key([target, tail])):
+            result[target_idx] = new_target
+            if new_tail is not None:
+                result[-1] = new_tail
+            else:
+                result.pop()
+            break
+    return result
+
+
+def _insert_tail_neighborhood(pages, width_cm, page_cm, gap_cm, budget_sec):
+    """Insert a tail piece by repacking only the pieces it would overlap."""
+    from .packer import _pack_roll_fast
+    try:
+        from ortools.sat.python import cp_model
+    except ImportError:
+        return pages
+    if len(pages) < 2 or budget_sec <= 0:
+        return pages
+    W, L, gap = map(cm_to_units, (width_cm, page_cm, gap_cm))
+    deadline = time.monotonic() + budget_sec
+    result = list(pages)
+    first, tail = result[-2:]
+    fixed_all = [(p, cm_to_units(p.x_cm), cm_to_units(p.y_cm),
+                  cm_to_units(p.w_cm), cm_to_units(p.h_cm)) for p in first.placements]
+    baseline = first.used_length_cm + tail.used_length_cm
+    best = None
+
+    def sample(values, limit):
+        values = sorted(set(values))
+        if len(values) <= limit:
+            return values
+        return [values[round(i * (len(values) - 1) / (limit - 1))] for i in range(limit)]
+
+    for incoming in sorted(tail.placements, key=lambda p: -max(p.w_cm, p.h_cm)):
+        iw, ih = cm_to_units(incoming.item.actual_w_cm), cm_to_units(incoming.item.actual_h_cm)
+        candidates = []
+        for w, h, rotated in ((iw, ih, False), (ih, iw, True)):
+            if w > W or h > L:
+                continue
+            xs = [0, W - w]
+            ys = [0, L - h]
+            for _, x, y, pw, ph in fixed_all:
+                xs.extend((x, x + pw + gap, x - w - gap, x + pw - w))
+                ys.extend((y, y + ph + gap, y - h - gap, y + ph - h))
+            xs = sample((x for x in xs if 0 <= x <= W - w), 32)
+            ys = sample((y for y in ys if 0 <= y <= L - h), 48)
+            for x in xs:
+                for y in ys:
+                    if time.monotonic() >= deadline:
+                        break
+                    conflicts = [p for p, px, py, pw, ph in fixed_all
+                                 if not (x + w + gap <= px or px + pw + gap <= x or
+                                         y + h + gap <= py or py + ph + gap <= y)]
+                    if len(conflicts) <= 12:
+                        candidates.append((len(conflicts), sum(p.area_cm2 for p in conflicts),
+                                           x, y, w, h, rotated, conflicts))
+        candidates.sort(key=lambda c: (c[0], c[1]))
+        for _, _, x, y, w, h, rotated, conflicts in candidates[:24]:
+            left = deadline - time.monotonic()
+            if left <= 0.05:
+                break
+            removed = {id(p.item) for p in conflicts}
+            model = cp_model.CpModel()
+            x_intervals, y_intervals = [], []
+            for p, px, py, pw, ph in fixed_all:
+                if id(p.item) not in removed:
+                    x_intervals.append(model.NewFixedSizeIntervalVar(px, pw + gap, 'fixed_x'))
+                    y_intervals.append(model.NewFixedSizeIntervalVar(py, ph + gap, 'fixed_y'))
+            x_intervals.append(model.NewFixedSizeIntervalVar(x, w + gap, 'insert_x'))
+            y_intervals.append(model.NewFixedSizeIntervalVar(y, h + gap, 'insert_y'))
+            choices = []
+            objective = []
+            for i, p in enumerate(conflicts):
+                rw, rh = cm_to_units(p.item.actual_w_cm), cm_to_units(p.item.actual_h_cm)
+                options = []
+                for j, (cw, ch, cr) in enumerate(((rw, rh, False), (rh, rw, True))):
+                    if cw > W or ch > L or (j and rw == rh):
+                        continue
+                    use = model.NewBoolVar('use_%d_%d' % (i, j))
+                    vx = model.NewIntVar(0, W - cw, 'x_%d_%d' % (i, j))
+                    vy = model.NewIntVar(0, L - ch, 'y_%d_%d' % (i, j))
+                    x_intervals.append(model.NewOptionalFixedSizeIntervalVar(vx, cw + gap, use, 'x'))
+                    y_intervals.append(model.NewOptionalFixedSizeIntervalVar(vy, ch + gap, use, 'y'))
+                    options.append(use)
+                    choices.append((p.item, vx, vy, cw, ch, cr, use))
+                    objective.append(cw * ch * use)
+                model.AddAtMostOne(options)
+            model.AddNoOverlap2D(x_intervals, y_intervals)
+            model.Maximize(sum(objective))
+            solver = cp_model.CpSolver()
+            solver.parameters.num_search_workers = 2
+            solver.parameters.max_time_in_seconds = min(1.0, left)
+            status = solver.Solve(model)
+            if status not in (cp_model.FEASIBLE, cp_model.OPTIMAL):
+                continue
+            first_placements = [p for p in first.placements if id(p.item) not in removed]
+            first_placements.append(Placement(incoming.item, units_to_cm(x), units_to_cm(y),
+                                              units_to_cm(w), units_to_cm(h), rotated))
+            kept = set()
+            for item, vx, vy, cw, ch, cr, use in choices:
+                if solver.Value(use):
+                    kept.add(id(item))
+                    first_placements.append(Placement(item, units_to_cm(solver.Value(vx)),
+                                                      units_to_cm(solver.Value(vy)),
+                                                      units_to_cm(cw), units_to_cm(ch), cr))
+            tail_items = [p.item for p in tail.placements if p is not incoming]
+            tail_items += [p.item for p in conflicts if id(p.item) not in kept]
+            if not tail_items:
+                continue
+            rects = [_ItemRect(i, cm_to_units(i.actual_w_cm), cm_to_units(i.actual_h_cm)) for i in tail_items]
+            packed_tail = _pack_roll_fast(rects, W, L, gap)
+            if packed_tail.unplaced:
+                continue
+            first_used = max(p.bottom_cm for p in first_placements)
+            p1 = RollLayout(first.index, width_cm, page_cm, first_placements,
+                            _free_regions_cm(first_placements, width_cm, page_cm), first_used)
+            tail_placements = [Placement(p.item, units_to_cm(p.x), units_to_cm(p.y),
+                                         units_to_cm(p.w), units_to_cm(p.h), p.rotated)
+                               for p in packed_tail.placements]
+            p2 = RollLayout(tail.index, width_cm, page_cm, tail_placements,
+                            _free_regions_cm(tail_placements, width_cm, page_cm),
+                            units_to_cm(packed_tail.used_height))
+            total = p1.used_length_cm + p2.used_length_cm
+            if (total < (best[0] if best else baseline) - 0.001
+                    and _page_quality_key([p1, p2]) <= _page_quality_key([first, tail])):
+                best = (total, p1, p2)
+        if time.monotonic() >= deadline:
+            break
+    if best:
+        result[-2:] = [best[1], best[2]]
+    return result
+
+
+def _optimize_page_exchanges(pages, width_cm, page_cm, gap_cm, budget_sec):
+    """Search adjacent pages together; keep only complete, shorter layouts."""
+    from .packer import _pack_roll_fast
+    if len(pages) < 2 or budget_sec <= 0:
+        return pages
+    deadline = time.monotonic() + budget_sec
+    W, L, gap = map(cm_to_units, (width_cm, page_cm, gap_cm))
+    result = list(pages)
+
+    def pack(items):
+        rects = [_ItemRect(i, cm_to_units(i.actual_w_cm), cm_to_units(i.actual_h_cm)) for i in items]
+        return _pack_roll_fast(rects, W, L, gap)
+
+    def convert(packed, index):
+        placements = [Placement(p.item, units_to_cm(p.x), units_to_cm(p.y),
+                                units_to_cm(p.w), units_to_cm(p.h), p.rotated)
+                      for p in packed.placements]
+        return RollLayout(index, width_cm, page_cm, placements,
+                          _free_regions_cm(placements, width_cm, page_cm),
+                          units_to_cm(packed.used_height))
+
+    for page_index in range(len(result) - 2, -1, -1):
+        if time.monotonic() >= deadline:
+            break
+        first, tail = result[page_index:page_index + 2]
+        a = [p.item for p in first.placements]
+        b = [p.item for p in tail.placements]
+        baseline = first.used_length_cm + tail.used_length_cm
+        best = None
+        # Start with the longest tail pieces, whose removal can shorten the tail.
+        for incoming in sorted(b, key=lambda i: max(i.actual_w_cm, i.actual_h_cm), reverse=True):
+            rest = [i for i in b if i is not incoming]
+            incoming_area = incoming.area_cm2
+            # Comparable-area exchanges are most likely to fit the earlier page.
+            groups = [(x,) for x in a]
+            groups += list(combinations(a, 2))
+            groups.sort(key=lambda g: abs(sum(x.area_cm2 for x in g) - incoming_area))
+            for group in groups:
+                if time.monotonic() >= deadline:
+                    break
+                next_tail = pack(rest + list(group))
+                if next_tail.unplaced:
+                    continue
+                # Even an optimally packed first page cannot beat the current best.
+                next_first = [x for x in a if all(x is not y for y in group)] + [incoming]
+                lower_bound = sum(x.area_cm2 for x in next_first) / width_cm
+                current_best = baseline if best is None else best[0]
+                if lower_bound + units_to_cm(next_tail.used_height) >= current_best - 0.001:
+                    continue
+                packed_first = pack(next_first)
+                if packed_first.unplaced:
+                    continue
+                total = units_to_cm(packed_first.used_height + next_tail.used_height)
+                if total < current_best - 0.001:
+                    trial_pages = [convert(packed_first, first.index), convert(next_tail, tail.index)]
+                    if _page_quality_key(trial_pages) <= _page_quality_key([first, tail]):
+                        best = (total, packed_first, next_tail)
+            if time.monotonic() >= deadline:
+                break
+        if best is not None:
+            result[page_index] = convert(best[1], first.index)
+            result[page_index + 1] = convert(best[2], tail.index)
+    return result
+
+
 def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec=3.0, single_roll=False):
     """逐页排满并继续处理剩余图稿，页长作为每页容量。"""
     from dataclasses import replace
@@ -132,14 +483,29 @@ def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec
     oversized_ids = {id(i) for i in oversized}
     pending = [i for i in pending if id(i) not in oversized_ids]
     estimated_pages = max(1, math.ceil(sum(i.area_cm2 for i in pending) / (width_cm * page_cm)))
-    per_page_budget = max(0.0, budget_sec) / estimated_pages
+    # Share a single budget across all pages, reserving time for global search.
+    page_pool = max(0.0, budget_sec) * 0.35
+    # 面积下界可能低估实际页数：留出一页的预算，避免尾页仅获得 0.001 秒。
+    per_page_budget = page_pool / (estimated_pages + 1)
+    allocated = 0.0
+    deadline = started + budget_sec if budget_sec > 0 else None
+
+    def remaining():
+        return max(0.0, deadline - time.monotonic()) if deadline is not None else 0.0
     pages = []
     trials = 0
     while pending:
         if progress:
             progress('正在排第 %d 页，剩余 %d 张' % (len(pages) + 1, len(pending)))
+        page_budget = 0.0
+        if deadline is not None:
+            # 再为可能继续出现的页面保留一半剩余时间，而非一次耗尽。
+            page_budget = max(0.001, min(per_page_budget,
+                                        max(0.0, page_pool - allocated) / 2,
+                                        remaining()))
+            allocated += page_budget
         current = build_layout(replace(scan, items=pending), width_cm, page_cm, gap_cm,
-                               budget_sec=per_page_budget, single_roll=True)
+                               budget_sec=page_budget, single_roll=True)
         if not current.rolls or not current.rolls[0].placements:
             break
         page = replace(current.rolls[0], index=len(pages) + 1)
@@ -163,9 +529,13 @@ def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec
         combined_items = [p.item for p in prev.placements] + [p.item for p in tail.placements]
         if len(combined_items) < 2:
             break
+        if not _could_fit_single_page(combined_items, width_cm, page_cm, gap_cm):
+            break
+        if deadline is not None and remaining() <= 0.05:
+            break
         combined_scan = replace(scan, items=combined_items)
         combined_layout = build_layout(combined_scan, width_cm, page_cm, gap_cm,
-                                       budget_sec=max(per_page_budget, 1.0),
+                                       budget_sec=min(per_page_budget, remaining()) if deadline else 0.0,
                                        single_roll=True)
         if combined_layout.rolls and combined_layout.rolls[0].placements:
             new_page = combined_layout.rolls[0]
@@ -173,10 +543,85 @@ def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec
                 pages[-2] = replace(new_page, index=prev.index)
                 pages.pop()
                 break
+    if len(pages) > 1 and not pending and budget_sec >= 15 and remaining() > 0.5:
+        if progress:
+            progress('正在尝试将尾页图稿插入前页并重排邻近图稿…')
+        pages = _insert_tail_neighborhood(pages, width_cm, page_cm, gap_cm,
+                                          min(6.0, budget_sec * 0.12, remaining() * 0.25))
+    if len(pages) > 1 and not pending and budget_sec >= 20 and remaining() > 0.05:
+        from .packer import _improve_cpsat_divide_from_rects, _pack_roll, _refine_adjacent_bands
+        if progress:
+            progress('正在整体组合图稿并比较分页方案…')
+        candidates = [i for i in scan.items if not i.excluded and id(i) not in oversized_ids]
+        rects = [_ItemRect(i, cm_to_units(i.actual_w_cm), cm_to_units(i.actual_h_cm))
+                 for i in candidates]
+        W, L, G = map(cm_to_units, (width_cm, page_cm * len(pages), gap_cm))
+        global_budget = min(60.0, budget_sec * 0.62, remaining() * 0.95)
+        global_started = time.monotonic()
+
+        best_refine = None
+
+        def consider_global(packed, label, can_refine=False):
+            nonlocal best_refine
+            nonlocal pages
+            global_pages = _global_packed_pages(packed, width_cm, page_cm, gap_cm)
+            if global_pages is not None and progress:
+                progress('%s：%s，总用布 %.0f mm' %
+                         (label, ' / '.join('%.1f%%' % (r.utilization_used * 100)
+                                            for r in global_pages),
+                          sum(r.used_length_cm for r in global_pages) * 10))
+            if (can_refine and global_pages is not None and len(global_pages) <= len(pages)
+                    and sorted(p.item.index for r in global_pages for p in r.placements)
+                    == sorted(i.index for i in candidates)):
+                candidate_key = (len(global_pages), *_page_quality_key(global_pages))
+                if best_refine is None or candidate_key < best_refine[0]:
+                    best_refine = (candidate_key, packed)
+            if (global_pages is not None and len(global_pages) <= len(pages)
+                    and sorted(p.item.index for r in global_pages for p in r.placements)
+                    == sorted(i.index for i in candidates)
+                    and sum(r.used_length_cm for r in global_pages) <
+                    sum(r.used_length_cm for r in pages) - 0.001
+                    and _page_quality_key(global_pages) <= _page_quality_key(pages)):
+                pages = global_pages
+
+        fast_budget = min(4.0, global_budget * 0.1)
+        consider_global(_pack_roll(rects, W, L, G, 1, 0, 1.0,
+                                   deadline=time.time() + fast_budget), '整体试排')
+        divide_budget = min(remaining(), max(0.0, global_budget - (time.monotonic() - global_started)))
+        if divide_budget > 0.05:
+            position = {id(p.item): (i, p.y_cm, p.x_cm)
+                        for i, page in enumerate(pages) for p in page.placements}
+            layout_order = sorted(rects, key=lambda r: position.get(id(r.item), (len(pages), 0, 0)))
+            alternatives = [layout_order, rects] if divide_budget >= 18.0 else [layout_order]
+            divide_deadline = time.monotonic() + divide_budget
+            refine_reserve = min(20.0, divide_budget * 0.35) if divide_budget >= 12 else 0.0
+            generation_deadline = divide_deadline - refine_reserve
+            for i, alternative in enumerate(alternatives):
+                slice_budget = min(remaining(), max(0.0, generation_deadline - time.monotonic()))
+                slice_budget /= len(alternatives) - i
+                if slice_budget <= 0.05:
+                    break
+                consider_global(_improve_cpsat_divide_from_rects(alternative, W, L, G, slice_budget),
+                                '分组试排 %d' % (i + 1), can_refine=True)
+            refine_budget = min(remaining(), max(0.0, divide_deadline - time.monotonic()))
+            if best_refine is not None and refine_budget > 0.2:
+                consider_global(_refine_adjacent_bands(best_refine[1], W, L, G, refine_budget),
+                                '跨组压实')
+    if len(pages) > 1 and not pending and budget_sec > 0 and remaining() > 0.05:
+        if progress:
+            progress('正在比较跨页换图方案…')
+        pages = _optimize_page_exchanges(pages, width_cm, page_cm, gap_cm,
+                                         min(15.0, budget_sec * 0.2, remaining()))
+    if len(pages) > 1 and not pending and budget_sec >= 10:
+        # 最终收尾：把尾页图稿塞进前页已有的纯空隙（零冲突），放在所有候选
+        # 生成之后，避免提前改页面数而屏蔽全局/跨页候选。
+        pages = _stuff_tail_into_holes(pages, width_cm, page_cm, gap_cm)
     if pages:
         pages[-1] = replace(pages[-1], max_length_cm=pages[-1].used_length_cm)
     unplaced = [i for i in scan.items if not i.excluded and (id(i) in oversized_ids or i in pending)]
-    warnings = ['图稿超出页面尺寸，无法排入：%s' % i.filename for i in oversized]
+    warnings = ['图稿超出页面尺寸，无法排入：%s（%.0f×%.0f mm，卷宽 %.0f mm、页长 %.0f mm）'
+                % (i.filename, i.actual_w_cm * 10, i.actual_h_cm * 10,
+                   width_cm * 10, page_cm * 10) for i in oversized]
     warnings += ['未能排入任何页面：%s' % i.filename for i in pending]
     return LayoutResult(folder=scan.folder, items=scan.items, rolls=pages, unplaced=unplaced,
                         excluded=excluded, suggestions=[], expected_count=scan.expected_count,
