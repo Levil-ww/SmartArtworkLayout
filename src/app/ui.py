@@ -1761,7 +1761,9 @@ class MainWindow(QMainWindow):
                          % mm(plan.min_artwork_side_cm))
         if plan.specs:
             lines.append("")
-            lines.append("建议补图尺寸（只填卷内空档、不增加用布；可旋转 90°）：")
+            lines.append("达到 95% 的示例组合（实际尺寸，可旋转；不是宽度上限）：")
+            lines.append("已计入 %.1f mm 图间距；较短的图可能更宽，其他可补尺寸见排版结果。"
+                         % (layout.gap_cm * 10.0))
             for spec in plan.specs[:6]:
                 lines.append("　· " + spec.text)
             if len(plan.specs) > 6:
