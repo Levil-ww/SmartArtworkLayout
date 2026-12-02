@@ -74,12 +74,22 @@ class _ImageCache:
 
 
 def _placement_px(p: Placement, Wpx: int) -> Tuple[int, int, int, int]:
+    """placement 坐标转画布像素。
+
+    宽/高像素数必须直接 round(p.w_cm/h_cm * PX_PER_CM)，不能通过
+    round((x_cm + w_cm) * PX) - round(x_cm * PX) 两段相减得到——后者
+    两次 round 的累积误差可让 tw/th 各自多 1-2 像素，造成非等比变形。
+    例如 p.w_cm=51.00 时：round(143.77*PX) - round(92.77*PX) = 3011，
+    但 round(51.00*PX) = 3012，差 1 像素就足以导致变形。
+    """
     x0 = int(round(p.x_cm * PX_PER_CM))
-    x1 = int(round((p.x_cm + p.w_cm) * PX_PER_CM))
     y0 = int(round(p.y_cm * PX_PER_CM))
-    y1 = int(round((p.y_cm + p.h_cm) * PX_PER_CM))
-    x0 = max(0, min(Wpx, x0))
-    x1 = max(x0, min(Wpx, x1))
+    tw = int(round(p.w_cm * PX_PER_CM))
+    th = int(round(p.h_cm * PX_PER_CM))
+    x0 = max(0, min(Wpx - tw, x0))
+    y0 = max(0, y0)
+    x1 = x0 + tw
+    y1 = y0 + th
     return x0, y0, x1, y1
 
 
