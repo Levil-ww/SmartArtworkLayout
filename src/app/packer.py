@@ -76,6 +76,26 @@ class _PackResult:
         return sum(p.w * p.h for p in self.placements)
 
 
+def _layout_is_valid(roll: Optional["_PackResult"], W: int, L: int, gap: int) -> bool:
+    """图稿在卷面内、互不重叠且满足间距。
+
+    优化阶段偶尔会产生看似更短、实际图稿重叠的布局；若把它选为最优，
+    出卷守卫只能整张剔除，造成「排了 32 张却只剩 29 张」。所有候选在入选
+    前都必须先通过本检查。
+    """
+    if roll is None:
+        return False
+    ps = roll.placements
+    for i, p in enumerate(ps):
+        if p.x < 0 or p.y < 0 or p.x + p.w > W or p.y + p.h > L:
+            return False
+        for q in ps[i + 1:]:
+            if not (p.x + p.w + gap <= q.x or q.x + q.w + gap <= p.x or
+                    p.y + p.h + gap <= q.y or q.y + q.h + gap <= p.y):
+                return False
+    return True
+
+
 def _zone_for(w: int, h: int, W: int, L: int, gap: int) -> Tuple[int, int, float, float]:
     """返回占位区宽高与真实图相对占位区的偏移。"""
     if w + gap <= W:
@@ -218,16 +238,23 @@ def _pack_once(W: int, L: int, gap: int,
                             continue
                         for fy, fh in free_intervals:
                             if h <= fh:
-                                overlap = False
-                                for q in in_strip:
-                                    if not (fy + h + gap <= q.y or q.y + q.h + gap <= fy):
-                                        overlap = True
-                                        break
-                                if not overlap:
-                                    placed.append(_Packed(ir.item, sx, fy, w, h, rot))
-                                    zw, zh, xoff, yoff = _zone_for(w, h, W, L, gap)
-                                    free = _split_free(free, (sx - xoff, fy - yoff, zw, zh))
-                                    return True
+                                zw, zh, xoff, yoff = _zone_for(w, h, W, L, gap)
+                                zx, zy = sx - xoff, fy - yoff
+                                # 占位区必须仍落在空闲矩形内（按占位区口径比较），
+                                # 否则说明这块位置已被别的图占走，不能重复落子。
+                                if not any(fx <= zx and fy0 <= zy and
+                                           zx + zw <= fx + fw and zy + zh <= fy0 + fh
+                                           for fx, fy0, fw, fh in free):
+                                    continue
+                                # 与「所有」已放图检查间距：只查条带内会漏掉跨越条带
+                                # 上下边界的图，正是图稿重叠、最后被出卷守卫剔除的来源。
+                                if any(not (sx + w + gap <= q.x or q.x + q.w + gap <= sx or
+                                            fy + h + gap <= q.y or q.y + q.h + gap <= fy)
+                                       for q in placed):
+                                    continue
+                                placed.append(_Packed(ir.item, sx, fy, w, h, rot))
+                                free = _split_free(free, (zx, zy, zw, zh))
+                                return True
 
         best = None
         best_score = None
@@ -633,6 +660,21 @@ def _pack_spine_fill(rects: List[_ItemRect], W: int, L: int,
                        unplaced, used)
 
 
+def _expand_spine_block(children, block_w: int, block_h: int,
+                        x: int, y: int, rotated: bool) -> List[_Packed]:
+    """Expand a block, applying the same 90-degree rotation as the exporter."""
+    if rotated and any(child_rot for _, _, _, _, _, child_rot in children):
+        raise ValueError("不能对已旋转图稿的组合块再次旋转")
+    result = []
+    for rect, bx, by, w, h, child_rot in children:
+        if rotated:
+            result.append(_Packed(rect.item, x + by, y + block_w - bx - w,
+                                  h, w, True))
+        else:
+            result.append(_Packed(rect.item, x + bx, y + by, w, h, child_rot))
+    return result
+
+
 def _pack_spine_hybrid(rects: List[_ItemRect], W: int, L: int,
                        gap: int) -> Optional[_PackResult]:
     """混合策略：长条配对作为虚拟块参与 MaxRects，其余图自由穿插。
@@ -706,7 +748,7 @@ def _pack_spine_hybrid(rects: List[_ItemRect], W: int, L: int,
         ]
 
         # 右侧条带预填小图
-        strip_w = W - block_w
+        strip_w = W - block_w - gap
         if strip_w > 500:  # 条带宽 > 5cm 才填
             strip_x = block_w + gap
             strip_remaining = block_h
@@ -733,6 +775,8 @@ def _pack_spine_hybrid(rects: List[_ItemRect], W: int, L: int,
                 items_in_block.append((r, strip_x, fy, w, h, r.w != w))
                 fy += h + gap
                 block_spine_ids.add(id(r))
+            if fillers:
+                block_w = max(block_w, strip_x + max(w for _, w, _ in fillers))
 
         virtual_blocks.append((block_w, block_h, items_in_block))
 
@@ -787,7 +831,10 @@ def _pack_spine_hybrid(rects: List[_ItemRect], W: int, L: int,
             # 找最佳落点
             best = None
             best_score = None
-            for w, h in ((bw, bh), (bh, bw)):
+            orientations = [(bw, bh, False)]
+            if not any(child_rot for _, _, _, _, _, child_rot in vi.items):
+                orientations.append((bh, bw, True))
+            for w, h, block_rotated in orientations:
                 if w > W or h > L:
                     continue
                 zw, zh, xoff, yoff = _zone_for(w, h, W, L, gap)
@@ -799,17 +846,17 @@ def _pack_spine_hybrid(rects: List[_ItemRect], W: int, L: int,
                     score = (fy, fx, min(dw, dh), max(dw, dh))
                     if best_score is None or score < best_score:
                         best_score = score
-                        best = (fx, fy, w, h, zw, zh, xoff, yoff)
+                        best = (fx, fy, w, h, zw, zh, xoff, yoff, block_rotated)
             if best is None:
                 # 块放不下，展开为单张
                 for r, _, _, _, _, _ in vi.items:
                     ok, placed, free = _insert_into(placed, free, r, W, L, gap, "bl")
                 continue
-            fx, fy, w, h, zw, zh, xoff, yoff = best
+            fx, fy, w, h, zw, zh, xoff, yoff, block_rotated = best
             # 展开块内图
-            for r, bx, by, bww, bhh, rot in vi.items:
-                placed.append(_Packed(r.item, int(round(fx + xoff + bx)),
-                                      int(round(fy + yoff + by)), bww, bhh, rot))
+            placed.extend(_expand_spine_block(vi.items, bw, bh,
+                                              int(round(fx + xoff)),
+                                              int(round(fy + yoff)), block_rotated))
             free = _split_free(free, (fx, fy, zw, zh))
         else:
             # 普通图
@@ -818,8 +865,9 @@ def _pack_spine_hybrid(rects: List[_ItemRect], W: int, L: int,
     used = max((p.y + p.h for p in placed), default=0)
     if not placed:
         return None
-    return _PackResult(placed, _free_from_placed(placed, W, L, gap),
-                       list(rects), used)  # unplaced 简化处理
+    placed_ids = {id(p.item) for p in placed}
+    unplaced = [r for r in rects if id(r.item) not in placed_ids]
+    return _PackResult(placed, _free_from_placed(placed, W, L, gap), unplaced, used)
 
 
 def _improve_spine_backfill(roll: _PackResult, W: int, L: int,
@@ -2256,18 +2304,16 @@ def _pack_single_roll(rects: List[_ItemRect], W: int, L: int, gap: int,
         nonlocal best, best_key
         if res is None or not res.placements:
             return
+        if not _layout_is_valid(res, W, L, gap):
+            return
         cands.append(res)
-        if __import__('os').environ.get("PACK_DEBUG"):
-            print("[consider] n=%d area=%.0f used=%.1f" % (
-                len(res.placements), res.packed_area, units_to_cm(res.used_height)),
-                flush=True)
         key = (-res.packed_area, -len(res.placements), res.used_height)
         if best_key is None or key < best_key:
             best_key = key
             best = res
 
     # 多卷搜索的首卷 + 结构各试一次（车道装满优先；全装下时车道口径相同，不必重复）
-    lane_deadline = seed_deadline
+    lane_deadline = seed_deadline if budget_sec > 0 else None
     consider(seed_roll)
     consider(_pack_roll_lanes(rects, W, L, gap, 1, prefer_count=True,
                               deadline=lane_deadline))
@@ -2384,7 +2430,8 @@ def _pack_single_roll(rects: List[_ItemRect], W: int, L: int, gap: int,
         rect_by_id = {id(r.item): r for r in rects}
         before = best.used_height
         better = _lns_best_roll(core, rect_by_id, W, L, gap, deadline)
-        if better is not None and (-better.packed_area, -len(better.placements), better.used_height) < \
+        if better is not None and _layout_is_valid(better, W, L, gap) and \
+                (-better.packed_area, -len(better.placements), better.used_height) < \
                 (-best.packed_area, -len(best.placements), best.used_height):
             if progress and better.used_height < before:
                 progress("单卷卷内优化：用布 %.2f m → %.2f m"
