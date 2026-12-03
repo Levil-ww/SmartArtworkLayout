@@ -3699,13 +3699,15 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
             seed_budget = (_left() * 0.68) if budget_sec > 0 else 0.0
             packed = _pack_single_roll(rects, W, L, gap, seed_budget, progress)
         # 可选候选：CP-SAT 切割树（分层带 + 带内精确列分配），与现有结果两者取优。
-        # 默认关闭（ENABLE_CPSAT_CUTTING）。只在剩余预算充足（>25s）时启用，
-        # 并从剩余预算中切出一段（至少给分治 CP-SAT 留 15s），
-        # 保证不挤占主流程预算、不会让其他批次变差。
-        if packed.placements and ENABLE_CPSAT_CUTTING and _left() > 25.0:
+        # 默认关闭（ENABLE_CPSAT_CUTTING）。
+        # 关键：只在「预算非常充足」时（剩余 >40s）才启用，并且最多切走 10s、
+        # 至少给后面的分治 CP-SAT 留 30s。避免候选没增益时反而挤占主流程预算
+        # 导致最终结果变差（实测 66 张双面格会回退 7cm）。
+        if packed.placements and ENABLE_CPSAT_CUTTING and _left() > 40.0:
             try:
                 from .cpsat_cutting import pack_cutting_tree
-                cut_budget = min(15.0, max(5.0, _left() - 15.0))
+                # 候选最多用 10s，给分治 CP-SAT 留至少 30s 起步
+                cut_budget = min(10.0, max(3.0, _left() - 30.0))
                 cand = pack_cutting_tree(rects, W, L, gap, budget_sec=cut_budget)
                 if cand is not None and cand.placements and \
                         _layout_is_valid(cand, W, L, gap):
