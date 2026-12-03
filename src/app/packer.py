@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import math
+import os
 import random
 import threading
 import time
@@ -41,6 +42,10 @@ _tls = threading.local()
 
 # 车道策略的「长条 + 小方形」填缝开关（性能实验可关闭对比）
 _LANE_FILL = True
+
+# 可选候选开关：CP-SAT 切割树（两者取优）。默认关闭，验证时可用环境变量开启：
+#   set AUTOLAYOUT_CPSAT_CUTTING=1
+ENABLE_CPSAT_CUTTING = os.environ.get("AUTOLAYOUT_CPSAT_CUTTING", "").strip() == "1"
 
 
 def _bump_trials(n: int = 1) -> None:
@@ -1231,16 +1236,18 @@ def _compact(placements: List[_Packed], W: int, L: int, gap: int,
 
 def _lane_splits(rects: List[_ItemRect], W: int, gap: int,
                  limit: int = 60) -> List[Tuple[int, ...]]:
-    """生成候选车道宽度组合（1~6 列，宽度取自图稿实际尺寸）。
+    """生成候选车道宽度组合（1~6 列，宽度取自图稿短边实际尺寸）。
 
-    印花图里常见「长条图」：长度远超卷宽、宽度只有 30~45cm，一条卷宽可并排
-    4~5 列，因此必须枚举多列组合，不能只试 1~3 列。
+    车道的语义是「窄长条竖堆」：车道宽度 = 图稿短边，图稿短边朝宽、长边竖直
+    堆列。因此候选宽度只取各图稿的短边尺寸，**绝不混入长边**——长边尺寸若出现
+    在 dims 里会稀释真正有用的短边候选名额。印花图里短边常见 40~60cm，
+    一条 144cm 卷宽可并排 2~3 列（59+51+gap=113、46+41+gap=90 等），
+    必须枚举多列组合。
     """
     from collections import Counter
     cnt: Counter = Counter()
     for r in rects:
-        cnt[min(r.w, r.h)] += 1
-        cnt[max(r.w, r.h)] += 1
+        cnt[min(r.w, r.h)] += 1  # 车道宽度 = 图稿短边，只统计短边
     dims = sorted({d for d in cnt if 0 < d <= W}, key=lambda d: (-cnt[d], -d))[:16]
     dims.sort()
     if not dims:
@@ -1515,23 +1522,24 @@ def _pack_lanes_once(order: List[_ItemRect], W: int, L: int, gap: int,
         return None
     max_lane = max(lanes)
 
+    # 车道语义：窄图 = 短边 ≤ max_lane（短边能塞进最宽的车道），强制短边朝宽
+    # 竖堆；wide = 短边 > max_lane（短边比所有车道都宽，只能当整带横铺）。
+    # 这里用显式 min(ir.w, ir.h) 而非 _orientations 里的任一朝向，避免语义歧义。
     narrow: List[_ItemRect] = []
     wide: List[_ItemRect] = []
     for ir in order:
-        if any(w <= max_lane for w, _, _ in _orientations(ir.w, ir.h)):
+        short = min(ir.w, ir.h)
+        if short <= max_lane:
             narrow.append(ir)
         else:
             wide.append(ir)
 
-    # 窄组"提升"：有些图虽然宽度 ≤ max_lane 能塞进车道，但放到车道里会让
-    # 右侧大片空间浪费；如果它能放进整卷（w ≤ W）且右侧剩余空间足够容纳
-    # 最窄的窄图，把它提升为 wide band，用右侧条带回填小图更紧凑。
+    # 窄组"提升"：有些图虽然短边 ≤ max_lane 理论能塞进车道，但放到车道里
+    # 会让右侧大片空间浪费；如果它能放进整卷且右侧剩余空间足够容纳最窄的
+    # 窄图，把它提升为 wide band，用右侧条带回填小图更紧凑。
     if narrow:
-        # 窄图最小宽度（任一朝向），用来判断 band 右侧够不够填
-        min_narrow_w = min(
-            min(_orientations(ir.w, ir.h), key=lambda o: o[0])[0]
-            for ir in narrow
-        ) if narrow else 0
+        # 窄图最小短边，用来判断 band 右侧够不够填
+        min_narrow_w = min(min(ir.w, ir.h) for ir in narrow) if narrow else 0
         promoted: List[_ItemRect] = []
         kept: List[_ItemRect] = []
         for ir in narrow:
@@ -1582,27 +1590,31 @@ def _pack_lanes_once(order: List[_ItemRect], W: int, L: int, gap: int,
     loads = [0] * len(lanes)
     unplaced: List[_ItemRect] = []
     for ir in pool:
+        # 强制短边朝宽、长边竖堆：车道里图稿只有一个合法朝向
+        short = min(ir.w, ir.h)
+        long = max(ir.w, ir.h)
+        rot = (ir.w != short)  # 原始宽是短边就不旋转，原始宽是长边则需旋转
         best = None
         for li, lw in enumerate(lanes):
-            for w, h, rot in _orientations(ir.w, ir.h):
-                if w > lw:
-                    continue
-                y = loads[li]
-                if y + h > L:
-                    continue
-                others = loads[:li] + loads[li + 1:]
-                other = max(others) if others else 0
-                # 先压低整卷最长列，其次优先放进宽度刚好吻合的车道（减少横向白边）
-                score = (max(y + h, other), lw - w, y + h, y)
-                if best is None or score < best[0]:
-                    best = (score, li, w, h, rot)
+            # 短边 > 车道宽度 → 此车道放不下该图（禁止长边横进窄车道）
+            if short > lw:
+                continue
+            y = loads[li]
+            if y + long > L:
+                continue
+            others = loads[:li] + loads[li + 1:]
+            other = max(others) if others else 0
+            # 先压低整卷最长列，其次优先放进宽度刚好吻合的车道（减少横向白边）
+            score = (max(y + long, other), lw - short, y + long, y)
+            if best is None or score < best[0]:
+                best = (score, li)
         if best is None:
             unplaced.append(ir)
             continue
-        _, li, w, h, rot = best
+        _, li = best
         y = loads[li]
-        placed.append(_Packed(ir.item, lane_x[li], y, w, h, rot))
-        loads[li] = y + h + gap
+        placed.append(_Packed(ir.item, lane_x[li], y, short, long, rot))
+        loads[li] = y + long + gap
 
     top = max(loads) if loads else 0
     for ir, w, h, rot, fill in bands:
@@ -3686,6 +3698,29 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
             # （只接受更短的布局），否则起排阶段会用光预算、压实阶段没有时间。
             seed_budget = (_left() * 0.68) if budget_sec > 0 else 0.0
             packed = _pack_single_roll(rects, W, L, gap, seed_budget, progress)
+        # 可选候选：CP-SAT 切割树（分层带 + 带内精确列分配），与现有结果两者取优。
+        # 默认关闭（ENABLE_CPSAT_CUTTING）。只在剩余预算充足（>25s）时启用，
+        # 并从剩余预算中切出一段（至少给分治 CP-SAT 留 15s），
+        # 保证不挤占主流程预算、不会让其他批次变差。
+        if packed.placements and ENABLE_CPSAT_CUTTING and _left() > 25.0:
+            try:
+                from .cpsat_cutting import pack_cutting_tree
+                cut_budget = min(15.0, max(5.0, _left() - 15.0))
+                cand = pack_cutting_tree(rects, W, L, gap, budget_sec=cut_budget)
+                if cand is not None and cand.placements and \
+                        _layout_is_valid(cand, W, L, gap):
+                    key_cur = (-packed.packed_area, -len(packed.placements),
+                               packed.used_height)
+                    key_new = (-cand.packed_area, -len(cand.placements),
+                               cand.used_height)
+                    if key_new < key_cur:
+                        if progress:
+                            progress("CP-SAT 切割树候选: %.2f cm → %.2f cm" %
+                                     (units_to_cm(packed.used_height),
+                                      units_to_cm(cand.used_height)))
+                        packed = cand
+            except Exception:
+                pass  # CP-SAT 切割树异常不影响主流程
         # 分治 CP-SAT 起点：用原始 rects 从零构造（不受贪心旋转影响），
         # 按长边降序 + 面积平衡拆成 6 组，每组 CP-SAT 求最优后纵向堆叠。
         # 必须在第一次 _pack_single_roll 之后立刻调用（不要放在里面），
