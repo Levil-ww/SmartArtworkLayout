@@ -1190,7 +1190,7 @@ class MainWindow(QMainWindow):
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
         splitter.setStretchFactor(2, 0)
-        splitter.setSizes([600, 800, 500])
+        splitter.setSizes([600, 900, 350])
         root.addWidget(splitter, 1)
 
         # 底部
