@@ -66,3 +66,9 @@
 - 根因：`exporter._placement_px` 计算画布像素坐标时用两段式 round：`tw = round((x_cm + w_cm) * PX) - round(x_cm * PX)`、`th = round((y_cm + h_cm) * PX) - round(y_cm * PX)`。每次 round 有 ±0.5 像素误差，两次相减可累积出 ±1.5 像素差——对于 51cm 宽的图（tw≈3012），`round(143.77*PX) - round(92.77*PX) = 3011` 而直接 `round(51.00*PX) = 3012`，差 1 像素就足以打破 tw/th = sw/sh 的等比关系，`_render_band` 里 `resize((tw, th), LANCZOS)` 于是做了非等比缩放。
 - 修复（`src/app/exporter.py`）：`_placement_px` 改为直接 round 宽度/高度：`tw = round(p.w_cm * PX)`、`th = round(p.h_cm * PX)`，然后 `x1 = x0 + tw`、`y1 = y0 + th`。这样 tw/th 与 packer 内部 `cm_to_units` 的 round 结果完全一致，不再有两段 round 的累积误差。
 - 验证：精确检查 `tw/sw vs th/sh` 的相对差从 10/29 张非等比（最大 0.041%）降为 **0/29 张**；`main.py --selftest` 与 `work/test_packer.py` 通过。
+
+## 2026-12-03 车道候选与可选切割树
+
+- 车道候选宽度采用图稿短边，车道内按短边朝宽的方向排列。
+- 增加默认关闭的 CP-SAT 切割树候选，可通过环境变量 `AUTOLAYOUT_CPSAT_CUTTING=1` 启用；完整求解效果尚待验证。
+- 调整界面三栏初始宽度。未重新打包。
