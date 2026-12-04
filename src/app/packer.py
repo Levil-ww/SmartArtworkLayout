@@ -46,6 +46,9 @@ _LANE_FILL = True
 # 可选候选开关：CP-SAT 切割树（两者取优）。默认关闭，验证时可用环境变量开启：
 #   set AUTOLAYOUT_CPSAT_CUTTING=1
 ENABLE_CPSAT_CUTTING = os.environ.get("AUTOLAYOUT_CPSAT_CUTTING", "").strip() == "1"
+# 切割树候选的独立预算（秒）：在单卷主流程全部阶段结束后额外运行，
+# 不挤占主流程预算，因此开启不会让原有结果变差。
+_CPSAT_CUTTING_BUDGET = 10.0
 
 
 def _bump_trials(n: int = 1) -> None:
@@ -3637,7 +3640,18 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
                  gap_cm: float,
                  progress: Optional[Callable[[str], None]] = None,
                  budget_sec: float = 10.0,
-                 single_roll: bool = False) -> LayoutResult:
+                 single_roll: bool = False,
+                 cpsat_cutting: Optional[bool] = None,
+                 cpsat_budget: float = _CPSAT_CUTTING_BUDGET) -> LayoutResult:
+    """排版入口。
+
+    cpsat_cutting：是否尝试 CP-SAT 切割树候选。None 时回落到环境变量开关
+    AUTOLAYOUT_CPSAT_CUTTING（默认关闭）。候选在主流程全部阶段结束后以独立
+    预算运行，只在结果更优时替换，因此开启不会比关闭更差。
+    cpsat_budget：单次候选的独立预算（秒），多页模式由调用方按整轮池分配。
+    """
+    cpsat_enabled = (ENABLE_CPSAT_CUTTING if cpsat_cutting is None
+                     else bool(cpsat_cutting))
     t0 = time.time()
     deadline_time = t0 + budget_sec if budget_sec > 0 else None
 
@@ -3650,7 +3664,8 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
     baseline_result = None
     if single_roll and budget_sec > 5.0:
         baseline_result = build_layout(scan, roll_width_cm, roll_length_cm, gap_cm,
-                                       progress=progress, budget_sec=5.0, single_roll=True)
+                                       progress=progress, budget_sec=5.0, single_roll=True,
+                                       cpsat_cutting=False)
     _tls.trials = 0
     W = cm_to_units(roll_width_cm)
     L = cm_to_units(roll_length_cm)
@@ -3698,31 +3713,6 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
             # （只接受更短的布局），否则起排阶段会用光预算、压实阶段没有时间。
             seed_budget = (_left() * 0.68) if budget_sec > 0 else 0.0
             packed = _pack_single_roll(rects, W, L, gap, seed_budget, progress)
-        # 可选候选：CP-SAT 切割树（分层带 + 带内精确列分配），与现有结果两者取优。
-        # 默认关闭（ENABLE_CPSAT_CUTTING）。
-        # 关键：只在「预算非常充足」时（剩余 >40s）才启用，并且最多切走 10s、
-        # 至少给后面的分治 CP-SAT 留 30s。避免候选没增益时反而挤占主流程预算
-        # 导致最终结果变差（实测 66 张双面格会回退 7cm）。
-        if packed.placements and ENABLE_CPSAT_CUTTING and _left() > 40.0:
-            try:
-                from .cpsat_cutting import pack_cutting_tree
-                # 候选最多用 10s，给分治 CP-SAT 留至少 30s 起步
-                cut_budget = min(10.0, max(3.0, _left() - 30.0))
-                cand = pack_cutting_tree(rects, W, L, gap, budget_sec=cut_budget)
-                if cand is not None and cand.placements and \
-                        _layout_is_valid(cand, W, L, gap):
-                    key_cur = (-packed.packed_area, -len(packed.placements),
-                               packed.used_height)
-                    key_new = (-cand.packed_area, -len(cand.placements),
-                               cand.used_height)
-                    if key_new < key_cur:
-                        if progress:
-                            progress("CP-SAT 切割树候选: %.2f cm → %.2f cm" %
-                                     (units_to_cm(packed.used_height),
-                                      units_to_cm(cand.used_height)))
-                        packed = cand
-            except Exception:
-                pass  # CP-SAT 切割树异常不影响主流程
         # 分治 CP-SAT 起点：用原始 rects 从零构造（不受贪心旋转影响），
         # 按长边降序 + 面积平衡拆成 6 组，每组 CP-SAT 求最优后纵向堆叠。
         # 必须在第一次 _pack_single_roll 之后立刻调用（不要放在里面），
@@ -3752,6 +3742,45 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
             if (-base_packed.packed_area, -len(base_packed.placements), base_packed.used_height) < \
                     (-packed.packed_area, -len(packed.placements), packed.used_height):
                 packed = base_packed
+        # 可选候选：CP-SAT 切割树（分层带 + 带内精确列分配）。
+        # 独立预算：在主流程全部阶段跑完后才执行，额外最多占用
+        # cpsat_budget 秒，不占用、也不改变主流程任何阶段的预算分配，
+        # 因此关闭时的结果与原来完全一致。候选只在比较键更优时替换，
+        # 所以开启后的结果绝不会比关闭更差（最差等于关闭）。
+        # 多页模式下每页 packed.unplaced 非空（溢出到下一页），此时只对
+        # 「本页已放置的图稿」跑候选，并保留原溢出列表不变。
+        if (cpsat_enabled and packed.placements and not uniform_fast
+                and cpsat_budget > 0):
+            try:
+                from .cpsat_cutting import pack_cutting_tree
+                if packed.unplaced:
+                    placed_idx = {p.item.index for p in packed.placements}
+                    sub_rects = [r for r in rects
+                                 if r.item.index in placed_idx]
+                else:
+                    sub_rects = rects
+                cand = pack_cutting_tree(sub_rects, W, L, gap,
+                                         budget_sec=cpsat_budget)
+                if (cand is not None and cand.placements
+                        and len(cand.placements) == len(sub_rects)
+                        and _layout_is_valid(cand, W, L, gap)):
+                    key_cur = (-packed.packed_area, -len(packed.placements),
+                               packed.used_height)
+                    key_new = (-cand.packed_area, -len(cand.placements),
+                               cand.used_height)
+                    if key_new < key_cur:
+                        if progress:
+                            progress("CP-SAT 切割树候选: %.2f cm → %.2f cm" %
+                                     (units_to_cm(packed.used_height),
+                                      units_to_cm(cand.used_height)))
+                        if packed.unplaced:
+                            packed = _PackResult(cand.placements, [],
+                                                 list(packed.unplaced),
+                                                 cand.used_height)
+                        else:
+                            packed = cand
+            except Exception:
+                pass  # CP-SAT 切割树异常不影响主流程
         packed_rolls = [packed] if packed.placements else []
         if not packed_rolls:
             warnings.append("没有可排入的图稿，请检查尺寸与卷宽设置。")

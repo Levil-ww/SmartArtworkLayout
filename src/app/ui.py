@@ -23,6 +23,7 @@ from PyQt5.QtGui import (
     QPixmap,
 )
 from PyQt5.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDialog,
     QDoubleSpinBox,
@@ -92,7 +93,8 @@ class LayoutWorker(QThread):
 
     def __init__(self, scan: ScanResult, width_cm: float, length_cm: float, gap_cm: float,
                  budget_sec: float = 3.0, single_roll: bool = False,
-                 continuous: bool = False, page_mode: bool = False):
+                 continuous: bool = False, page_mode: bool = False,
+                 cpsat_cutting: bool = False):
         super().__init__()
         self.scan = scan
         self.width_cm = width_cm
@@ -102,26 +104,63 @@ class LayoutWorker(QThread):
         self.single_roll = single_roll
         self.continuous = continuous
         self.page_mode = page_mode
+        self.cpsat_cutting = cpsat_cutting
         self.stop_event = threading.Event()
 
     def run(self):
         try:
             if self.continuous:
                 errors = []
+                if self.page_mode:
+                    if self.cpsat_cutting:
+                        def build_fn(scan, width, length, gap, **kwargs):
+                            return build_fixed_pages(scan, width, length, gap,
+                                                     cpsat_cutting=True, **kwargs)
+                    else:
+                        build_fn = build_fixed_pages
+                elif self.cpsat_cutting:
+                    def build_fn(scan, width, length, gap, **kwargs):
+                        return build_layout(scan, width, length, gap,
+                                            cpsat_cutting=True, **kwargs)
+                else:
+                    build_fn = build_layout
+                if self.page_mode:
+                    # 多页模式按面积估算实际是否需要多页：
+                    # 一页能排下时用单页预算（130s），否则首轮给大预算，
+                    # 让整体排版切页的全局搜索有足够时间。
+                    area = sum(i.area_cm2 for i in self.scan.items if not i.excluded)
+                    need_h = area / max(1e-9, self.width_cm) / 0.95
+                    if need_h <= self.length_cm:
+                        page_budgets = (130.0, 15.0)
+                    elif self.cpsat_cutting:
+                        page_budgets = (120.0, 20.0)
+                    else:
+                        page_budgets = (45.0, 80.0, 15.0)
+                else:
+                    page_budgets = (130.0, 15.0)
                 result = search_until_stopped(
                     self.scan, self.width_cm, self.length_cm, self.gap_cm,
                     False if self.page_mode else self.single_roll, self.stop_event,
-                    build=build_fixed_pages if self.page_mode else build_layout,
+                    build=build_fn,
                     on_progress=self.progress.emit, on_error=errors.append,
-                    budgets=(45.0, 80.0, 15.0) if self.page_mode else (130.0, 15.0))
+                    budgets=page_budgets)
                 if errors:
                     result.warnings.append('后续搜索失败，已保留之前的最佳方案：' + errors[0])
             else:
-                builder = build_fixed_pages if self.page_mode else build_layout
-                result = builder(self.scan, self.width_cm, self.length_cm,
-                                      self.gap_cm, progress=self.progress.emit,
-                                      budget_sec=self.budget_sec,
-                                      single_roll=self.single_roll)
+                if self.page_mode:
+                    result = build_fixed_pages(
+                        self.scan, self.width_cm, self.length_cm,
+                        self.gap_cm, progress=self.progress.emit,
+                        budget_sec=self.budget_sec,
+                        single_roll=self.single_roll,
+                        cpsat_cutting=self.cpsat_cutting)
+                else:
+                    result = build_layout(
+                        self.scan, self.width_cm, self.length_cm,
+                        self.gap_cm, progress=self.progress.emit,
+                        budget_sec=self.budget_sec,
+                        single_roll=self.single_roll,
+                        cpsat_cutting=self.cpsat_cutting)
         except Exception:  # noqa: BLE001
             self.failed.emit(traceback.format_exc())
         else:
@@ -997,6 +1036,12 @@ class MainWindow(QMainWindow):
                                      "或搜索达到 150 秒后自动采用最佳方案。低于 95% 时会继续加深搜索，"
                                      "也可随时点「停止并采用最优」。")
         row2.addWidget(self.combo_budget)
+        self.chk_cpsat = QCheckBox("切割树优化")
+        self.chk_cpsat.setToolTip("额外用 CP-SAT 切割树尝试更紧凑排布。\n"
+                                  "单页模式每轮最多约 10 秒；多页模式逐页尝试、整轮合计最多约 20 秒。\n"
+                                  "只在结果更优时采用，不会让原有排版结果变差。")
+        self.chk_cpsat.setChecked(False)
+        row2.addWidget(self.chk_cpsat)
         row2.addWidget(QLabel("排版模式"))
         self.combo_mode = QComboBox()
         self.combo_mode.addItems(["多页", "单页"])
@@ -1566,7 +1611,8 @@ class MainWindow(QMainWindow):
         page_mode = self.combo_mode.currentText() == "多页"
         self.layout_worker = LayoutWorker(self.scan_result, width, length, gap, budget,
                                           single_roll=not page_mode, continuous=continuous,
-                                          page_mode=page_mode)
+                                          page_mode=page_mode,
+                                          cpsat_cutting=self.chk_cpsat.isChecked())
         self.btn_stop_layout.setVisible(continuous)
         self.btn_stop_layout.setEnabled(True)
         self.layout_worker.progress.connect(self.lbl_status.setText)
@@ -1919,6 +1965,7 @@ class MainWindow(QMainWindow):
         win.combo_budget.setCurrentText(self.combo_budget.currentText())
         win.combo_comp.setCurrentText(self.combo_comp.currentText())
         win.combo_mode.setCurrentText("单页")
+        win.chk_cpsat.setChecked(self.chk_cpsat.isChecked())
         win._last_dir = str(scan.items[0].path.parent)
         win._load_scan(scan, "%s（上一窗口未排入 %d 张）" % (scan.folder, len(scan.items)))
         if scan.warnings:

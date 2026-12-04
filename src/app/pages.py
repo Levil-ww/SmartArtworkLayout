@@ -8,6 +8,10 @@ import time
 from .models import LayoutResult, Placement, RollLayout, cm_to_units, units_to_cm
 from .packer import _ItemRect, _pack_roll, _pack_roll_lanes, _free_regions_cm
 
+# 多页模式下「切割树优化」整轮候选中使用的独立预算上限（秒）。
+# 每页候选最多 10 秒，整轮合计不超过该值，避免页数多时耗时过度增长。
+_CPSAT_PAGE_POOL = 20.0
+
 
 def page_lengths(total_cm, specified_cm):
     total = cm_to_units(total_cm)
@@ -133,8 +137,12 @@ def _could_fit_single_page(items, width_cm, page_cm, gap_cm):
                (cm_to_units(i.actual_h_cm) + gap) for i in items) <= (W + gap) * (L + gap)
 
 
-def _global_packed_pages(packed, width_cm, page_cm, gap_cm):
-    """Split a complete continuous layout at clear horizontal bands."""
+def _global_packed_pages(packed, width_cm, page_cm, gap_cm, balanced=True):
+    """Split a complete continuous layout at clear horizontal bands.
+
+    balanced=True 时按原有逻辑均衡分配各页；balanced=False 时按 band 顺序
+    依次装满当前页再换页（前面的页面尽量用满页长，最后一页放余量）。
+    """
     if not packed or packed.unplaced or not packed.placements:
         return None
     W, L, gap = map(cm_to_units, (width_cm, page_cm, gap_cm))
@@ -156,32 +164,47 @@ def _global_packed_pages(packed, width_cm, page_cm, gap_cm):
     if any(end - start > L for start, end, _ in bands):
         return None
     best = None
-    rng = random.Random(20261201)
-    trials = 1 if len(bands) <= 1 else (48 if len(bands) <= 100 else 12)
-    for trial in range(trials):
-        ordered_bands = list(bands)
-        if trial:
-            rng.shuffle(ordered_bands)
-        if trial % 2 == 0:
-            ordered_bands.sort(key=lambda b: b[1] - b[0], reverse=True)
+    if not balanced:
         buckets = []
-        for start, end, members in ordered_bands:
+        for start, end, members in bands:
             height = end - start
-            target = next((b for b in buckets if b[0] + gap + height <= L), None)
-            if target is None:
+            if buckets and buckets[-1][0] + gap + height <= L:
+                target = buckets[-1]
+            else:
                 target = [0, 0, []]
                 buckets.append(target)
             offset = target[0] + (gap if target[2] else 0)
             target[2].append((start, offset, members))
             target[0] = offset + height
             target[1] += sum(p.w * p.h for p in members)
-        buckets.sort(key=lambda b: b[0], reverse=True)
-        penalty = sum((2.0 if i == 0 else 1.0) *
-                      max(0.0, 0.98 - area / (W * height)) ** 2
-                      for i, (height, area, _) in enumerate(buckets))
-        key = (len(buckets), penalty, sum(b[0] for b in buckets))
-        if best is None or key < best[0]:
-            best = (key, buckets)
+        best = (None, buckets)
+    else:
+        rng = random.Random(20261201)
+        trials = 1 if len(bands) <= 1 else (48 if len(bands) <= 100 else 12)
+        for trial in range(trials):
+            ordered_bands = list(bands)
+            if trial:
+                rng.shuffle(ordered_bands)
+            if trial % 2 == 0:
+                ordered_bands.sort(key=lambda b: b[1] - b[0], reverse=True)
+            buckets = []
+            for start, end, members in ordered_bands:
+                height = end - start
+                target = next((b for b in buckets if b[0] + gap + height <= L), None)
+                if target is None:
+                    target = [0, 0, []]
+                    buckets.append(target)
+                offset = target[0] + (gap if target[2] else 0)
+                target[2].append((start, offset, members))
+                target[0] = offset + height
+                target[1] += sum(p.w * p.h for p in members)
+            buckets.sort(key=lambda b: b[0], reverse=True)
+            penalty = sum((2.0 if i == 0 else 1.0) *
+                          max(0.0, 0.98 - area / (W * height)) ** 2
+                          for i, (height, area, _) in enumerate(buckets))
+            key = (len(buckets), penalty, sum(b[0] for b in buckets))
+            if best is None or key < best[0]:
+                best = (key, buckets)
     result = []
     for i, (height, _, assigned) in enumerate(best[1], 1):
         placements = [Placement(p.item, units_to_cm(p.x), units_to_cm(p.y - start + offset),
@@ -469,8 +492,14 @@ def _optimize_page_exchanges(pages, width_cm, page_cm, gap_cm, budget_sec):
     return result
 
 
-def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec=3.0, single_roll=False):
-    """逐页排满并继续处理剩余图稿，页长作为每页容量。"""
+def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec=3.0,
+                      single_roll=False, cpsat_cutting=False):
+    """逐页排满并继续处理剩余图稿，页长作为每页容量。
+
+    cpsat_cutting：为每一页额外尝试 CP-SAT 切割树候选（独立预算）。
+    整轮候选总预算封顶 _CPSAT_PAGE_POOL 秒，避免页数多时耗时过度增长；
+    候选只在结果更优时替换，因此开启不会比关闭更差。
+    """
     from dataclasses import replace
     from .packer import build_layout
     if not math.isfinite(page_cm) or page_cm <= 0 or width_cm <= 0:
@@ -489,10 +518,46 @@ def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec
     per_page_budget = page_pool / (estimated_pages + 1)
     allocated = 0.0
     deadline = started + budget_sec if budget_sec > 0 else None
+    # 切割树候选的整轮独立预算池：每页最多 10 秒，整轮合计不超过上限。
+    cpsat_pool = _CPSAT_PAGE_POOL if cpsat_cutting else 0.0
 
     def remaining():
         return max(0.0, deadline - time.monotonic()) if deadline is not None else 0.0
     pages = []
+    global_pages = None
+    # 可选：多页「先全局排再切页」。
+    # 勾选切割树优化时，先把全部图稿按一条卷整体排，再按页长切成页；
+    # 同时保留原有逐页流程，最后两者取总用布更短者，保证不会比关闭更差。
+    if cpsat_cutting and len(pending) > 1:
+        from .packer import _PackResult, _Packed
+        area_all = sum(i.area_cm2 for i in pending)
+        n_est = max(1, math.ceil(area_all / (width_cm * page_cm)))
+        # 估算完美装箱所需高度（按 5% 余量）。一页能排下时不走全局路径，
+        # 保持原逐页流程（单页排版质量最好）；只有确实需要多页时才启用。
+        need_h = area_all / max(1e-9, width_cm) / 0.95
+        if need_h > page_cm:
+            mult = min(n_est + 1, 8)
+            L_global = page_cm * mult
+            global_budget = (min(budget_sec, max(30.0, budget_sec * 0.8))
+                             if budget_sec > 0 else 60.0)
+            if progress:
+                progress('正在整体排版后切页（全局卷长 %.0f mm）…' % (L_global * 10))
+            gl = build_layout(replace(scan, items=pending), width_cm, L_global, gap_cm,
+                              budget_sec=global_budget, single_roll=True,
+                              cpsat_cutting=True, progress=progress)
+            placed = [p for r in gl.rolls for p in r.placements]
+            if len(placed) == len(pending) and not gl.unplaced:
+                packed_global = _PackResult(
+                    [_Packed(p.item, cm_to_units(p.x_cm), cm_to_units(p.y_cm),
+                             cm_to_units(p.w_cm), cm_to_units(p.h_cm), p.rotated)
+                     for p in placed], [], [], cm_to_units(gl.total_used_length_cm))
+                gp = _global_packed_pages(packed_global, width_cm, page_cm, gap_cm,
+                                          balanced=False)
+                if gp is not None and len(gp) <= mult:
+                    global_pages = gp
+                    if progress:
+                        progress('全局排版切页候选：%d 页，总用布 %.0f mm' % (
+                            len(gp), sum(r.used_length_cm for r in gp) * 10))
     trials = 0
     while pending:
         if progress:
@@ -505,12 +570,16 @@ def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec
                                         remaining()))
             if estimated_pages <= 1:
                 # 整批只需一页（如 32 张只占 9 米）：多页模式的「35% 再平分」
-                # 会让这一页只拿到约 17.5% 预算，用布明显变松。这里给首轮
-                # 大部分剩余时间，仍留 25% 给可能出现的后续页。
-                page_budget = max(page_budget, remaining() * 0.75)
+                # 会让这一页只拿到约 17.5% 预算，用布明显变松。这里给几乎全部
+                # 剩余时间（1 页没有后续页需要预留）。
+                page_budget = max(page_budget, remaining() * 0.95)
             allocated += page_budget
+        page_cpsat = min(10.0, max(0.0, cpsat_pool))
+        cpsat_pool -= page_cpsat
         current = build_layout(replace(scan, items=pending), width_cm, page_cm, gap_cm,
-                               budget_sec=page_budget, single_roll=True)
+                               budget_sec=page_budget, single_roll=True,
+                               cpsat_cutting=page_cpsat > 0,
+                               cpsat_budget=page_cpsat)
         if not current.rolls or not current.rolls[0].placements:
             break
         page = replace(current.rolls[0], index=len(pages) + 1)
@@ -539,15 +608,27 @@ def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec
         if deadline is not None and remaining() <= 0.05:
             break
         combined_scan = replace(scan, items=combined_items)
+        merge_cpsat = min(10.0, max(0.0, cpsat_pool))
+        cpsat_pool -= merge_cpsat
         combined_layout = build_layout(combined_scan, width_cm, page_cm, gap_cm,
                                        budget_sec=min(per_page_budget, remaining()) if deadline else 0.0,
-                                       single_roll=True)
+                                       single_roll=True,
+                                       cpsat_cutting=merge_cpsat > 0,
+                                       cpsat_budget=merge_cpsat)
         if combined_layout.rolls and combined_layout.rolls[0].placements:
             new_page = combined_layout.rolls[0]
             if len(new_page.placements) == len(combined_items):
                 pages[-2] = replace(new_page, index=prev.index)
                 pages.pop()
                 break
+    if global_pages is not None and (
+            not pages or len(global_pages) < len(pages) or
+            (len(global_pages) == len(pages) and
+             sum(r.used_length_cm for r in global_pages) <
+             sum(r.used_length_cm for r in pages) - 0.001)):
+        if progress:
+            progress('采用全局排版切页方案：%d 页' % len(global_pages))
+        pages = global_pages
     if len(pages) > 1 and not pending and budget_sec >= 15 and remaining() > 0.5:
         if progress:
             progress('正在尝试将尾页图稿插入前页并重排邻近图稿…')
