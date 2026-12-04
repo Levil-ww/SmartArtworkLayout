@@ -52,6 +52,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from . import __version__
 from .exporter import ExportCancelled, export_layout
 from .models import UTIL_TARGET, ExportResult, ImageItem, LayoutResult, ScanResult
 from .packer import add_fillers, build_layout, plan_fillers, remove_fillers
@@ -953,7 +954,7 @@ class MainWindow(QMainWindow):
         self._pending_fillers: List[ImageItem] = []
         self._fillers_use_tail = False
 
-        self.setWindowTitle("图稿自动智能排版")
+        self.setWindowTitle("图稿自动智能排版 v%s" % __version__)
         self.resize(1420, 920)
         self.setMinimumSize(1020, 680)
         self._build_ui()
@@ -1039,8 +1040,9 @@ class MainWindow(QMainWindow):
         self.chk_cpsat = QCheckBox("切割树优化")
         self.chk_cpsat.setToolTip("额外用 CP-SAT 切割树尝试更紧凑排布。\n"
                                   "单页模式每轮最多约 10 秒；多页模式逐页尝试、整轮合计最多约 20 秒。\n"
-                                  "只在结果更优时采用，不会让原有排版结果变差。")
-        self.chk_cpsat.setChecked(False)
+                                  "只在结果更优时采用，不会让原有排版结果变差。\n"
+                                  "默认开启；如需完全复现旧结果可取消勾选。")
+        self.chk_cpsat.setChecked(True)
         row2.addWidget(self.chk_cpsat)
         row2.addWidget(QLabel("排版模式"))
         self.combo_mode = QComboBox()
@@ -1369,7 +1371,7 @@ class MainWindow(QMainWindow):
         self.btn_remove_fill.setEnabled(False)
         self.lbl_layout_stat.setText("")
         self.edit_path.setText(path_label)
-        self.setWindowTitle("图稿自动智能排版 - %s" % scan.folder.name)
+        self.setWindowTitle("图稿自动智能排版 v%s - %s" % (__version__, scan.folder.name))
         self.progress.setVisible(False)
         self.progress.setValue(0)
         self.lbl_status.setText("已读取 %d 个图稿，点击「开始排版」" % len(scan.items))
