@@ -225,13 +225,13 @@ class FillerSpec:
 
 @dataclass
 class FillerPlan:
-    """补到目标利用率（默认 95%）所需的补图方案。"""
+    """补图方案：默认补到卷内可达到的最优利用率（也可指定目标值）。"""
 
     target: float = UTIL_TARGET
     utilization: float = 0.0
     used_length_cm: float = 0.0
     target_length_cm: float = 0.0        # 仅靠重排达到目标时允许的最大用布长度
-    needed_area_cm2: float = 0.0         # 在当前用布内补足目标还差的面积
+    needed_area_cm2: float = 0.0         # 补图方案合计面积（指定目标时为补足目标的差额）
     hole_area_cm2: float = 0.0           # 可补空档（宽高均≥5cm）合计面积
     narrow_hole_cm2: float = 0.0         # 过窄、放不下补图的空档面积
     specs: List[FillerSpec] = field(default_factory=list)

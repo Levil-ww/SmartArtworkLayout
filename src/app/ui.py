@@ -1782,20 +1782,21 @@ class MainWindow(QMainWindow):
             self._warn_low_utilization(layout)
 
     def _warn_low_utilization(self, layout: LayoutResult):
-        """利用率低于 95% 时弹窗，列出补到 95% 所需的补图尺寸。"""
+        """利用率低于 95% 时弹窗，列出补满空档可达到的最优利用率与补图尺寸。"""
         plan = plan_fillers(layout)
-        if plan is None or plan.needed_area_cm2 <= 0:
+        if plan is None or not plan.specs:
             return
 
         def mm(v: float) -> str:
             return "%.0f mm" % (v * 10.0)
 
+        gain = (plan.projected_utilization - layout.overall_utilization) * 100
         lines = [
-            "当前利用率 %s，目标 95%%。本批用布 %s，卷内空档 %.2f㎡（可补空档 %.2f㎡）。"
+            "当前利用率 %s，本批用布 %s，卷内空档 %.2f㎡（可补空档 %.2f㎡）。"
             % (_fmt_util(layout.overall_utilization), mm(plan.used_length_cm),
                layout.interior_free_area_cm2 / 10000.0, plan.hole_area_cm2 / 10000.0),
-            "仅靠重排需把用布缩短 %s 才能到 95%%；补到 95%% 还需补 %.2f㎡。"
-            % (mm(plan.shortfall_cm), plan.needed_area_cm2 / 10000.0),
+            "补满卷内空档可达 %s（提升 %.1f 个百分点）。"
+            % (_fmt_util(plan.projected_utilization), gain),
         ]
         reach = layout.reachable_utilization
         if reach is not None and reach < UTIL_TARGET:
@@ -1805,26 +1806,17 @@ class MainWindow(QMainWindow):
             lines.append("本批图稿（最窄 %s）的长宽组合都放不进现有空档，"
                          "需要另补窄幅图稿。"
                          % mm(plan.min_artwork_side_cm))
-        if plan.specs:
-            lines.append("")
-            lines.append("达到 95% 的示例组合（实际尺寸，可旋转；不是宽度上限）：")
-            lines.append("已计入 %.1f mm 图间距；较短的图可能更宽，其他可补尺寸见排版结果。"
-                         % (layout.gap_cm * 10.0))
-            for spec in plan.specs[:6]:
-                lines.append("　· " + spec.text)
-            if len(plan.specs) > 6:
-                lines.append("　… 共 %d 项，详见左侧报表" % len(plan.specs))
-            lines.append("")
-            if plan.reaches_target:
-                lines.append("按以上尺寸补入后预计利用率 %s（达到 95%%）。"
-                             % _fmt_util(plan.projected_utilization))
-            else:
-                lines.append("按以上尺寸补入后预计 %s；即使补满所有空档最高也只有 %s，"
-                             "本批在当前用布内达不到 95%%。"
-                             % (_fmt_util(plan.projected_utilization),
-                                _fmt_util(plan.max_utilization)))
-        else:
-            lines.append("卷内没有 ≥5cm 的可补空档，无法通过补图达标。")
+        lines.append("")
+        lines.append("建议补图（实际尺寸，可旋转；不是宽度上限）：")
+        lines.append("已计入 %.1f mm 图间距；较短的图可能更宽。"
+                     % (layout.gap_cm * 10.0))
+        for spec in plan.specs[:6]:
+            lines.append("　· " + spec.text)
+        if len(plan.specs) > 6:
+            lines.append("　… 共 %d 项，详见左侧报表" % len(plan.specs))
+        lines.append("")
+        lines.append("按以上尺寸补入后预计利用率 %s。"
+                     % _fmt_util(plan.projected_utilization))
 
         box = QMessageBox(self)
         box.setWindowTitle("利用率低于 95%")
