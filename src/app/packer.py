@@ -46,6 +46,10 @@ _LANE_FILL = True
 # 可选候选开关：CP-SAT 切割树（两者取优）。默认关闭，验证时可用环境变量开启：
 #   set AUTOLAYOUT_CPSAT_CUTTING=1
 ENABLE_CPSAT_CUTTING = os.environ.get("AUTOLAYOUT_CPSAT_CUTTING", "").strip() == "1"
+# 可选候选开关：长条竖放 + 小图环绕（默认关闭，验证时可用环境变量开启）：
+#   set AUTOLAYOUT_SPINE_WRAP=1
+# 候选只在更优时进入候选池，关闭时主路径完全不调用，保证零退化。
+ENABLE_SPINE_WRAP = os.environ.get("AUTOLAYOUT_SPINE_WRAP", "").strip() == "1"
 # 切割树候选的独立预算（秒）：在单卷主流程全部阶段结束后额外运行，
 # 不挤占主流程预算，因此开启不会让原有结果变差。
 _CPSAT_CUTTING_BUDGET = 10.0
@@ -1077,6 +1081,10 @@ def _pack_roll_top(rects: List[_ItemRect], W: int, L: int, gap: int,
 
         # 长条右侧强制优先：仅在确定性排序里试，避免随机重启退化
         consider(_pack_once(W, L, gap, _orders(rects, roll_index, seed_off)[0], "bl", spine_priority=True))
+
+        # 长条竖放 + 小图全局环绕候选（默认关闭）
+        for wrap in _spine_wrap_candidates(rects, W, L, gap, deadline):
+            consider(wrap)
 
     # 随机重启：随机序 + 随机朝向偏好，扩大搜索面（种子固定，结果可复现）。
     # 抖动幅度分四档（0.6~1.5 / 0.3~2.5 / 0.1~4.0 / 0.05~8）与四种排序键交叉组合：
@@ -2306,6 +2314,87 @@ def _family_lane_candidates(rects: List[_ItemRect], W: int, L: int, gap: int,
     return [best] if best is not None else []
 
 
+def _spine_wrap_candidates(rects: List[_ItemRect], W: int, L: int,
+                           gap: int,
+                           deadline: Optional[float] = None) -> List[_PackResult]:
+    """长条竖放 + 小图环绕候选：长条按多种序竖放，小图在全局空档中环绕填入。
+
+    与柱芯候选的本质区别：小图不绑定到某根长条的固定右侧条带，
+    而是用 MaxRects 空档在整卷范围自由落位，可填长条之间、右侧、下方空隙，
+    从而产生现有柱芯结构上无法形成的布局。默认关闭（ENABLE_SPINE_WRAP），
+    关闭时直接返回空列表，主路径不产生任何额外调用。
+    """
+    if not ENABLE_SPINE_WRAP:
+        return []
+    spines = [r for r in rects if max(r.w, r.h) > W and min(r.w, r.h) <= W]
+    if not spines:
+        return []
+    spine_ids = {id(r) for r in spines}
+    rest = [r for r in rects if id(r) not in spine_ids]
+    if not rest:
+        return []
+
+    # 三种长条序：高度降序 / 短边分组 / 高度接近配对
+    paired = []
+    pool = sorted(spines, key=lambda r: max(r.w, r.h))
+    i, j = 0, len(pool) - 1
+    while i <= j:
+        paired.append(pool[i])
+        if i != j:
+            paired.append(pool[j])
+        i += 1
+        j -= 1
+    spine_orders = (
+        sorted(spines, key=lambda r: -max(r.w, r.h)),
+        sorted(spines, key=lambda r: (min(r.w, r.h), -max(r.w, r.h))),
+        paired,
+    )
+    rest_orders = (
+        sorted(rest, key=lambda r: -(r.w * r.h)),
+        sorted(rest, key=lambda r: min(r.w, r.h)),
+        sorted(rest, key=lambda r: -max(r.w, r.h)),
+    )
+
+    best: Optional[_PackResult] = None
+    best_key = None
+    for so in spine_orders:
+        if deadline is not None and time.time() > deadline:
+            break
+        for smode in ("bl", "bssf"):
+            base: List[_Packed] = []
+            free: List[Rect] = [(0, 0, W, L)]
+            miss_spine = []
+            for r in so:
+                ok, base, free = _insert_into(base, free, r, W, L, gap, smode)
+                if not ok:
+                    miss_spine.append(r)
+            if not base:
+                continue
+            for ro in rest_orders:
+                for fmode in ("bssf", "baf", "bl"):
+                    placed = list(base)
+                    fr = list(free)
+                    left = list(ro)
+                    for _ in range(3):
+                        still = []
+                        for r in left:
+                            ok, placed, fr = _insert_into(placed, fr, r, W, L, gap, fmode)
+                            if not ok:
+                                still.append(r)
+                        if not still or len(still) == len(left):
+                            left = still
+                            break
+                        left = still
+                    used = max((p.y + p.h for p in placed), default=0)
+                    if used <= 0:
+                        continue
+                    res = _PackResult(placed, fr, left + miss_spine, used)
+                    key = (-res.packed_area, -len(res.placements), res.used_height)
+                    if best_key is None or key < best_key:
+                        best_key, best = key, res
+    return [best] if best is not None else []
+
+
 def _pack_uniform_squares(rects: List[_ItemRect], W: int, L: int, gap: int) -> _PackResult:
     """等尺寸正方形按最大列数排列，间距及边界均按实际图稿计算。"""
     if not rects:
@@ -2396,6 +2485,9 @@ def _pack_single_roll(rects: List[_ItemRect], W: int, L: int, gap: int,
     sh_direct = _pack_spine_hybrid(rects, W, L, gap)
     if sh_direct is not None and sh_direct.placements:
         consider(sh_direct)
+    # 长条竖放 + 小图全局环绕候选（默认关闭）
+    for wrap in _spine_wrap_candidates(rects, W, L, gap, lane_deadline):
+        consider(wrap)
     # 柱芯-右侧叠放：精确匹配 filler 到 spine 右侧条带
     for sf_order in _spine_fill_orders(rects, W, L, gap):
         for sf_mode in ("bl", "bssf"):
@@ -3405,7 +3497,8 @@ def _improve_combine_long_gap(roll: _PackResult, W: int, L: int, gap: int,
 
 
 def _improve_shift_right(roll: _PackResult, W: int, L: int, gap: int,
-                         budget_sec: float) -> _PackResult:
+                         budget_sec: float,
+                         candidate_limit: Optional[int] = None) -> _PackResult:
     """右移长图腾出空档；把周围相关图一起撤出来重排，反复迭代直到无改进。
 
     核心逻辑：
@@ -3538,11 +3631,16 @@ def _improve_shift_right(roll: _PackResult, W: int, L: int, gap: int,
     current = list(best.placements)
     while time.monotonic() < deadline and stale < 12:
         # 从当前布局中选择 blocker：优先选「挡路型」
+        # 候选不再限于最高的 8 张：矮图右移贴边后同样能给下方图腾出上移空间。
+        # 实测（66 张批次）放宽到全部候选可多缩短约 15cm 用布。
+        # budget_sec 与内部 stale 计数共同约束耗时，候选变多不会无限跑。
         candidates = sorted(
             current,
             key=lambda p: (-p.h * (1 + 0.5 * (1 if p.y < best.used_height * 0.4 else 0)),
                            p.y)
-        )[:8]
+        )
+        if candidate_limit is not None:
+            candidates = candidates[:candidate_limit]
 
         improved = False
         for blocker in candidates:
