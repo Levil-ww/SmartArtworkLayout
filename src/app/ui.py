@@ -1690,21 +1690,14 @@ class MainWindow(QMainWindow):
                    layout.overall_utilization * 100))
         total_util = layout.overall_utilization * 100
         if layout.page_mode:
-            if len(layout.rolls) > 1:
-                utils_txt = "、".join("第%d页 %.1f%%" % (r.index, r.utilization_used * 100)
-                                      for r in layout.rolls[:5])
-                if len(layout.rolls) > 5:
-                    utils_txt += "…"
-                self.lbl_layout_stat.setText("共 %d 页　%s　未排 %d 张　%.1f 秒　试排 %d 种" % (
-                    len(layout.rolls), utils_txt, len(layout.unplaced), layout.elapsed_sec, layout.search_trials))
-            else:
-                self.lbl_layout_stat.setText("共 %d 页　利用率 %.1f%%　未排 %d 张　%.1f 秒　试排 %d 种" % (
-                    len(layout.rolls), total_util, len(layout.unplaced), layout.elapsed_sec, layout.search_trials))
+            # 每页利用率与未排数量已在右侧「排版结果」面板展示，顶部只显示整体利用率
+            self.lbl_layout_stat.setText("共 %d 页　利用率 %.1f%%　%.1f 秒　试排 %d 种" % (
+                len(layout.rolls), total_util, layout.elapsed_sec, layout.search_trials))
         elif layout.single_roll:
             self.lbl_layout_stat.setText(
-                "单页模式　本页 %d 张　用布 %.0f mm　利用率 %.1f%%　未排 %d 张　%.1f 秒"
+                "单页模式　本页 %d 张　用布 %.0f mm　利用率 %.1f%%　%.1f 秒"
                 % (layout.packed_count, layout.total_used_length_cm * 10.0,
-                   total_util, len(layout.unplaced), layout.elapsed_sec))
+                   total_util, layout.elapsed_sec))
         else:
             self.lbl_layout_stat.setText(
                 "共 %d 卷　实际用布 %.0f mm　利用率 %.1f%%　%.1f 秒　试排 %d 种"
@@ -1729,29 +1722,17 @@ class MainWindow(QMainWindow):
                      % (layout.interior_free_area_cm2 / 10000.0, interior_ratio * 100,
                         layout.tail_available_cm * 10.0))
         if layout.page_mode:
-            if len(layout.rolls) > 1:
-                # 多页：每页分别显示"页号 用布/张数/利用率"
-                pages_txt = "、".join(
-                    "第%d页 %.2fm/%d张/%s" % (r.index, r.used_length_cm / 100.0, len(r.placements),
-                                              _fmt_util(r.utilization_used))
-                    for r in layout.rolls[:6])
-                if len(layout.rolls) > 6:
-                    pages_txt += "…（共 %d 页）" % len(layout.rolls)
-                self.info_label.setText("%s　<b>页数：</b>%d　<b>已排：</b>%d 张　<b>未排：</b>%d 张<br><b>每页情况：</b>%s"
-                                        % (self._info_text(self.scan_result), len(layout.rolls),
-                                           layout.packed_count, len(layout.unplaced), pages_txt))
-            else:
-                self.info_label.setText("%s　<b>页数：</b>%d　<b>已排：</b>%d 张　<b>未排：</b>%d 张　<b>利用率：</b>%s"
-                                        % (self._info_text(self.scan_result), len(layout.rolls),
-                                           layout.packed_count, len(layout.unplaced),
-                                           _fmt_util(layout.rolls[0].utilization_used if layout.rolls
-                                                     else layout.overall_utilization)))
+            # 每页利用率与未排数量已在右侧「排版结果」面板展示，顶部只显示整体利用率
+            self.info_label.setText("%s　<b>页数：</b>%d　<b>已排：</b>%d 张　<b>利用率：</b>%s"
+                                    % (self._info_text(self.scan_result), len(layout.rolls),
+                                       layout.packed_count,
+                                       _fmt_util(layout.overall_utilization)))
             return
         self.info_label.setText(
             "%s　<span style='color:#2563eb'><b>卷数：</b>%d</span>　"
-            "<b>已排：</b>%d 张　<b>未排：</b>%d 张　<b>利用率：</b>%s%s"
+            "<b>已排：</b>%d 张　<b>利用率：</b>%s%s"
             % (self._info_text(self.scan_result), len(layout.rolls),
-               layout.packed_count, len(layout.unplaced),
+               layout.packed_count,
                _fmt_util(layout.overall_utilization), bound))
 
     def _layout_failed(self, msg: str):
