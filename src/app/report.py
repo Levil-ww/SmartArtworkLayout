@@ -294,8 +294,9 @@ def build_report_html(layout: LayoutResult, scan: Optional[ScanResult] = None,
         ratio = (layout.interior_free_area_cm2 /
                  max(1.0, layout.roll_width_cm * layout.total_used_length_cm))
         if ratio >= 0.01:
-            summary_rows.append(("卷内空档", "%.2f㎡（%.1f%%）"
-                                 % (layout.interior_free_area_cm2 / 10000.0, ratio * 100)))
+            summary_rows.append(("卷内空档", "%.2f㎡（%.1f%%）　整体利用率 <b>%s</b>"
+                                 % (layout.interior_free_area_cm2 / 10000.0, ratio * 100,
+                                    _fmt_util(layout.overall_utilization))))
     summary_rows.append(("张数核对", count_text))
     h.append("<table cellspacing='1' cellpadding='0' bgcolor='#edf1f6' style='%s;margin-bottom:14px;'>" % css_table)
     label_cell = css_td + "color:#5b6676;width:36%;"
