@@ -123,6 +123,22 @@ def paginate_layout(layout, lengths_cm):
     return replace(layout, rolls=pages, page_mode=True, suggestions=[])
 
 
+def _material_cost_cm(pages, page_cm):
+    """多页模式下的真实物料消耗（cm）。
+
+    导出时每页按 max_length_cm 落盘（见 exporter.py），而中间页的
+    max_length_cm 就是满页长——只有末页在 build_fixed_pages 末尾被截成
+    实际用布。所以中间页排不满等于白白浪费掉一整段料，真实消耗 =
+    (页数-1)×页长 + 末页实际用布。
+
+    注意：现有 _page_quality_key 用的是「每页自身利用率」，中间页排不满时
+    它的利用率反而更高，所以利用率口径完全看不出这层浪费，必须单列。
+    """
+    if not pages:
+        return 0.0
+    return (len(pages) - 1) * page_cm + pages[-1].used_length_cm
+
+
 def _page_quality_key(pages):
     """Penalize gaps on every used page; use material length as tiebreaker."""
     penalty = sum((2.0 if i == 0 else 1.0) * max(0.0, 0.98 - r.utilization_used) ** 2
@@ -135,6 +151,97 @@ def _could_fit_single_page(items, width_cm, page_cm, gap_cm):
     W, L, gap = map(cm_to_units, (width_cm, page_cm, gap_cm))
     return sum((cm_to_units(i.actual_w_cm) + gap) *
                (cm_to_units(i.actual_h_cm) + gap) for i in items) <= (W + gap) * (L + gap)
+
+
+def _split_bands(bands, page_len, gap):
+    """把 band 切进页桶，返回真实物料最省的一组切法。
+
+    多页导出时中间页按满页长落盘，只有末页按实际用布截断，所以理想切法是
+    「前面的页尽量排满、余量全推末页」。band 是原整体排版里 y 方向连续重叠
+    聚成的块，必须整块进同一页。这里给出四种切法择优：
+      1) y 序依次装满（原有行为）
+      2) y 序 + 回填：当前页放不下的 band 先挂起，再用后面的小 band 填空隙
+      3) 高度降序：大 band 先占位，小 band 填缝
+      4) 高度降序 + 回填
+    择优键为 (页数, 真实物料, 总用布高度)；页数少优先，因为每多一页就多
+    付一整段满页长的料。
+    """
+    def band_height(band):
+        return band[1] - band[0]
+
+    def place(bucket, band):
+        start, end, members = band
+        height = end - start
+        offset = bucket[0] + (gap if bucket[2] else 0)
+        bucket[2].append((start, offset, members))
+        bucket[0] = offset + height
+        bucket[1] += sum(p.w * p.h for p in members)
+
+    def build(order, allow_fill):
+        buckets = []
+        if not allow_fill:
+            for band in order:
+                if buckets and buckets[-1][0] + gap + band_height(band) <= page_len:
+                    place(buckets[-1], band)
+                else:
+                    bucket = [0, 0, []]
+                    buckets.append(bucket)
+                    place(bucket, band)
+            return buckets
+        # 回填三段式：
+        # 1) 按顺序装，当前页装不下的先挂起（不动页数，留机会回填）
+        deferred = []
+        for band in order:
+            if buckets and buckets[-1][0] + gap + band_height(band) <= page_len:
+                place(buckets[-1], band)
+            elif buckets:
+                deferred.append(band)
+            else:
+                bucket = [0, 0, []]
+                buckets.append(bucket)
+                place(bucket, band)
+        # 2) 挂起的 band 里矮的先找有空间的页（前面的页优先排满，
+        #    这样末页只剩真正塞不下的内容，末页越短越省料）
+        rest = []
+        for band in sorted(deferred, key=lambda b: (band_height(b), b[0])):
+            target = next((bk for bk in buckets
+                           if bk[0] + gap + band_height(band) <= page_len), None)
+            if target is None:
+                rest.append(band)
+            else:
+                place(target, band)
+        # 3) 真的塞不下的按 y 序依次装满当前页再换页
+        for band in sorted(rest, key=lambda b: b[0]):
+            if buckets and buckets[-1][0] + gap + band_height(band) <= page_len:
+                place(buckets[-1], band)
+            else:
+                bucket = [0, 0, []]
+                buckets.append(bucket)
+                place(bucket, band)
+        return buckets
+
+    def normalize(buckets):
+        """桶内恢复 y 序并重算紧凑偏移，使页内布局贴近原始整体排版。"""
+        for bucket in buckets:
+            assigned = sorted(bucket[2], key=lambda t: t[0])
+            offset = 0
+            for idx, (start, _, members) in enumerate(assigned):
+                if idx:
+                    offset += gap
+                assigned[idx] = (start, offset, members)
+                offset += max(p.y + p.h for p in members) - start
+            bucket[2] = assigned
+        return buckets
+
+    def key(buckets):
+        n = len(buckets)
+        last = buckets[-1][0] if buckets else 0
+        return (n, (n - 1) * page_len + last, sum(b[0] for b in buckets))
+
+    desc = sorted(bands, key=lambda b: (-band_height(b), b[0]))
+    candidates = [build(bands, False), build(bands, True),
+                  build(desc, False), build(desc, True)]
+    return normalize(min(candidates, key=key))
 
 
 def _global_packed_pages(packed, width_cm, page_cm, gap_cm, balanced=True):
@@ -165,19 +272,8 @@ def _global_packed_pages(packed, width_cm, page_cm, gap_cm, balanced=True):
         return None
     best = None
     if not balanced:
-        buckets = []
-        for start, end, members in bands:
-            height = end - start
-            if buckets and buckets[-1][0] + gap + height <= L:
-                target = buckets[-1]
-            else:
-                target = [0, 0, []]
-                buckets.append(target)
-            offset = target[0] + (gap if target[2] else 0)
-            target[2].append((start, offset, members))
-            target[0] = offset + height
-            target[1] += sum(p.w * p.h for p in members)
-        best = (None, buckets)
+        # 切页择优：让前一页尽量排满、余量全推末页（物料口径）。
+        best = (None, _split_bands(bands, L, gap))
     else:
         rng = random.Random(20261201)
         trials = 1 if len(bands) <= 1 else (48 if len(bands) <= 100 else 12)
@@ -556,8 +652,8 @@ def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec
                 if gp is not None and len(gp) <= mult:
                     global_pages = gp
                     if progress:
-                        progress('全局排版切页候选：%d 页，总用布 %.0f mm' % (
-                            len(gp), sum(r.used_length_cm for r in gp) * 10))
+                        progress('全局排版切页候选：%d 页，物料 %.0f mm' % (
+                            len(gp), _material_cost_cm(gp, page_cm) * 10))
     trials = 0
     while pending:
         if progress:
@@ -624,8 +720,8 @@ def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec
     if global_pages is not None and (
             not pages or len(global_pages) < len(pages) or
             (len(global_pages) == len(pages) and
-             sum(r.used_length_cm for r in global_pages) <
-             sum(r.used_length_cm for r in pages) - 0.001)):
+             _material_cost_cm(global_pages, page_cm) <
+             _material_cost_cm(pages, page_cm) - 0.001)):
         if progress:
             progress('采用全局排版切页方案：%d 页' % len(global_pages))
         pages = global_pages
@@ -652,10 +748,10 @@ def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec
             nonlocal pages
             global_pages = _global_packed_pages(packed, width_cm, page_cm, gap_cm)
             if global_pages is not None and progress:
-                progress('%s：%s，总用布 %.0f mm' %
+                progress('%s：%s，物料 %.0f mm' %
                          (label, ' / '.join('%.1f%%' % (r.utilization_used * 100)
                                             for r in global_pages),
-                          sum(r.used_length_cm for r in global_pages) * 10))
+                          _material_cost_cm(global_pages, page_cm) * 10))
             if (can_refine and global_pages is not None and len(global_pages) <= len(pages)
                     and sorted(p.item.index for r in global_pages for p in r.placements)
                     == sorted(i.index for i in candidates)):
@@ -665,8 +761,8 @@ def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec
             if (global_pages is not None and len(global_pages) <= len(pages)
                     and sorted(p.item.index for r in global_pages for p in r.placements)
                     == sorted(i.index for i in candidates)
-                    and sum(r.used_length_cm for r in global_pages) <
-                    sum(r.used_length_cm for r in pages) - 0.001
+                    and _material_cost_cm(global_pages, page_cm) <
+                    _material_cost_cm(pages, page_cm) - 0.001
                     and _page_quality_key(global_pages) <= _page_quality_key(pages)):
                 pages = global_pages
 
