@@ -62,7 +62,7 @@ def search_until_stopped(scan, width, length, gap, single_roll, stop_event,
                 on_error(str(exc))
             break
         if single_roll:
-            key = (-result.packed_area_cm2, -result.packed_count, result.total_used_length_cm)
+            key = (-result.packed_count, -result.packed_area_cm2, result.total_used_length_cm)
         elif result.page_mode:
             from .pages import _page_quality_key
             # With every item placed, tiny orientation/rounding differences in
