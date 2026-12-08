@@ -3740,16 +3740,22 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
                  budget_sec: float = 10.0,
                  single_roll: bool = False,
                  cpsat_cutting: Optional[bool] = None,
-                 cpsat_budget: float = _CPSAT_CUTTING_BUDGET) -> LayoutResult:
+                 cpsat_budget: Optional[float] = None) -> LayoutResult:
     """排版入口。
 
     cpsat_cutting：是否尝试 CP-SAT 切割树候选。None 时回落到环境变量开关
     AUTOLAYOUT_CPSAT_CUTTING（默认关闭）。候选在主流程全部阶段结束后以独立
     预算运行，只在结果更优时替换，因此开启不会比关闭更差。
-    cpsat_budget：单次候选的独立预算（秒），多页模式由调用方按整轮池分配。
+    cpsat_budget：单次候选的独立预算（秒）。None 时按外层预算的 15% 缩放，
+    上限仍为 _CPSAT_CUTTING_BUDGET；显式传值（多页按整轮池分配）优先。
     """
     cpsat_enabled = (ENABLE_CPSAT_CUTTING if cpsat_cutting is None
                      else bool(cpsat_cutting))
+    if cpsat_budget is None:
+        # 固定预算档（如 8s）不能再给 CP-SAT 独立的 10s，否则即使主流程
+        # 按时结束，总耗时也会被这个候选单独拉长到十几秒。自动搜索档
+        # （≥67s）仍取 10s 上限，行为与缩放前完全一致。
+        cpsat_budget = min(_CPSAT_CUTTING_BUDGET, max(0.0, budget_sec) * 0.15)
     t0 = time.time()
     deadline_time = t0 + budget_sec if budget_sec > 0 else None
 
@@ -3760,10 +3766,13 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
         return max(0.0, deadline_time - time.time())
 
     baseline_result = None
-    if single_roll and budget_sec > 5.0:
+    # 基线试排保持固定 5s（2026-12-08 消融实测：缩到 1.2s 会让 45 张利用率
+    # 从 89.942% 掉到 88.5%，恢复 5s 耗时几乎不变，因为只在更优时被采纳）。
+    baseline_budget = 5.0
+    if single_roll and budget_sec > 5.0 and baseline_budget >= 0.5:
         baseline_result = build_layout(scan, roll_width_cm, roll_length_cm, gap_cm,
-                                       progress=progress, budget_sec=5.0, single_roll=True,
-                                       cpsat_cutting=False)
+                                       progress=progress, budget_sec=baseline_budget,
+                                       single_roll=True, cpsat_cutting=False)
     _tls.trials = 0
     W = cm_to_units(roll_width_cm)
     L = cm_to_units(roll_length_cm)

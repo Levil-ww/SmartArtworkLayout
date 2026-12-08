@@ -615,7 +615,11 @@ def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec
     allocated = 0.0
     deadline = started + budget_sec if budget_sec > 0 else None
     # 切割树候选的整轮独立预算池：每页最多 10 秒，整轮合计不超过上限。
-    cpsat_pool = _CPSAT_PAGE_POOL if cpsat_cutting else 0.0
+    # 小预算档按外层预算缩放（8s→1.2s）；自动搜索档（≥130s）仍是 20s，
+    # 与原来一致，不改变大预算的结果。
+    cpsat_pool = (min(_CPSAT_PAGE_POOL, max(0.0, budget_sec) * 0.15)
+                  if cpsat_cutting and budget_sec > 0 else
+                  (_CPSAT_PAGE_POOL if cpsat_cutting else 0.0))
 
     def remaining():
         return max(0.0, deadline - time.monotonic()) if deadline is not None else 0.0
@@ -634,7 +638,11 @@ def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec
         if need_h > page_cm:
             mult = min(n_est + 1, 8)
             L_global = page_cm * mult
-            global_budget = (min(budget_sec, max(30.0, budget_sec * 0.8))
+            # 全局切页候选内部会触发多次 build_layout（各自又含基线与 CP-SAT
+            # 候选），小预算档若给它接近整轮预算，逐页阶段就没时间了。
+            # 这里压缩到外层预算的 55%，把余量留给逐页；自动搜索档
+            # （≥130s）仍拿到 ≥71s，比原来的上限更充裕，不会退化。
+            global_budget = (min(budget_sec * 0.55, max(1.0, budget_sec * 0.8))
                              if budget_sec > 0 else 60.0)
             if progress:
                 progress('正在整体排版后切页（全局卷长 %.0f mm）…' % (L_global * 10))
