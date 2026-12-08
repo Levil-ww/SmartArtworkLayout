@@ -105,4 +105,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    # 并行双挖用 spawn 子进程；PyInstaller 打包后必须调用，否则子进程会重复启动界面。
+    import multiprocessing as mp
+    mp.freeze_support()
     sys.exit(main())

@@ -2,6 +2,7 @@
 """PyQt5 界面：批次选择、排版、预览、报表、导出与多窗口。"""
 from __future__ import annotations
 
+import multiprocessing as mp
 import queue
 import threading
 import traceback
@@ -57,6 +58,8 @@ from .exporter import ExportCancelled, export_layout
 from .models import UTIL_TARGET, ExportResult, ImageItem, LayoutResult, ScanResult
 from .packer import add_fillers, build_layout, plan_fillers, remove_fillers
 from .anytime import search_until_stopped
+from .parallel_pack import run_parallel_best
+from .layout_history import fingerprint, choose_and_save
 from .report import build_report_html
 from .naming import natural_key
 from .scanner import SUPPORTED_EXTS, apply_exclusion, scan_files, scan_folder
@@ -110,6 +113,12 @@ class LayoutWorker(QThread):
 
     def run(self):
         try:
+            try:
+                history_key = fingerprint(self.scan, self.width_cm, self.length_cm,
+                                          self.gap_cm, self.single_roll,
+                                          self.page_mode, self.cpsat_cutting)
+            except OSError:
+                history_key = None
             if self.continuous:
                 errors = []
                 if self.page_mode:
@@ -162,10 +171,85 @@ class LayoutWorker(QThread):
                         budget_sec=self.budget_sec,
                         single_roll=self.single_roll,
                         cpsat_cutting=self.cpsat_cutting)
+            if history_key is not None:
+                try:
+                    current_key = fingerprint(self.scan, self.width_cm, self.length_cm,
+                                              self.gap_cm, self.single_roll,
+                                              self.page_mode, self.cpsat_cutting)
+                    if current_key == history_key:
+                        result = choose_and_save(self.scan, result, history_key)
+                except OSError:
+                    pass
         except Exception:  # noqa: BLE001
             self.failed.emit(traceback.format_exc())
         else:
             self.done.emit(result)
+
+
+class ParallelLayoutWorker(QThread):
+    """自动搜索模式下并行跑两种图序，取较优者（墙钟≈单次排版）。"""
+
+    progress = pyqtSignal(str)
+    done = pyqtSignal(object)
+    failed = pyqtSignal(str)
+
+    def __init__(self, scan: ScanResult, width_cm: float, length_cm: float,
+                 gap_cm: float, single_roll: bool = False,
+                 page_mode: bool = False, cpsat_cutting: bool = False):
+        super().__init__()
+        self.scan = scan
+        self.width_cm = width_cm
+        self.length_cm = length_cm
+        self.gap_cm = gap_cm
+        self.single_roll = single_roll
+        self.page_mode = page_mode
+        self.cpsat_cutting = cpsat_cutting
+        self.stop_event = threading.Event()
+        self._pump_stop = threading.Event()
+        self._ctx = mp.get_context('spawn')
+        self._progress_q = self._ctx.Queue()
+
+    def _pump_progress(self):
+        while not self._pump_stop.is_set():
+            try:
+                order, msg = self._progress_q.get(timeout=0.3)
+            except queue.Empty:
+                continue
+            self.progress.emit('双路并行 · %s：%s' % (order, msg))
+
+    def run(self):
+        pump = threading.Thread(target=self._pump_progress, daemon=True)
+        pump.start()
+        try:
+            try:
+                history_key = fingerprint(self.scan, self.width_cm, self.length_cm,
+                                          self.gap_cm, self.single_roll,
+                                          self.page_mode, self.cpsat_cutting)
+            except OSError:
+                history_key = None
+
+            self.progress.emit('双路并行：文件名序 / 长边降序 同时排版，取较优方案…')
+            result = run_parallel_best(
+                self._ctx, self.scan, self.width_cm, self.length_cm, self.gap_cm,
+                self.single_roll, self.page_mode, self.cpsat_cutting,
+                self.stop_event, self._progress_q)
+
+            if history_key is not None:
+                try:
+                    current_key = fingerprint(self.scan, self.width_cm, self.length_cm,
+                                              self.gap_cm, self.single_roll,
+                                              self.page_mode, self.cpsat_cutting)
+                    if current_key == history_key:
+                        result = choose_and_save(self.scan, result, history_key)
+                except OSError:
+                    pass
+        except Exception:  # noqa: BLE001
+            self.failed.emit(traceback.format_exc())
+        else:
+            self.done.emit(result)
+        finally:
+            self._pump_stop.set()
+            pump.join(1.0)
 
 
 class ExportWorker(QThread):
@@ -1613,10 +1697,17 @@ class MainWindow(QMainWindow):
         self.progress.setVisible(True)
         self.progress.setRange(0, 0)
         page_mode = self.combo_mode.currentText() == "多页"
-        self.layout_worker = LayoutWorker(self.scan_result, width, length, gap, budget,
-                                          single_roll=not page_mode, continuous=continuous,
-                                          page_mode=page_mode,
-                                          cpsat_cutting=self.chk_cpsat.isChecked())
+        if continuous:
+            # 自动搜索：进程级并行跑文件名序 + 长边降序，墙钟≈单次，取较优者。
+            self.layout_worker = ParallelLayoutWorker(
+                self.scan_result, width, length, gap,
+                single_roll=not page_mode, page_mode=page_mode,
+                cpsat_cutting=self.chk_cpsat.isChecked())
+        else:
+            self.layout_worker = LayoutWorker(self.scan_result, width, length, gap, budget,
+                                              single_roll=not page_mode, continuous=continuous,
+                                              page_mode=page_mode,
+                                              cpsat_cutting=self.chk_cpsat.isChecked())
         self.btn_stop_layout.setVisible(continuous)
         self.btn_stop_layout.setEnabled(True)
         self.layout_worker.progress.connect(self.lbl_status.setText)
