@@ -659,6 +659,9 @@ def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec
             # 候选），小预算档若给它接近整轮预算，逐页阶段就没时间了。
             # 这里压缩到外层预算的 55%，把余量留给逐页；自动搜索档
             # （≥130s）仍拿到 ≥71s，比原来的上限更充裕，不会退化。
+            # 注：曾试验多页首轮加深到 300s（全局占 95%），实测该批次
+            # 70s/120s/208s/300s 物料分别为 3081/3030/3030/3035cm，
+            # 更深并没有稳定收益，反而挤占逐页预算，故维持 55%。
             global_budget = (min(budget_sec * 0.55, max(1.0, budget_sec * 0.8))
                              if budget_sec > 0 else 60.0)
             if progress:
