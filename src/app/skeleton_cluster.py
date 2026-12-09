@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Iterable, List, Optional, Tuple
 
 
-CACHE_VERSION = 3
+CACHE_VERSION = 4
 
 
 def history_dir() -> Path:
@@ -157,6 +157,61 @@ def pattern_from_history(data: dict, source: Path) -> Optional[dict]:
         "source_utilization": round(util, 6),
         "source_items": len(entries),
     }
+
+
+def pattern_from_template(data: dict, source: Path) -> Optional[dict]:
+    """把人工参考/模板转换为自动模式原型，避免模式只能从高分历史自举。"""
+    try:
+        width = float(data["roll_width_cm"])
+        page_len = float(data["page_length_cm"])
+        gap = float(data.get("gap_cm", 0.3))
+    except (KeyError, TypeError, ValueError):
+        return None
+    entries = []
+    for e in data.get("items") or []:
+        try:
+            w = float(e.get("placed_w_cm", e["w_cm"]))
+            h = float(e.get("placed_h_cm", e["h_cm"]))
+            entries.append({
+                "w_cm": round(w, 2), "h_cm": round(h, 2),
+                "page": int(e.get("page", 1)),
+                "x_cm": round(float(e["x_cm"]), 2),
+                "y_cm": round(float(e["y_cm"]), 2),
+                "placed_w_cm": round(w, 2), "placed_h_cm": round(h, 2),
+            })
+        except (KeyError, TypeError, ValueError):
+            continue
+    if not entries:
+        return None
+    entries.sort(key=lambda e: (e["page"], e["y_cm"], e["x_cm"]))
+    longs = sorted({round(min(e["w_cm"], e["h_cm"]), 1) for e in entries
+                    if max(e["w_cm"], e["h_cm"]) > 1.5 * width})
+    return {
+        "name": "proto_" + source.stem,
+        "note": "人工参考原型：%s" % source.name,
+        "roll_width_cm": width,
+        "page_length_cm": page_len,
+        "gap_cm": gap,
+        "long_bar_widths": longs,
+        "columns": _columns(entries),
+        "items": entries,
+        "source_file": source.name,
+        "source_items": len(entries),
+    }
+
+
+def prototype_patterns() -> List[dict]:
+    """读取 templates/ 下的人工验证布局，作为自动聚类的原型输入。"""
+    try:
+        from .layout_templates import load_templates
+    except Exception:
+        return []
+    out = []
+    for path, data in load_templates():
+        pattern = pattern_from_template(data, path)
+        if pattern is not None:
+            out.append(pattern)
+    return out
 
 
 def cluster_signature(pattern: dict) -> Tuple:
@@ -392,9 +447,18 @@ def auto_cluster(directory: Optional[Path] = None, out_dir: Optional[Path] = Non
     cache_path = out / ".cluster_index.json"
     patterns, changed = collect_history_patterns_incremental(
         directory, cache_path, threshold, min_items, force)
+    # 人工参考/模板始终作为原型参与聚类，避免低分批次无法自举。
+    patterns = prototype_patterns() + patterns
     existing = sorted(out.glob("auto_*.json"))
     if not changed and existing:
-        return existing
+        # 旧缓存里可能还没有人工原型；确认后再跳过重写。
+        try:
+            has_proto = any("人工参考原型" in p.read_text(encoding="utf-8")[:400]
+                            for p in existing)
+        except OSError:
+            has_proto = False
+        if has_proto:
+            return existing
     clustered = cluster_patterns(patterns, max_clusters)
     return write_clusters(clustered, out)
 
