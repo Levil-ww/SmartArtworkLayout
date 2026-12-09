@@ -20,9 +20,10 @@ from PIL import Image
 Image.MAX_IMAGE_PIXELS = None
 
 from PyQt5.QtCore import Qt
-from PyQt5.QtGui import QFont
+from PyQt5.QtGui import QFont, QIcon
 from PyQt5.QtWidgets import QApplication, QMessageBox
 
+from app.resources import asset_path
 from app.ui import MainWindow
 
 
@@ -59,6 +60,9 @@ def main() -> int:
     app.setApplicationName("图稿自动智能排版")
     app.setOrganizationName("AutoLayoutTool")
     app.setFont(QFont("Microsoft YaHei UI", 10))
+    icon = QIcon(str(asset_path("icons", "SmartPrintLayout.ico")))
+    if not icon.isNull():
+        app.setWindowIcon(icon)
     _install_excepthook()
 
     if "--selftest" in sys.argv:

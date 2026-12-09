@@ -16,9 +16,12 @@ $ortoolsLibs = python -c "import os,ortools; print(os.path.join(os.path.dirname(
 if ($LASTEXITCODE -ne 0 -or -not $ortoolsLibs) { throw "Cannot locate OR-Tools native libraries" }
 python -m PyInstaller --noconfirm --clean --windowed `
   --name "AutoLayoutTool" `
+  --icon "$here\assets\icons\SmartPrintLayout.ico" `
   --distpath "$target" --workpath "$build\work" --specpath "$build" `
   --collect-submodules imagecodecs `
   --add-binary "$ortoolsLibs;ortools/.libs" `
+  --add-data "$here\assets\icons\SmartPrintLayout.ico;assets/icons" `
+  --add-data "$here\assets\icons\SmartPrintLayout.png;assets/icons" `
   --runtime-hook "preload_ortools_hook.py" `
   --exclude-module tkinter `
   --exclude-module matplotlib `
