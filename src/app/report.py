@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import html
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from .models import UTIL_TARGET, ExportResult, LayoutResult, ScanResult
 from .packer import plan_fillers
@@ -13,6 +14,148 @@ from .packer import plan_fillers
 
 def _fmt_util(v: float) -> str:
     return "%.1f%%" % (v * 100.0)
+
+
+@dataclass
+class LayoutCapEstimate:
+    """报表用的空档构成与回填上限估算。"""
+
+    gap_ratio: float = 0.0            # 3mm 间距占已用布面
+    right_ratio: float = 0.0          # 右侧空带占已用布面
+    internal_ratio: float = 0.0       # 内部/整段空白占已用布面
+    avg_right_width_cm: float = 0.0   # 右侧空带按用布长度平均的宽度
+    narrow_area_cm2: float = 0.0      # 短边不超过平均空带宽度的图稿面积
+    narrow_count: int = 0
+    cap_utilization: float = 0.0      # 仅右侧窄带可回填的估算值
+    optimistic_utilization: float = 0.0  # 内部空档也全部回填的乐观上限
+
+
+def _rect_union_area(rects: List[Tuple[float, float, float, float]]) -> float:
+    """矩形并集面积（cm），用于统计实际占用的间隙带。"""
+    if not rects:
+        return 0.0
+    xs = sorted({r[0] for r in rects} | {r[2] for r in rects})
+    total = 0.0
+    for x0, x1 in zip(xs, xs[1:]):
+        if x1 <= x0 + 1e-9:
+            continue
+        spans = sorted((r[1], r[3]) for r in rects
+                       if r[0] <= x0 + 1e-9 and r[2] >= x1 - 1e-9)
+        covered = 0.0
+        cur_a = cur_b = None
+        for a, b in spans:
+            if cur_a is None:
+                cur_a, cur_b = a, b
+            elif a <= cur_b + 1e-9:
+                cur_b = max(cur_b, b)
+            else:
+                covered += cur_b - cur_a
+                cur_a, cur_b = a, b
+        if cur_a is not None:
+            covered += cur_b - cur_a
+        total += (x1 - x0) * covered
+    return total
+
+
+def _roll_void(roll) -> Tuple[float, float, float]:
+    """返回 (右侧空带面积, 内部/整段空白面积, 实际用布面积)。"""
+    W = roll.width_cm
+    H = roll.used_length_cm
+    ps = roll.placements
+    if W <= 0 or H <= 0:
+        return 0.0, 0.0, 0.0
+    ys = {0.0, H}
+    for p in ps:
+        ys.add(max(0.0, p.y_cm))
+        ys.add(min(H, p.y_cm + p.h_cm))
+    ys = sorted(ys)
+    right = internal = 0.0
+    for y0, y1 in zip(ys, ys[1:]):
+        dy = y1 - y0
+        if dy <= 1e-9:
+            continue
+        active = [p for p in ps if p.y_cm <= y0 + 1e-9 and p.y_cm + p.h_cm >= y1 - 1e-9]
+        if not active:
+            internal += W * dy
+            continue
+        spans = sorted((max(0.0, p.x_cm), min(W, p.x_cm + p.w_cm)) for p in active)
+        merged: List[List[float]] = []
+        for a, b in spans:
+            if merged and a <= merged[-1][1] + 1e-9:
+                merged[-1][1] = max(merged[-1][1], b)
+            else:
+                merged.append([a, b])
+        prev = 0.0
+        for a, b in merged:
+            if a > prev + 1e-9:
+                internal += (a - prev) * dy
+            prev = max(prev, b)
+        if prev < W - 1e-9:
+            right += (W - prev) * dy
+    return right, internal, W * H
+
+
+def estimate_layout_cap(layout: LayoutResult) -> Optional[LayoutCapEstimate]:
+    """估算现有图稿的回填上限与空档构成。
+
+    口径：
+    - 右侧空带：每个高度层最右图块到卷边之间的空白；
+    - 3mm 间距：把每张图四周外扩半个间距后，并集面积比图稿面积多出的部分；
+    - 右侧窄带值：只统计短边不超过“右侧空带平均宽度”的已排图稿，
+      假设这些图最多能填掉同等面积的右侧空带；
+    - 内部全填值：在右侧窄带值基础上，再把内部/整段空白全部视为可填。
+      两个值都不含整体换层重排，不代表严格数学上界。
+    """
+    if not layout.rolls or layout.roll_width_cm <= 0 or layout.gap_cm < 0:
+        return None
+    half = layout.gap_cm / 2.0
+    total_area = 0.0
+    item_area = 0.0
+    gap_area = 0.0
+    right_area = 0.0
+    internal_area = 0.0
+    used_length = 0.0
+    for roll in layout.rolls:
+        W, H = roll.width_cm, roll.used_length_cm
+        if W <= 0 or H <= 0:
+            continue
+        total_area += W * H
+        used_length += H
+        expanded = []
+        roll_item_area = 0.0
+        for p in roll.placements:
+            area = p.w_cm * p.h_cm
+            roll_item_area += area
+            expanded.append((max(0.0, p.x_cm - half), max(0.0, p.y_cm - half),
+                             min(W, p.x_cm + p.w_cm + half),
+                             min(H, p.y_cm + p.h_cm + half)))
+        item_area += roll_item_area
+        gap_area += max(0.0, _rect_union_area(expanded) - roll_item_area)
+        r, i, _ = _roll_void(roll)
+        right_area += r
+        internal_area += i
+    if total_area <= 0:
+        return None
+    avg_right = right_area / used_length if used_length > 0 else 0.0
+    narrow_area = 0.0
+    narrow_count = 0
+    for roll in layout.rolls:
+        for p in roll.placements:
+            if min(p.w_cm, p.h_cm) <= avg_right + 1e-9:
+                narrow_area += p.w_cm * p.h_cm
+                narrow_count += 1
+    fillable = min(right_area, narrow_area)
+    return LayoutCapEstimate(
+        gap_ratio=gap_area / total_area,
+        right_ratio=right_area / total_area,
+        internal_ratio=internal_area / total_area,
+        avg_right_width_cm=avg_right,
+        narrow_area_cm2=narrow_area,
+        narrow_count=narrow_count,
+        cap_utilization=min(1.0, item_area / total_area + fillable / total_area),
+        optimistic_utilization=min(
+            1.0, item_area / total_area + fillable / total_area + internal_area / total_area),
+    )
 
 
 def unplaced_reason(it, layout: "LayoutResult") -> str:
@@ -99,6 +242,21 @@ def build_report_text(layout: LayoutResult, scan: Optional[ScanResult] = None,
         add("  卷内空档（不含卷尾）：%.2f㎡（%.1f%%）"
             % (layout.interior_free_area_cm2 / 10000.0, ratio * 100))
         add("  卷尾剩余（不计入利用率）：%s" % _fmt_len(layout.tail_available_cm))
+        cap = estimate_layout_cap(layout)
+        if cap is not None:
+            add("  空档构成：右侧空带 %.1f%%，内部/整段空白 %.1f%%（3mm 间隙单独统计约 %.1f%%）"
+                % (cap.right_ratio * 100, cap.internal_ratio * 100, cap.gap_ratio * 100))
+            add("  右侧空带平均宽 %.1f cm；短边 ≤ %.1f cm 的已排图稿 %d 张（共 %.2f㎡）"
+                % (cap.avg_right_width_cm, cap.avg_right_width_cm,
+                   cap.narrow_count, cap.narrow_area_cm2 / 10000.0))
+            add("  回填估算（当前排法，非全局上限）：仅右侧窄带 %s · 内部也全填 %s"
+                % (_fmt_util(cap.cap_utilization), _fmt_util(cap.optimistic_utilization)))
+            add("  说明：只估算现有已排图稿在当前排法下的局部回填能力；换层重排可能更高，"
+                "不能据此判定全局上限。“补图建议”的可达值按新增理想补图计算，口径不同。")
+            if layout.overall_utilization < 0.97 and cap.optimistic_utilization < 0.97:
+                add("  按当前排法，局部回填估算为 %s；若要达到 97%%-98%%，需要改变高度分层、"
+                    "跨页换图或复用已有人工列骨架，需另行搜索验证。"
+                    % _fmt_util(cap.optimistic_utilization))
     add("  排版耗时：%.1f 秒" % layout.elapsed_sec)
     if scan is not None:
         add("  文件夹标注：%s" % scan.folder_note)
@@ -290,12 +448,24 @@ def build_report_html(layout: LayoutResult, scan: Optional[ScanResult] = None,
             % (_fmt_util(layout.original_utilization), layout.filler_packed_count))
     summary_rows.append(("利用率", "　".join(util_value_parts)))
     # 卷内空档：如果空档很小（<1%），不展示，避免噪音
+    cap = None
     if layout.rolls:
         ratio = (layout.interior_free_area_cm2 /
                  max(1.0, layout.roll_width_cm * layout.total_used_length_cm))
         if ratio >= 0.01:
             summary_rows.append(("卷内空档", "%.2f㎡（%.1f%%）　整体利用率 <b>%s</b>"
                                  % (layout.interior_free_area_cm2 / 10000.0, ratio * 100,
+                                    _fmt_util(layout.overall_utilization))))
+        cap = estimate_layout_cap(layout)
+        if cap is not None:
+            summary_rows.append(("空档构成",
+                                 "右侧空带 %.1f%% · 内部 %.1f%% · 3mm 间隙另计 %.1f%%"
+                                 % (cap.right_ratio * 100, cap.internal_ratio * 100,
+                                    cap.gap_ratio * 100)))
+            summary_rows.append(("局部回填估算",
+                                 "仅右侧 <b>%s</b> · 内部全填 <b>%s</b>（当前 %s，非全局上限）"
+                                 % (_fmt_util(cap.cap_utilization),
+                                    _fmt_util(cap.optimistic_utilization),
                                     _fmt_util(layout.overall_utilization))))
     summary_rows.append(("张数核对", count_text))
     h.append("<table cellspacing='1' cellpadding='0' bgcolor='#edf1f6' style='%s;margin-bottom:14px;'>" % css_table)
@@ -306,6 +476,11 @@ def build_report_html(layout: LayoutResult, scan: Optional[ScanResult] = None,
                  % (label_cell + " bgcolor='#f4f7fb'", k,
                     "style='%s' bgcolor='%s'" % (css_td, row_bg), v))
     h.append("</table>")
+    if cap is not None:
+        h.append("<p style='margin:-6px 0 12px 0;color:#7a8494;font-size:9pt;line-height:1.6;'>"
+                 "回填估算：仅右侧窄带＝只用现有窄图回填右侧空带；内部全填＝再把内部空档全部视为可填。"
+                 "该估算基于当前排法，不含整体换层重排，不是严格的全局上界。"
+                 "下方“补图建议”中的可达值按新增理想补图计算，与此处口径不同。</p>")
 
     # ---- 补图建议区 ----
     plan = plan_fillers(layout) if layout.overall_utilization < UTIL_TARGET else None
