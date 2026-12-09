@@ -638,13 +638,21 @@ def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec
     # 勾选切割树优化时，先把全部图稿按一条卷整体排，再按页长切成页；
     # 同时保留原有逐页流程，最后两者取总用布更短者，保证不会比关闭更差。
     if cpsat_cutting and len(pending) > 1:
-        from .packer import _PackResult, _Packed
+        from .packer import _PackResult, _Packed, _fast_used
         area_all = sum(i.area_cm2 for i in pending)
         n_est = max(1, math.ceil(area_all / (width_cm * page_cm)))
-        # 估算完美装箱所需高度（按 5% 余量）。一页能排下时不走全局路径，
-        # 保持原逐页流程（单页排版质量最好）；只有确实需要多页时才启用。
+        # 面积下界（按 5% 余量）只说明「理论上一页可能装下」；贪心实际排不下时
+        # 逐页流程仍会落成两页，且容易把长条图挤到尾页造成整页物料浪费。
+        # 这里再做一次 0.1s 级快速试排核验：装不进当前页长同样启用全局路径。
         need_h = area_all / max(1e-9, width_cm) / 0.95
-        if need_h > page_cm:
+        fast_fits = _fast_used(
+            [_ItemRect(i, cm_to_units(i.actual_w_cm), cm_to_units(i.actual_h_cm))
+             for i in pending],
+            cm_to_units(width_cm), cm_to_units(page_cm), cm_to_units(gap_cm)) is not None
+        # 新增核验只在预算足够时启用：自动搜索的短扰动轮（<60s）继续走原
+        # 逐页流程，避免全局候选把短轮次的时间耗光；深层首轮（130s）与
+        # 60 秒档仍能获得全局整体排布候选。
+        if need_h > page_cm or (not fast_fits and budget_sec >= 60):
             mult = min(n_est + 1, 8)
             L_global = page_cm * mult
             # 全局切页候选内部会触发多次 build_layout（各自又含基线与 CP-SAT
@@ -657,7 +665,8 @@ def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec
                 progress('正在整体排版后切页（全局卷长 %.0f mm）…' % (L_global * 10))
             gl = build_layout(replace(scan, items=pending), width_cm, L_global, gap_cm,
                               budget_sec=global_budget, single_roll=True,
-                              cpsat_cutting=True, progress=progress)
+                              cpsat_cutting=True, progress=progress,
+                              use_patterns=False)
             placed = [p for r in gl.rolls for p in r.placements]
             if len(placed) == len(pending) and not gl.unplaced:
                 packed_global = _PackResult(
@@ -692,7 +701,8 @@ def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec
         current = build_layout(replace(scan, items=pending), width_cm, page_cm, gap_cm,
                                budget_sec=page_budget, single_roll=True,
                                cpsat_cutting=page_cpsat > 0,
-                               cpsat_budget=page_cpsat)
+                               cpsat_budget=page_cpsat,
+                               use_patterns=False)
         if not current.rolls or not current.rolls[0].placements:
             break
         page = replace(current.rolls[0], index=len(pages) + 1)
@@ -727,7 +737,8 @@ def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec
                                        budget_sec=min(per_page_budget, remaining()) if deadline else 0.0,
                                        single_roll=True,
                                        cpsat_cutting=merge_cpsat > 0,
-                                       cpsat_budget=merge_cpsat)
+                                       cpsat_budget=merge_cpsat,
+                                       use_patterns=False)
         if combined_layout.rolls and combined_layout.rolls[0].placements:
             new_page = combined_layout.rolls[0]
             if len(new_page.placements) == len(combined_items):

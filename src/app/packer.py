@@ -18,7 +18,7 @@ import os
 import random
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable, List, Optional, Sequence, Tuple
 
 from .models import (
@@ -3740,7 +3740,8 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
                  budget_sec: float = 10.0,
                  single_roll: bool = False,
                  cpsat_cutting: Optional[bool] = None,
-                 cpsat_budget: Optional[float] = None) -> LayoutResult:
+                 cpsat_budget: Optional[float] = None,
+                 use_patterns: bool = True) -> LayoutResult:
     """排版入口。
 
     cpsat_cutting：是否尝试 CP-SAT 切割树候选。None 时回落到环境变量开关
@@ -3748,6 +3749,8 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
     预算运行，只在结果更优时替换，因此开启不会比关闭更差。
     cpsat_budget：单次候选的独立预算（秒）。None 时按外层预算的 15% 缩放，
     上限仍为 _CPSAT_CUTTING_BUDGET；显式传值（多页按整轮池分配）优先。
+    use_patterns：单卷模式下是否尝试列骨架模式候选。多页模式内部逐页调用时
+    关闭，由 build_fixed_pages 统一做骨架匹配；顶层单卷调用默认开启。
     """
     cpsat_enabled = (ENABLE_CPSAT_CUTTING if cpsat_cutting is None
                      else bool(cpsat_cutting))
@@ -3772,7 +3775,8 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
     if single_roll and budget_sec > 5.0 and baseline_budget >= 0.5:
         baseline_result = build_layout(scan, roll_width_cm, roll_length_cm, gap_cm,
                                        progress=progress, budget_sec=baseline_budget,
-                                       single_roll=True, cpsat_cutting=False)
+                                       single_roll=True, cpsat_cutting=False,
+                                       use_patterns=False)
     _tls.trials = 0
     W = cm_to_units(roll_width_cm)
     L = cm_to_units(roll_length_cm)
@@ -3801,6 +3805,7 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
             )
 
     rolls: List[RollLayout] = []
+    pattern_note = ""
     names = {"lanes": "车道整带（装满优先）", "lanes_h": "车道整带（压短优先）",
              "maxrects": "填充压实"}
 
@@ -3820,6 +3825,54 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
             # （只接受更短的布局），否则起排阶段会用光预算、压实阶段没有时间。
             seed_budget = (_left() * 0.68) if budget_sec > 0 else 0.0
             packed = _pack_single_roll(rects, W, L, gap, seed_budget, progress)
+        # 列骨架模式（单卷）：只重排本卷已放入的图稿集合，装不下的图仍留在
+        # unplaced，不改变「本卷排入面积优先」的选优口径。候选只在物料严格
+        # 更省时替换，异常静默回退，保证不劣于原算法。放在分治 CP-SAT 之前，
+        # 用独立小预算，避免后面的 CP-SAT 把剩余时间吃光导致骨架从不生效。
+        if (use_patterns and not uniform_fast and budget_sec >= 10
+                and packed.placements):
+            try:
+                from .skeleton_patterns import best_pattern_match
+                from . import skeleton_stats
+                placed_items = [p.item for p in packed.placements]
+                pattern_budget = min(3.0, max(0.8, budget_sec * 0.08))
+                match = best_pattern_match(replace(scan, items=placed_items),
+                                           roll_width_cm, roll_length_cm, gap_cm,
+                                           pattern_budget, max_pages=1)
+                if match is not None:
+                    pg = match["pages"][0]
+                    cand = _PackResult(
+                        [_Packed(p.item, cm_to_units(p.x_cm), cm_to_units(p.y_cm),
+                                 cm_to_units(p.w_cm), cm_to_units(p.h_cm), p.rotated)
+                         for p in pg.placements],
+                        [], list(packed.unplaced), cm_to_units(pg.used_length_cm))
+                    batch = getattr(getattr(scan, "folder", None), "name", "未知批次")
+                    try:
+                        skeleton_stats.record_attempt(
+                            match["name"], batch, match["utilization"],
+                            match["added"], match["removed"])
+                    except Exception:
+                        pass
+                    if (_layout_is_valid(cand, W, L, gap)
+                            and (-cand.packed_area, -len(cand.placements),
+                                 cand.used_height) <
+                                (-packed.packed_area, -len(packed.placements),
+                                 packed.used_height)):
+                        packed = cand
+                        pattern_note = "列骨架模式（%s）" % (
+                            match.get("name") or "自动模式")
+                        try:
+                            skeleton_stats.record_adoption(
+                                match["name"], batch, match["utilization"],
+                                match["added"], match["removed"])
+                        except Exception:
+                            pass
+                        if progress:
+                            progress("采用列骨架模式（单卷）：%s，用布 %.1fcm"
+                                     % (match.get("name") or "自动模式",
+                                        units_to_cm(packed.used_height)))
+            except Exception:
+                pass
         # 分治 CP-SAT 起点：用原始 rects 从零构造（不受贪心旋转影响），
         # 按长边降序 + 面积平衡拆成 6 组，每组 CP-SAT 求最优后纵向堆叠。
         # 必须在第一次 _pack_single_roll 之后立刻调用（不要放在里面），
@@ -3834,6 +3887,7 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
                 if cand is not None and cand.used_height > 0:
                     if cand.used_height < packed.used_height:
                         packed = cand
+                        pattern_note = ""
                         if progress:
                             progress("分治 CP-SAT 起点: %.2f cm → %.2f cm" %
                                      (units_to_cm(packed.used_height),
@@ -3849,6 +3903,7 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
             if (-base_packed.packed_area, -len(base_packed.placements), base_packed.used_height) < \
                     (-packed.packed_area, -len(packed.placements), packed.used_height):
                 packed = base_packed
+                pattern_note = ""
         # 可选候选：CP-SAT 切割树（分层带 + 带内精确列分配）。
         # 独立预算：在主流程全部阶段跑完后才执行，额外最多占用
         # cpsat_budget 秒，不占用、也不改变主流程任何阶段的预算分配，
@@ -3886,6 +3941,7 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
                                                  cand.used_height)
                         else:
                             packed = cand
+                        pattern_note = ""
             except Exception:
                 pass  # CP-SAT 切割树异常不影响主流程
         packed_rolls = [packed] if packed.placements else []
@@ -4134,6 +4190,7 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
         geom_bound_length_cm=units_to_cm(geom_bound),
         search_trials=getattr(_tls, "trials", 0),
         single_roll=single_roll,
+        pattern_source=pattern_note,
     )
     if baseline_result is not None:
         baseline_key = (-baseline_result.packed_area_cm2, -baseline_result.packed_count,
