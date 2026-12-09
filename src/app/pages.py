@@ -806,6 +806,21 @@ def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec
         # 最终收尾：把尾页图稿塞进前页已有的纯空隙（零冲突），放在所有候选
         # 生成之后，避免提前改页面数而屏蔽全局/跨页候选。
         pages = _stuff_tail_into_holes(pages, width_cm, page_cm, gap_cm)
+    if not single_roll and pages:
+        # 列骨架模板：人工/已验证的多页布局按图稿尺寸签名复用。
+        # 只接受物料严格更省的方案，模板校验失败时保持原结果。
+        try:
+            from .layout_templates import best_template_pages
+            tpl_pages = best_template_pages(scan, width_cm, page_cm, gap_cm)
+            if tpl_pages is not None and (
+                    _material_cost_cm(tpl_pages, page_cm) <
+                    _material_cost_cm(pages, page_cm) - 0.001):
+                pages = tpl_pages
+                pending = []
+                if progress:
+                    progress('采用列骨架模板：%d 页' % len(pages))
+        except Exception:
+            pass
     if pages:
         pages[-1] = replace(pages[-1], max_length_cm=pages[-1].used_length_cm)
     unplaced = [i for i in scan.items if not i.excluded and (id(i) in oversized_ids or i in pending)]
