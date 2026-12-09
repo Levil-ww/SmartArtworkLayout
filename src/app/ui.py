@@ -1382,22 +1382,15 @@ class MainWindow(QMainWindow):
         self.spin_gap.setSuffix(" mm")
         self.spin_gap.setFixedWidth(86)
         row2.addWidget(self.spin_gap)
-        row2.addWidget(QLabel("搜索预算"))
+        # 搜索预算与切割树优化使用程序默认值（自动搜索 + 切割树开启），
+        # 不在界面展示，避免用户误操作。
         self.combo_budget = QComboBox()
         self.combo_budget.addItems(["自动搜索", "关闭", "3 秒", "5 秒", "10 秒", "20 秒", "60 秒"])
         self.combo_budget.setCurrentText("自动搜索")
-        self.combo_budget.setFixedWidth(90)
-        self.combo_budget.setToolTip("自动搜索会逐轮加大搜索预算；达到 95% 且连续 4 轮未改进，"
-                                     "或搜索达到 150 秒后自动采用最佳方案。低于 95% 时会继续加深搜索，"
-                                     "也可随时点「停止并采用最优」。")
-        row2.addWidget(self.combo_budget)
+        self.combo_budget.setVisible(False)
         self.chk_cpsat = QCheckBox("切割树优化")
-        self.chk_cpsat.setToolTip("额外用 CP-SAT 切割树尝试更紧凑排布。\n"
-                                  "单页模式每轮最多约 10 秒；多页模式逐页尝试、整轮合计最多约 20 秒。\n"
-                                  "只在结果更优时采用，不会让原有排版结果变差。\n"
-                                  "默认开启；如需完全复现旧结果可取消勾选。")
         self.chk_cpsat.setChecked(True)
-        row2.addWidget(self.chk_cpsat)
+        self.chk_cpsat.setVisible(False)
         row2.addWidget(QLabel("排版模式"))
         self.combo_mode = QComboBox()
         self.combo_mode.addItems(["多页", "单页"])
@@ -1596,7 +1589,7 @@ class MainWindow(QMainWindow):
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
         splitter.setStretchFactor(2, 0)
-        splitter.setSizes([600, 900, 350])
+        splitter.setSizes([700, 880, 350])
         root.addWidget(splitter, 1)
 
         # 底部
@@ -1990,8 +1983,9 @@ class MainWindow(QMainWindow):
                                               single_roll=not page_mode, continuous=continuous,
                                               page_mode=page_mode,
                                               cpsat_cutting=self.chk_cpsat.isChecked())
-        self.btn_stop_layout.setVisible(continuous)
-        self.btn_stop_layout.setEnabled(True)
+        # 「停止并采用最优」不再展示：自动搜索会自行收敛并在时限后采用最佳方案。
+        self.btn_stop_layout.setVisible(False)
+        self.btn_stop_layout.setEnabled(False)
         self.layout_worker.progress.connect(self.lbl_status.setText)
         self.layout_worker.done.connect(self._on_layout_worker_done)
         self.layout_worker.failed.connect(self._layout_failed)
