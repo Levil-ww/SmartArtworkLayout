@@ -616,10 +616,14 @@ def _worth_solving(mapping, width_cm: float, page_cm: float, gap_cm: float):
 
     返回 (是否继续求解, 贪心合法布局或 None)。
     """
+    area = sum(p.w_cm * p.h_cm for page in mapping.values() for p in page)
+    capacity = width_cm * page_cm * max(1, len(mapping))
+    # 面积极限：即使完美铺满也达不到阈值，说明模式页数与图量不匹配。
+    if capacity > 0 and area / capacity < _MIN_MIGRATION_UTIL:
+        return False, None
     greedy = _greedy_pages(mapping, width_cm, page_cm, gap_cm)
     if greedy is None:
         return True, None
-    area = sum(p.w_cm * p.h_cm for page in mapping.values() for p in page)
     material = _material_cm(greedy, page_cm)
     util = area / (width_cm * material) if material > 0 and width_cm > 0 else 0.0
     return util >= _MIN_MIGRATION_UTIL, greedy
