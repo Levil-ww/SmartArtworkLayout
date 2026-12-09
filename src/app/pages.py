@@ -146,6 +146,15 @@ def _page_quality_key(pages):
     return penalty, sum(r.used_length_cm for r in pages)
 
 
+def _page_material_cm(pages):
+    """多页最终结果的实际物料长度：中间页按满页长计，末页已截为实际用布。
+
+    逐页利用率会把「末页只放几张图」判为很差，但物料其实更省；优劣比较
+    必须先看真实用布，再比逐页利用率（见 quality_key / anytime）。
+    """
+    return sum(r.max_length_cm for r in pages)
+
+
 def _could_fit_single_page(items, width_cm, page_cm, gap_cm):
     """Necessary area bound including the space between rectangles."""
     W, L, gap = map(cm_to_units, (width_cm, page_cm, gap_cm))
