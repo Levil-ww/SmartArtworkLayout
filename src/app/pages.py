@@ -815,20 +815,37 @@ def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec
         # 最终收尾：把尾页图稿塞进前页已有的纯空隙（零冲突），放在所有候选
         # 生成之后，避免提前改页面数而屏蔽全局/跨页候选。
         pages = _stuff_tail_into_holes(pages, width_cm, page_cm, gap_cm)
+    source_note = ""
     if not single_roll and pages:
         # P1 列骨架模式：只复用 x/页骨架，y 用 CP-SAT 重解。
         # 尺寸完全匹配才套用；失败或无提升时保持原结果。
         try:
-            from .skeleton_patterns import best_pattern_pages
+            from .skeleton_patterns import best_pattern_match
+            from . import skeleton_stats
             pattern_budget = min(5.0, max(1.0, budget_sec * 0.2)) if budget_sec > 0 else 0.0
-            pattern_pages = best_pattern_pages(scan, width_cm, page_cm, gap_cm, pattern_budget)
-            if pattern_pages is not None and (
-                    _material_cost_cm(pattern_pages, page_cm) <
-                    _material_cost_cm(pages, page_cm) - 0.001):
-                pages = pattern_pages
-                pending = []
-                if progress:
-                    progress('采用列骨架模式：%d 页' % len(pages))
+            match = best_pattern_match(scan, width_cm, page_cm, gap_cm, pattern_budget)
+            if match is not None:
+                batch = getattr(getattr(scan, "folder", None), "name", "未知批次")
+                try:
+                    skeleton_stats.record_attempt(
+                        match["name"], batch, match["utilization"],
+                        match["added"], match["removed"])
+                except Exception:
+                    pass
+                pattern_pages = match["pages"]
+                if (_material_cost_cm(pattern_pages, page_cm) <
+                        _material_cost_cm(pages, page_cm) - 0.001):
+                    pages = pattern_pages
+                    pending = []
+                    source_note = "列骨架模式（%s）" % (match.get("name") or "自动模式")
+                    try:
+                        skeleton_stats.record_adoption(
+                            match["name"], batch, match["utilization"],
+                            match["added"], match["removed"])
+                    except Exception:
+                        pass
+                    if progress:
+                        progress('采用列骨架模式：%d 页' % len(pages))
         except Exception:
             pass
     if not single_roll and pages:
@@ -842,6 +859,7 @@ def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec
                     _material_cost_cm(pages, page_cm) - 0.001):
                 pages = tpl_pages
                 pending = []
+                source_note = "列骨架模板"
                 if progress:
                     progress('采用列骨架模板：%d 页' % len(pages))
         except Exception:
@@ -857,4 +875,5 @@ def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec
                         excluded=excluded, suggestions=[], expected_count=scan.expected_count,
                         warnings=warnings, roll_width_cm=width_cm, roll_length_cm=page_cm,
                         gap_cm=gap_cm, elapsed_sec=time.monotonic()-started,
-                        search_trials=trials, page_mode=True)
+                        search_trials=trials, page_mode=True,
+                        pattern_source=source_note)

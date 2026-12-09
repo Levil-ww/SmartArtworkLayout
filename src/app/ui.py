@@ -1032,7 +1032,7 @@ class SkeletonPatternDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("骨架模式")
-        self.resize(680, 470)
+        self.resize(900, 720)
         from .skeleton_cluster import (auto_pattern_dir, config_path, history_dir,
                                        load_config, save_config)
         self._auto_pattern_dir = auto_pattern_dir
@@ -1073,20 +1073,49 @@ class SkeletonPatternDialog(QDialog):
         self.lbl_status.setWordWrap(True)
         layout.addWidget(self.lbl_status)
 
-        self.table = QTableWidget(0, 6)
+        self.table = QTableWidget(0, 9)
         self.table.setHorizontalHeaderLabels(
-            ["名称", "利用率", "图数", "页数", "列数", "长条短边(cm)"])
+            ["名称", "利用率", "图数", "页数", "列数", "长条短边(cm)",
+             "候选/采用", "加/删列", "最近批次"])
         self.table.verticalHeader().setVisible(False)
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
-        self.table.setColumnWidth(0, 180)
-        self.table.setColumnWidth(1, 76)
-        self.table.setColumnWidth(2, 60)
-        self.table.setColumnWidth(3, 60)
-        self.table.setColumnWidth(4, 60)
+        self.table.setColumnWidth(0, 170)
+        self.table.setColumnWidth(1, 70)
+        self.table.setColumnWidth(2, 55)
+        self.table.setColumnWidth(3, 50)
+        self.table.setColumnWidth(4, 50)
+        self.table.setColumnWidth(5, 160)
+        self.table.setColumnWidth(6, 90)
+        self.table.setColumnWidth(7, 65)
+        self.table.setColumnWidth(8, 150)
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.setMaximumHeight(180)
         layout.addWidget(self.table, 1)
+
+        batch_row = QHBoxLayout()
+        batch_row.addWidget(QLabel("按批次查看"))
+        self.combo_batch = QComboBox()
+        self.combo_batch.setMinimumWidth(240)
+        self.combo_batch.currentIndexChanged.connect(self._fill_events)
+        batch_row.addWidget(self.combo_batch)
+        batch_row.addStretch(1)
+        layout.addLayout(batch_row)
+
+        self.event_table = QTableWidget(0, 6)
+        self.event_table.setHorizontalHeaderLabels(
+            ["时间", "批次", "模式", "动作", "利用率", "加/删列"])
+        self.event_table.verticalHeader().setVisible(False)
+        self.event_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.event_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.event_table.setColumnWidth(0, 145)
+        self.event_table.setColumnWidth(1, 220)
+        self.event_table.setColumnWidth(2, 150)
+        self.event_table.setColumnWidth(3, 55)
+        self.event_table.setColumnWidth(4, 70)
+        self.event_table.horizontalHeader().setStretchLastSection(True)
+        self.event_table.setMaximumHeight(160)
+        layout.addWidget(self.event_table, 1)
 
         btns = QHBoxLayout()
         self.btn_refresh = QPushButton("立即增量刷新")
@@ -1096,11 +1125,17 @@ class SkeletonPatternDialog(QDialog):
         self.btn_full.clicked.connect(lambda: self._refresh(True))
         self.btn_open = QPushButton("打开模式目录")
         self.btn_open.clicked.connect(self._open_dir)
+        self.btn_clear = QPushButton("清空统计")
+        self.btn_clear.clicked.connect(self._clear_stats)
+        self.btn_export = QPushButton("导出统计…")
+        self.btn_export.clicked.connect(self._export_stats)
         b_close = QPushButton("关闭")
         b_close.clicked.connect(self.accept)
         btns.addWidget(self.btn_refresh)
         btns.addWidget(self.btn_full)
         btns.addWidget(self.btn_open)
+        btns.addWidget(self.btn_clear)
+        btns.addWidget(self.btn_export)
         btns.addStretch(1)
         btns.addWidget(b_close)
         layout.addLayout(btns)
@@ -1114,8 +1149,10 @@ class SkeletonPatternDialog(QDialog):
         try:
             from .skeleton_patterns import load_patterns
             from .skeleton_cluster import load_config
+            from .skeleton_stats import load_stats
             cfg = load_config()
             patterns = load_patterns()
+            stats = load_stats().get("patterns", {})
             try:
                 history_count = len(list(self._history_dir().glob("*.json")))
             except OSError:
@@ -1129,13 +1166,28 @@ class SkeletonPatternDialog(QDialog):
                     except (TypeError, ValueError):
                         pass
                 util = p.get("source_utilization")
+                name = str(p.get("name") or "未命名")
+                st = stats.get(name) or {}
+                attempts = int(st.get("attempts", 0) or 0)
+                adopted = int(st.get("adopted", 0) or 0)
+                if attempts:
+                    rate = int(round(adopted * 100.0 / attempts))
+                    hit = "%d/%d %d%%" % (attempts, adopted, rate)
+                else:
+                    hit = "-"
+                delta = ("%d/%d" % (int(st.get("added", 0) or 0),
+                                   int(st.get("removed", 0) or 0))
+                         if st else "-")
                 values = [
-                    str(p.get("name") or "未命名"),
+                    name,
                     ("%.1f%%" % (float(util) * 100)) if util is not None else "-",
                     str(len(p.get("items") or [])),
                     str(pages),
                     str(len(p.get("columns") or [])),
                     ", ".join("%g" % float(v) for v in (p.get("long_bar_widths") or [])),
+                    hit,
+                    delta,
+                    str(st.get("last_batch") or "-"),
                 ]
                 row = self.table.rowCount()
                 self.table.insertRow(row)
@@ -1144,11 +1196,78 @@ class SkeletonPatternDialog(QDialog):
             self.lbl_status.setText(
                 "当前：历史布局 %d 个，已加载骨架模式 %d 个。\n"
                 "阈值 %.0f%%，最少 %d 张；保存新布局后自动增量刷新。\n"
+                "仅多页模式生效（单页模式不套用骨架）。\n"
                 "缓存：%s" % (history_count, len(patterns), cfg["threshold"] * 100,
                               cfg["min_items"], self._config_path())
             )
+            self._fill_events()
         except Exception as exc:
             self.lbl_status.setText("读取骨架模式失败：%s" % exc)
+
+    def _fill_events(self):
+        try:
+            from .skeleton_stats import load_stats
+            events = load_stats().get("events", [])
+            current = self.combo_batch.currentData()
+            batches = sorted({str(e.get("batch", "")) for e in events
+                              if e.get("batch")})
+            self.combo_batch.blockSignals(True)
+            self.combo_batch.clear()
+            self.combo_batch.addItem("全部批次", None)
+            for batch in batches:
+                self.combo_batch.addItem(batch, batch)
+            idx = self.combo_batch.findData(current)
+            self.combo_batch.setCurrentIndex(max(0, idx))
+            self.combo_batch.blockSignals(False)
+
+            selected = self.combo_batch.currentData()
+            shown = [e for e in events
+                     if selected is None or e.get("batch") == selected]
+            self.event_table.setRowCount(0)
+            for e in reversed(shown):
+                values = [
+                    str(e.get("time", "")),
+                    str(e.get("batch", "")),
+                    str(e.get("name", "")),
+                    str(e.get("action", "")),
+                    "%.1f%%" % (float(e.get("utilization", 0.0)) * 100),
+                    "%d/%d" % (int(e.get("added", 0)), int(e.get("removed", 0))),
+                ]
+                row = self.event_table.rowCount()
+                self.event_table.insertRow(row)
+                for col, value in enumerate(values):
+                    self.event_table.setItem(row, col, QTableWidgetItem(value))
+        except Exception:
+            pass
+
+    def _clear_stats(self):
+        if QMessageBox.question(
+                self, "清空统计",
+                "确定清空所有骨架模式的命中、采用和批次记录吗？",
+                QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
+            return
+        try:
+            from .skeleton_stats import clear_stats
+            clear_stats()
+            self._update_status()
+        except Exception as exc:
+            QMessageBox.warning(self, "清空失败", str(exc))
+
+    def _export_stats(self):
+        try:
+            from datetime import datetime
+            from .skeleton_stats import export_stats
+            default = "skeleton_stats_%s.json" % datetime.now().strftime("%Y%m%d")
+            path, _ = QFileDialog.getSaveFileName(
+                self, "导出骨架统计", default, "JSON (*.json)")
+            if not path:
+                return
+            if export_stats(path):
+                QMessageBox.information(self, "导出完成", "统计已导出到：\n%s" % path)
+            else:
+                QMessageBox.warning(self, "导出失败", "无法写入文件：%s" % path)
+        except Exception as exc:
+            QMessageBox.warning(self, "导出失败", str(exc))
 
     def _refresh(self, force: bool):
         threshold, min_items = self._values()

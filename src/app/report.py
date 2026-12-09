@@ -258,6 +258,8 @@ def build_report_text(layout: LayoutResult, scan: Optional[ScanResult] = None,
                     "跨页换图或复用已有人工列骨架，需另行搜索验证。"
                     % _fmt_util(cap.optimistic_utilization))
     add("  排版耗时：%.1f 秒" % layout.elapsed_sec)
+    if getattr(layout, "pattern_source", ""):
+        add("  方案来源：%s" % layout.pattern_source)
     if scan is not None:
         add("  文件夹标注：%s" % scan.folder_note)
         if scan.expected_count is not None:
@@ -467,6 +469,8 @@ def build_report_html(layout: LayoutResult, scan: Optional[ScanResult] = None,
                                  % (_fmt_util(cap.cap_utilization),
                                     _fmt_util(cap.optimistic_utilization),
                                     _fmt_util(layout.overall_utilization))))
+    if getattr(layout, "pattern_source", ""):
+        summary_rows.append(("方案来源", layout.pattern_source))
     summary_rows.append(("张数核对", count_text))
     h.append("<table cellspacing='1' cellpadding='0' bgcolor='#edf1f6' style='%s;margin-bottom:14px;'>" % css_table)
     label_cell = css_td + "color:#5b6676;width:36%;"

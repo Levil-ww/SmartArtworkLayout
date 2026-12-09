@@ -269,6 +269,7 @@ class LayoutResult:
     page_mode: bool = False
     filler_indices: List[int] = field(default_factory=list)
     original_utilization: Optional[float] = None
+    pattern_source: str = ""       # 本次采用的骨架模式/模板来源，空表示原算法
 
     @property
     def filler_count(self) -> int:
