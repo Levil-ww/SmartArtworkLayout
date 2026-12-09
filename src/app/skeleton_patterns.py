@@ -54,6 +54,10 @@ def extract_pattern(layout, name: str, note: str = "") -> dict:
 
 
 def pattern_dirs() -> List[Path]:
+    # 测试/A-B 验证可指定单一快照目录，避免并发刷新导致结果漂移。
+    override = os.environ.get("AUTOLAYOUT_PATTERN_DIR")
+    if override:
+        return [Path(override)]
     dirs: List[Path] = []
     here = Path(__file__).resolve()
     if len(here.parents) >= 3:
