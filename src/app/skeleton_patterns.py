@@ -77,7 +77,7 @@ def load_patterns() -> List[dict]:
     for directory in pattern_dirs():
         if not directory.is_dir():
             continue
-        for path in sorted(directory.glob("*" + PATTERN_SUFFIX)):
+        for path in sorted(directory.rglob("*" + PATTERN_SUFFIX)):
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
