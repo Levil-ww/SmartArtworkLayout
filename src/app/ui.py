@@ -1196,7 +1196,7 @@ class SkeletonPatternDialog(QDialog):
             self.lbl_status.setText(
                 "当前：历史布局 %d 个，已加载骨架模式 %d 个。\n"
                 "阈值 %.0f%%，最少 %d 张；保存新布局后自动增量刷新。\n"
-                "仅多页模式生效（单页模式不套用骨架）。\n"
+                "多页模式与单卷模式生效；列宽/列位置会按当前批次重新压实。\n"
                 "缓存：%s" % (history_count, len(patterns), cfg["threshold"] * 100,
                               cfg["min_items"], self._config_path())
             )

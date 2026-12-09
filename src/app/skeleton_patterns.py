@@ -1,8 +1,9 @@
 """P1 列骨架模式：保存已验证布局的 x/页骨架，用 CP-SAT 重新解 y。
 
-与完整模板的区别：模式只要求 x 和页号，y 由 CP-SAT 在当前图稿上重新求解，
-因此可以在同尺寸批次上压缩页高；尺寸完全匹配时才套用，避免错误迁移。
-注意：目前仅在多页模式（build_fixed_pages）中启用，单页模式不套用骨架。
+与完整模板的区别：模式只要求 x 和页号，y 由 CP-SAT 在当前图稿上重新求解。
+P9 起支持列结构重排：保留列数量，但列宽按实际图稿收缩/放宽，列 x 重新压实，
+同一页内允许图在列间按宽度重新分配，因此可用于尺寸组合不完全一致的批次。
+在多页模式（build_fixed_pages）与单卷模式（build_layout 单卷）中均可生效。
 """
 from __future__ import annotations
 
@@ -16,6 +17,10 @@ from typing import List, Optional, Tuple
 from .models import Placement, RollLayout
 
 PATTERN_SUFFIX = ".json"
+
+# P9 列宽放宽上限：只允许小幅超过模式列宽，避免把尺寸明显不匹配的图硬塞进窄列。
+_WIDEN_RATIO = 0.2
+_WIDEN_MIN_CM = 2.0
 
 
 def extract_pattern(layout, name: str, note: str = "") -> dict:
@@ -158,7 +163,7 @@ def _solve_y(pages: List[List[Placement]], width_cm: float, page_cm: float,
     # 固定种子 + 交织并行 + 确定性时间：同一输入/时限下结果可复现，
     # 避免「预算更大反而用布更长」。确定性时间按本机约 5 倍折算墙钟，
     # 墙钟上限仅作兜底，防止极慢机器卡住。
-    solver.parameters.max_time_in_seconds = max(2.0, time_limit * 1.5)
+    solver.parameters.max_time_in_seconds = max(1.0, time_limit * 1.5)
     solver.parameters.max_deterministic_time = max(0.1, time_limit * 0.2)
     solver.parameters.interleave_search = True
     solver.parameters.num_search_workers = 4
@@ -228,6 +233,162 @@ def _pattern_columns(pattern: dict, width_cm: float) -> List[dict]:
         groups.setdefault((page, x), []).append(w)
     return [{"page": k[0], "x_cm": float(k[1]), "width_cm": min(width_cm - k[1], max(v))}
             for k, v in sorted(groups.items()) if max(v) > 0 and k[1] < width_cm]
+
+
+def _item_orientations(item) -> List[Tuple[float, float, bool]]:
+    """图稿允许的两种朝向（原方向 + 90°），禁止缩放。"""
+    a, b = item.actual_w_cm, item.actual_h_cm
+    out = [(a, b, False)]
+    if abs(a - b) > 1e-9:
+        out.append((b, a, True))
+    return out
+
+
+def _score_better(a, b) -> bool:
+    """(页高, 页高合计, 总列宽) 严格更优。"""
+    for x, y in zip(a, b):
+        if x < y - 1e-9:
+            return True
+        if x > y + 1e-9:
+            return False
+    return False
+
+
+def _rebalance_columns(cols: List[List[tuple]], width_cm: float, page_cm: float,
+                       gap_cm: float, budget_steps: int) -> int:
+    """同一页内把图从最高列挪到更矮且放得下的列，只接受严格变好。
+
+    cols 元素为 (item, w, h, rotated)。保持列非空，因此列数不变。
+    返回剩余步数；返回负数表示初始列宽已超卷宽（非法）。
+    """
+    heights = [sum(it[2] for it in c) + gap_cm * max(0, len(c) - 1) for c in cols]
+    widths = [max((it[1] for it in c), default=0.0) for c in cols]
+
+    def total_width() -> float:
+        return sum(widths) + gap_cm * max(0, len(cols) - 1)
+
+    if total_width() > width_cm + 1e-6:
+        return -1
+    cur = (max(heights, default=0.0), sum(heights), total_width())
+    steps = 0
+    while steps < budget_steps:
+        cur_max = max(heights, default=0.0)
+        best = None
+        best_key = None
+        for si, src in enumerate(cols):
+            # 只有当前最高列里的图挪走才可能降低页高，避免无意义枚举。
+            if len(src) <= 1 or heights[si] < cur_max - 1e-9:
+                continue
+            old_src_w = widths[si]
+            for ii, (item, iw, ih, _rot) in enumerate(src):
+                new_src_h = heights[si] - ih - gap_cm
+                if abs(iw - old_src_w) <= 1e-9:
+                    new_src_w = max((it[1] for k, it in enumerate(src) if k != ii),
+                                    default=0.0)
+                else:
+                    new_src_w = old_src_w
+                for ti, dst in enumerate(cols):
+                    if ti == si:
+                        continue
+                    old_dst_w = widths[ti]
+                    for ow, oh, orot in _item_orientations(item):
+                        new_dst_w = max(old_dst_w, ow)
+                        new_dst_h = heights[ti] + oh + (gap_cm if dst else 0.0)
+                        tw = (sum(widths) - old_src_w - old_dst_w
+                              + new_src_w + new_dst_w
+                              + gap_cm * max(0, len(cols) - 1))
+                        if tw > width_cm + 1e-9:
+                            continue
+                        hs = list(heights)
+                        hs[si] = new_src_h
+                        hs[ti] = new_dst_h
+                        mh = max(hs)
+                        if mh > page_cm + 1e-9:
+                            continue
+                        sc = (mh, sum(hs), tw)
+                        if not _score_better(sc, cur):
+                            continue
+                        key = (round(sc[0], 6), round(sc[1], 6), round(sc[2], 6),
+                               si, ti, ii, 1 if orot else 0)
+                        if best_key is None or key < best_key:
+                            best_key = key
+                            best = (si, ti, ii, ow, oh, orot,
+                                    new_src_w, new_dst_w, hs, sc)
+        if best is None:
+            break
+        si, ti, ii, ow, oh, orot, snw, dnw, hs, sc = best
+        item = cols[si][ii][0]
+        cols[ti].append((item, ow, oh, orot))
+        del cols[si][ii]
+        widths[si], widths[ti] = snw, dnw
+        heights = hs
+        cur = sc
+        steps += 1
+    return budget_steps - steps
+
+
+def _recompose_mapping(mapping: dict[int, List[Placement]], width_cm: float,
+                       page_cm: float, gap_cm: float,
+                       max_steps: int = 400) -> Optional[dict[int, List[Placement]]]:
+    """P9 列结构重排：保持列数，重算列宽/列位置，允许图在列间重新分配。
+
+    列宽取该列实际图稿的最大宽度（不再固定为模式宽度），列 x 从左到右压实；
+    页内允许把图从最高列挪到更矮且放得下的列以降低页高。结果确定可复现。
+    返回 None 表示重排后不合法（如总列宽超过卷宽）。
+    """
+    out: dict[int, List[Placement]] = {}
+    for page in sorted(mapping):
+        groups: dict[float, List[Placement]] = {}
+        for p in mapping[page]:
+            groups.setdefault(round(p.x_cm, 2), []).append(p)
+        cols: List[List[tuple]] = []
+        for x in sorted(groups):
+            col = []
+            for p in groups[x]:
+                if p.w_cm > width_cm + 1e-9 or p.h_cm > page_cm + 1e-9:
+                    return None
+                col.append((p.item, p.w_cm, p.h_cm, bool(p.rotated)))
+            cols.append(col)
+        if not cols:
+            return None
+        # 每页独立步数上限；页内图数决定，跨页总和不会失控。
+        page_steps = max(20, len(mapping[page]) * 6)
+        steps_left = _rebalance_columns(cols, width_cm, page_cm, gap_cm,
+                                        min(max_steps, page_steps))
+        if steps_left < 0:
+            return None
+        widths = [max((it[1] for it in c), default=0.0) for c in cols]
+        if sum(widths) + gap_cm * max(0, len(cols) - 1) > width_cm + 1e-6:
+            return None
+        x = 0.0
+        page_out: List[Placement] = []
+        for col, col_w in zip(cols, widths):
+            y = 0.0
+            for item, w, h, rot in sorted(col, key=lambda t: (-t[2], -t[1], t[0].index)):
+                page_out.append(Placement(item=item, x_cm=x, y_cm=y,
+                                          w_cm=w, h_cm=h, rotated=rot))
+                y += h + gap_cm
+            if col:
+                y -= gap_cm
+            if y > page_cm + 1e-9:
+                return None
+            x += col_w + gap_cm
+        out[page] = page_out
+    return out
+
+
+def _mapping_pages(mapping: dict[int, List[Placement]], width_cm: float,
+                   page_cm: float, gap_cm: float) -> Optional[List[List[Placement]]]:
+    """把已带合法 y 的映射转成页列表并做整体合法性校验。"""
+    pages: List[List[Placement]] = []
+    for page in sorted(mapping):
+        placements = mapping[page]
+        if max((p.y_cm + p.h_cm for p in placements), default=0.0) > page_cm + 1e-6:
+            return None
+        pages.append(placements)
+    if not _valid_pages(pages, width_cm, page_cm, gap_cm):
+        return None
+    return pages
 
 
 def _map_by_columns(pattern: dict, items, width_cm: float, page_cm: float,
@@ -326,27 +487,41 @@ def _map_by_columns(pattern: dict, items, width_cm: float, page_cm: float,
 
     def choose_column(item, prefer_long=False):
         best = None
+        # 模式列宽总和之外还剩的横向余量，只有这部分可以用于放宽列宽。
+        slack_total = (width_cm - sum(c["width_cm"] for c in columns)
+                       - gap_cm * max(0, len(columns) - 1))
         for ci, c in enumerate(columns):
             key = (c["page"], ci)
             if prefer_long and key in used_cols:
                 continue
-            for w, h, rot in fit_orientations(item, c["width_cm"]):
-                if c["x_cm"] + w > width_cm + 1e-9:
+            options = [(w, h, rot, 0.0)
+                       for w, h, rot in fit_orientations(item, c["width_cm"])]
+            # 即使旋转后能塞进列宽，也可能因页高放不下；此时同样允许小幅放宽
+            # 列宽，让原方向有机会放入（P9）。
+            widen_limit = min(slack_total,
+                              max(_WIDEN_MIN_CM, _WIDEN_RATIO * c["width_cm"]))
+            for w, h, rot in _item_orientations(item):
+                need = w - c["width_cm"]
+                if 0.0 < need <= widen_limit + 1e-9 and w <= width_cm + 1e-9:
+                    options.append((w, h, rot, need))
+            for w, h, rot, need in options:
+                # 放宽列时由 slack_total 约束总宽，x 会在重排阶段重新压实。
+                if need <= 0.0 and c["x_cm"] + w > width_cm + 1e-9:
                     continue
                 new_h = col_height[key] + h + gap_cm
                 if new_h > page_cm + 1e-9:
                     continue
                 slack = c["width_cm"] - w
                 if assign_mode == 1:
-                    score = (slack, new_h, c["page"], c["x_cm"])
+                    score = (slack, new_h, need, c["page"], c["x_cm"])
                 elif assign_mode == 2:
-                    score = (new_h, c["page"], c["x_cm"], slack)
+                    score = (new_h, need, c["page"], c["x_cm"], slack)
                 elif assign_mode == 3:
-                    score = (c["page"], new_h, slack, c["x_cm"])
+                    score = (c["page"], new_h, need, slack, c["x_cm"])
                 else:
-                    score = (new_h, slack, c["page"], c["x_cm"])
+                    score = (new_h, need, slack, c["page"], c["x_cm"])
                 if best is None or score < best[0]:
-                    best = (score, ci, c, w, h, rot)
+                    best = (score, ci, c, w, h, rot, need)
         return best
 
     # 1) 精确条目优先：保持已验证布局的 x/页
@@ -462,7 +637,10 @@ def _map_by_columns(pattern: dict, items, width_cm: float, page_cm: float,
             dbg("no column for item %s %.1fx%.1f" % (
                 it.index, it.actual_w_cm, it.actual_h_cm))
             return None
-        _, ci, c, w, h, rot = best
+        _, ci, c, w, h, rot, need = best
+        if need > 0.0:
+            # 放宽列宽后，重排阶段会按实际图宽重新压实 x。
+            c["width_cm"] = min(width_cm, round(c["width_cm"] + need, 2))
         add(it, c["page"], c["x_cm"], w, h, rot)
         col_height[(c["page"], ci)] += h + gap_cm
 
@@ -692,8 +870,20 @@ def build_pages(pattern: dict, scan, width_cm: float, page_cm: float,
         return to_rolls(pages)
 
     if exact:
-        # 精确模式 y 必须合法；合法时作为 CP-SAT 的 hint，也作为兜底结果
-        return solve_mapping(by_page, time_limit, True)
+        # 精确模式 y 必须合法；合法时作为 CP-SAT 的 hint，也作为兜底结果。
+        base = solve_mapping(by_page, time_limit, True)
+        # P9：即使尺寸完全一致，也尝试一次列结构重排（宽度收缩 + 页内重分配）。
+        recomposed = _recompose_mapping(by_page, width_cm, page_cm, gap_cm)
+        if recomposed is not None:
+            alt_pages = _mapping_pages(recomposed, width_cm, page_cm, gap_cm)
+            if alt_pages is not None:
+                alt = to_rolls(alt_pages)
+                alt_cost = (len(alt) - 1) * page_cm + alt[-1].used_length_cm
+                base_cost = ((len(base) - 1) * page_cm + base[-1].used_length_cm
+                             if base else None)
+                if base_cost is None or alt_cost < base_cost - 1e-6:
+                    return alt
+        return base
 
     # P7：新增列尝试多个 (页, x) 候选，用 CP-SAT 择优
     tpl_longs = sorted(float(x) for x in (pattern.get("long_bar_widths") or []))
@@ -729,11 +919,17 @@ def build_pages(pattern: dict, scan, width_cm: float, page_cm: float,
                                   assign_mode=assign_mode)
         if mapping is None:
             continue
+        # P9：列宽/列位置不再锁死，先按实际图稿重排列结构。
+        recomposed = _recompose_mapping(mapping, width_cm, page_cm, gap_cm)
+        if recomposed is not None:
+            mapping = recomposed
         worth, greedy = _worth_solving(mapping, width_cm, page_cm, gap_cm)
         if not worth:
             continue
-        # 每个组合用固定预算（不随墙钟变化），保证相同输入可复现。
-        budget = max(1.0, time_limit / max(1, len(combos)))
+        # 每个组合用固定预算（不随墙钟变化），保证相同输入可复现；
+        # 同时用剩余时间封顶，避免单个组合把总预算拖长。
+        budget = max(0.05, min(max(1.0, time_limit / max(1, len(combos))),
+                               max(0.05, deadline - time.monotonic())))
         rolls = solve_mapping(mapping, budget, False)
         if rolls is None and greedy is not None:
             rolls = to_rolls(greedy)
@@ -749,24 +945,14 @@ def build_pages(pattern: dict, scan, width_cm: float, page_cm: float,
 
 def _column_delta(pattern: dict, pages: List[RollLayout],
                   width_cm: float) -> Tuple[int, int]:
-    """统计实际布局相对模式新增/减少的列数。"""
-    tpl = _pattern_columns(pattern, width_cm)
-    actual = {}
-    for page in pages:
-        for p in page.placements:
-            actual.setdefault(page.index, set()).add(round(p.x_cm))
-    added = 0
-    for page, xs in actual.items():
-        pat_xs = {c["x_cm"] for c in tpl if c["page"] == page}
-        for x in xs:
-            if not any(abs(x - px) <= 1.5 for px in pat_xs):
-                added += 1
-    removed = 0
-    for c in tpl:
-        xs = actual.get(c["page"], set())
-        if not any(abs(c["x_cm"] - x) <= 1.5 for x in xs):
-            removed += 1
-    return added, removed
+    """统计实际布局相对模式新增/减少的列数。
+
+    P9 起列 x 会重新压实，不能再按 x 位置比对，改为按总列数差统计。
+    """
+    tpl_count = len(_pattern_columns(pattern, width_cm))
+    actual_count = sum(len({round(p.x_cm) for p in page.placements})
+                       for page in pages)
+    return max(0, actual_count - tpl_count), max(0, tpl_count - actual_count)
 
 
 def _pages_utilization(pages: List[RollLayout], width_cm: float,
@@ -778,7 +964,8 @@ def _pages_utilization(pages: List[RollLayout], width_cm: float,
 
 
 def best_pattern_match(scan, width_cm: float, page_cm: float,
-                       gap_cm: float, time_limit: float) -> Optional[dict]:
+                       gap_cm: float, time_limit: float,
+                       max_pages: Optional[int] = None) -> Optional[dict]:
     best: Optional[List[RollLayout]] = None
     best_cost = None
     best_data = None
@@ -788,12 +975,23 @@ def best_pattern_match(scan, width_cm: float, page_cm: float,
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
+        if max_pages is not None:
+            # 单卷模式只接受单页模式，先按模式页数过滤，避免无意义求解。
+            try:
+                pattern_pages = max((int(e.get("page", 1))
+                                     for e in (data.get("items") or [])), default=1)
+            except (KeyError, TypeError, ValueError):
+                pattern_pages = 1
+            if pattern_pages > max_pages:
+                continue
         per_pattern = max(0.25, remaining / max(1, len(patterns) - idx))
         try:
             pages = build_pages(data, scan, width_cm, page_cm, gap_cm, per_pattern)
         except Exception:
             continue
         if pages is None:
+            continue
+        if max_pages is not None and len(pages) > max_pages:
             continue
         cost = (len(pages) - 1) * page_cm + pages[-1].used_length_cm
         if best_cost is None or cost < best_cost - 1e-6:
