@@ -790,18 +790,20 @@ def _material_cm(pages, page_cm: float) -> float:
 
 
 def _worth_solving(mapping, width_cm: float, page_cm: float, gap_cm: float):
-    """迁移前用确定性叠放估算；横向大量空缺时 CP-SAT 无法弥补，直接跳过。
+    """迁移前用确定性叠放估算；按实际可达用布做相对利用率判断。
+
+    旧版先按「整页容量 width*page_cm*页数」卡 85%，短页或小批量即使排得
+    很紧也会被误判为稀疏（例如实际只用 800cm，却按 2950cm 的分母算）。
+    这里改为只与贪心叠放得到的实际用布比较：只有相对利用率确实低于
+    85%（横向/纵向存在大面积空缺）时才跳过求解。
 
     返回 (是否继续求解, 贪心合法布局或 None)。
     """
-    area = sum(p.w_cm * p.h_cm for page in mapping.values() for p in page)
-    capacity = width_cm * page_cm * max(1, len(mapping))
-    # 面积极限：即使完美铺满也达不到阈值，说明模式页数与图量不匹配。
-    if capacity > 0 and area / capacity < _MIN_MIGRATION_UTIL:
-        return False, None
     greedy = _greedy_pages(mapping, width_cm, page_cm, gap_cm)
     if greedy is None:
+        # 叠放失败时不直接放弃，交给 CP-SAT 尝试重新分配 y。
         return True, None
+    area = sum(p.w_cm * p.h_cm for page in mapping.values() for p in page)
     material = _material_cm(greedy, page_cm)
     util = area / (width_cm * material) if material > 0 and width_cm > 0 else 0.0
     return util >= _MIN_MIGRATION_UTIL, greedy
