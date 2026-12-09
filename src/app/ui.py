@@ -1026,6 +1026,157 @@ class PreviewCanvas(QWidget):
         QToolTip.hideText()
 
 
+class SkeletonPatternDialog(QDialog):
+    """骨架模式：查看/刷新自动聚类结果，配置利用率阈值。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("骨架模式")
+        self.resize(680, 470)
+        from .skeleton_cluster import (auto_pattern_dir, config_path, history_dir,
+                                       load_config, save_config)
+        self._auto_pattern_dir = auto_pattern_dir
+        self._history_dir = history_dir
+        self._config_path = config_path
+        self._load_config = load_config
+        self._save_config = save_config
+        cfg = load_config()
+
+        layout = QVBoxLayout(self)
+        tip = QLabel(
+            "从历史布局自动提取高利用率骨架。阈值越高越严格；\n"
+            "只有达到阈值的布局才会进入聚类，保存新布局后会自动增量刷新。"
+        )
+        tip.setWordWrap(True)
+        layout.addWidget(tip)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("利用率阈值"))
+        self.spin_threshold = QDoubleSpinBox()
+        self.spin_threshold.setRange(80.0, 100.0)
+        self.spin_threshold.setDecimals(0)
+        self.spin_threshold.setSuffix(" %")
+        self.spin_threshold.setValue(cfg["threshold"] * 100.0)
+        self.spin_threshold.setFixedWidth(90)
+        row.addWidget(self.spin_threshold)
+        row.addSpacing(16)
+        row.addWidget(QLabel("最少图稿"))
+        self.spin_min = QSpinBox()
+        self.spin_min.setRange(1, 999)
+        self.spin_min.setValue(cfg["min_items"])
+        self.spin_min.setFixedWidth(80)
+        row.addWidget(self.spin_min)
+        row.addStretch(1)
+        layout.addLayout(row)
+
+        self.lbl_status = QLabel()
+        self.lbl_status.setWordWrap(True)
+        layout.addWidget(self.lbl_status)
+
+        self.table = QTableWidget(0, 6)
+        self.table.setHorizontalHeaderLabels(
+            ["名称", "利用率", "图数", "页数", "列数", "长条短边(cm)"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.table.setColumnWidth(0, 180)
+        self.table.setColumnWidth(1, 76)
+        self.table.setColumnWidth(2, 60)
+        self.table.setColumnWidth(3, 60)
+        self.table.setColumnWidth(4, 60)
+        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.setMaximumHeight(180)
+        layout.addWidget(self.table, 1)
+
+        btns = QHBoxLayout()
+        self.btn_refresh = QPushButton("立即增量刷新")
+        self.btn_refresh.setObjectName("primary")
+        self.btn_refresh.clicked.connect(lambda: self._refresh(False))
+        self.btn_full = QPushButton("全量重建")
+        self.btn_full.clicked.connect(lambda: self._refresh(True))
+        self.btn_open = QPushButton("打开模式目录")
+        self.btn_open.clicked.connect(self._open_dir)
+        b_close = QPushButton("关闭")
+        b_close.clicked.connect(self.accept)
+        btns.addWidget(self.btn_refresh)
+        btns.addWidget(self.btn_full)
+        btns.addWidget(self.btn_open)
+        btns.addStretch(1)
+        btns.addWidget(b_close)
+        layout.addLayout(btns)
+
+        self._update_status()
+
+    def _values(self):
+        return (self.spin_threshold.value() / 100.0, self.spin_min.value())
+
+    def _update_status(self):
+        try:
+            from .skeleton_patterns import load_patterns
+            from .skeleton_cluster import load_config
+            cfg = load_config()
+            patterns = load_patterns()
+            try:
+                history_count = len(list(self._history_dir().glob("*.json")))
+            except OSError:
+                history_count = 0
+            self.table.setRowCount(0)
+            for p in patterns:
+                pages = 0
+                for e in p.get("items") or []:
+                    try:
+                        pages = max(pages, int(e.get("page", 1)))
+                    except (TypeError, ValueError):
+                        pass
+                util = p.get("source_utilization")
+                values = [
+                    str(p.get("name") or "未命名"),
+                    ("%.1f%%" % (float(util) * 100)) if util is not None else "-",
+                    str(len(p.get("items") or [])),
+                    str(pages),
+                    str(len(p.get("columns") or [])),
+                    ", ".join("%g" % float(v) for v in (p.get("long_bar_widths") or [])),
+                ]
+                row = self.table.rowCount()
+                self.table.insertRow(row)
+                for col, value in enumerate(values):
+                    self.table.setItem(row, col, QTableWidgetItem(value))
+            self.lbl_status.setText(
+                "当前：历史布局 %d 个，已加载骨架模式 %d 个。\n"
+                "阈值 %.0f%%，最少 %d 张；保存新布局后自动增量刷新。\n"
+                "缓存：%s" % (history_count, len(patterns), cfg["threshold"] * 100,
+                              cfg["min_items"], self._config_path())
+            )
+        except Exception as exc:
+            self.lbl_status.setText("读取骨架模式失败：%s" % exc)
+
+    def _refresh(self, force: bool):
+        threshold, min_items = self._values()
+        self._save_config(threshold, min_items)
+        self.btn_refresh.setEnabled(False)
+        self.btn_full.setEnabled(False)
+        try:
+            from .skeleton_cluster import auto_cluster
+            written = auto_cluster(threshold=threshold, min_items=min_items, force=force)
+            self._update_status()
+            self.lbl_status.setText(
+                self.lbl_status.text() + "\n本次%s：写入 %d 个自动模式。" % (
+                    "全量重建" if force else "增量刷新", len(written)))
+        except Exception as exc:
+            QMessageBox.warning(self, "刷新失败", str(exc))
+        finally:
+            self.btn_refresh.setEnabled(True)
+            self.btn_full.setEnabled(True)
+
+    def _open_dir(self):
+        try:
+            path = self._auto_pattern_dir()
+            path.mkdir(parents=True, exist_ok=True)
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+        except OSError:
+            pass
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -1144,6 +1295,11 @@ class MainWindow(QMainWindow):
         self.combo_comp.setToolTip("LZW/ZIP 为无损压缩，不改变图稿颜色；无压缩兼容性最好但文件最大")
         row2.addWidget(self.combo_comp)
         row2.addStretch(1)
+        self.btn_skeleton = QPushButton("骨架模式…")
+        self.btn_skeleton.setMinimumWidth(96)
+        self.btn_skeleton.setToolTip("查看/刷新从高利用率历史自动提取的列骨架模式，并配置聚类阈值")
+        self.btn_skeleton.clicked.connect(self.open_skeleton_patterns)
+        row2.addWidget(self.btn_skeleton)
         self.btn_start = QPushButton("开始排版")
         self.btn_start.setObjectName("primary")
         self.btn_start.setMinimumWidth(96)
@@ -1656,6 +1812,9 @@ class MainWindow(QMainWindow):
         self.report_view.setHtml(html)
         self.report_view.verticalScrollBar().setValue(0)
         self.report_view.horizontalScrollBar().setValue(0)
+
+    def open_skeleton_patterns(self):
+        SkeletonPatternDialog(self).exec_()
 
     # ---------------- 排版 ----------------
     def start_layout(self):

@@ -78,6 +78,11 @@ def choose_and_save(scan, result, key, directory=None):
             with os.fdopen(fd, 'w', encoding='utf-8') as stream:
                 json.dump(_encode(result), stream, ensure_ascii=False, allow_nan=False)
             os.replace(name, path)
+            try:
+                from .skeleton_cluster import refresh_auto_patterns
+                refresh_auto_patterns()
+            except Exception:
+                pass
         finally:
             if os.path.exists(name):
                 os.unlink(name)
