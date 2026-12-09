@@ -464,11 +464,6 @@ def build_report_html(layout: LayoutResult, scan: Optional[ScanResult] = None,
                                  "右侧空带 %.1f%% · 内部 %.1f%% · 3mm 间隙另计 %.1f%%"
                                  % (cap.right_ratio * 100, cap.internal_ratio * 100,
                                     cap.gap_ratio * 100)))
-            summary_rows.append(("局部回填估算",
-                                 "仅右侧 <b>%s</b> · 内部全填 <b>%s</b>（当前 %s，非全局上限）"
-                                 % (_fmt_util(cap.cap_utilization),
-                                    _fmt_util(cap.optimistic_utilization),
-                                    _fmt_util(layout.overall_utilization))))
     if getattr(layout, "pattern_source", ""):
         summary_rows.append(("方案来源", layout.pattern_source))
     summary_rows.append(("张数核对", count_text))
@@ -480,11 +475,6 @@ def build_report_html(layout: LayoutResult, scan: Optional[ScanResult] = None,
                  % (label_cell + " bgcolor='#f4f7fb'", k,
                     "style='%s' bgcolor='%s'" % (css_td, row_bg), v))
     h.append("</table>")
-    if cap is not None:
-        h.append("<p style='margin:-6px 0 12px 0;color:#7a8494;font-size:9pt;line-height:1.6;'>"
-                 "回填估算：仅右侧窄带＝只用现有窄图回填右侧空带；内部全填＝再把内部空档全部视为可填。"
-                 "该估算基于当前排法，不含整体换层重排，不是严格的全局上界。"
-                 "下方“补图建议”中的可达值按新增理想补图计算，与此处口径不同。</p>")
 
     # ---- 补图建议区 ----
     plan = plan_fillers(layout) if layout.overall_utilization < UTIL_TARGET else None
