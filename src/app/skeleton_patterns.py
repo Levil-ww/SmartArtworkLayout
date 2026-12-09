@@ -72,8 +72,31 @@ def pattern_dirs() -> List[Path]:
     return out
 
 
+def _pattern_identity(data: dict):
+    """同几何结构的模式只保留一份，避免人工参考与自动聚类重复求解。"""
+    try:
+        width = round(float(data.get("roll_width_cm", 0.0)), 2)
+        page = round(float(data.get("page_length_cm", 0.0)), 2)
+    except (TypeError, ValueError):
+        width, page = 0.0, 0.0
+    longs = tuple(sorted(round(float(v), 1)
+                         for v in (data.get("long_bar_widths") or [])))
+    geometry = []
+    for e in data.get("items") or []:
+        try:
+            geometry.append((int(e.get("page", 1)),
+                             round(float(e["x_cm"]), 2),
+                             round(float(e["y_cm"]), 2),
+                             round(float(e.get("placed_w_cm", e["w_cm"])), 2),
+                             round(float(e.get("placed_h_cm", e["h_cm"])), 2)))
+        except (KeyError, TypeError, ValueError):
+            return None
+    return width, page, longs, tuple(sorted(geometry))
+
+
 def load_patterns() -> List[dict]:
     out: List[dict] = []
+    seen = set()
     for directory in pattern_dirs():
         if not directory.is_dir():
             continue
@@ -84,8 +107,14 @@ def load_patterns() -> List[dict]:
                 data = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
-            if isinstance(data, dict) and isinstance(data.get("items"), list):
-                out.append(data)
+            if not (isinstance(data, dict) and isinstance(data.get("items"), list)):
+                continue
+            key = _pattern_identity(data)
+            if key is not None:
+                if key in seen:
+                    continue
+                seen.add(key)
+            out.append(data)
     return out
 
 
@@ -121,7 +150,12 @@ def _solve_y(pages: List[List[Placement]], width_cm: float, page_cm: float,
         model.AddNoOverlap2D(xints[pi], yints[pi])
     model.Minimize(sum(heights))
     solver = cp_model.CpSolver()
-    solver.parameters.max_time_in_seconds = max(0.5, time_limit)
+    # 固定种子 + 交织并行 + 确定性时间：同一输入/时限下结果可复现，
+    # 避免「预算更大反而用布更长」。确定性时间按本机约 5 倍折算墙钟，
+    # 墙钟上限仅作兜底，防止极慢机器卡住。
+    solver.parameters.max_time_in_seconds = max(2.0, time_limit * 1.5)
+    solver.parameters.max_deterministic_time = max(0.1, time_limit * 0.2)
+    solver.parameters.interleave_search = True
     solver.parameters.num_search_workers = 4
     solver.parameters.random_seed = 20261209
     status = solver.Solve(model)
@@ -542,6 +576,50 @@ def _extra_spec_variants(pattern: dict, cur_longs: List[float],
     return variants[:limit]
 
 
+_MIN_MIGRATION_UTIL = 0.85
+
+
+def _greedy_pages(mapping, width_cm: float, page_cm: float, gap_cm: float):
+    """按 x 分列、确定性地自上而下叠放，得到迁移模式的快速可行解。"""
+    pages = []
+    for page in sorted(mapping):
+        groups: dict[float, list] = {}
+        for p in mapping[page]:
+            groups.setdefault(round(p.x_cm, 2), []).append(p)
+        out: List[Placement] = []
+        for x in sorted(groups):
+            y = 0.0
+            for p in sorted(groups[x], key=lambda q: (-q.h_cm, -q.w_cm, q.item.index)):
+                out.append(Placement(item=p.item, x_cm=x, y_cm=y,
+                                     w_cm=p.w_cm, h_cm=p.h_cm, rotated=p.rotated))
+                y += p.h_cm + gap_cm
+        if not _valid_pages([out], width_cm, page_cm, gap_cm):
+            return None
+        pages.append(out)
+    return pages
+
+
+def _material_cm(pages, page_cm: float) -> float:
+    if not pages:
+        return 0.0
+    return (len(pages) - 1) * page_cm + max(
+        (p.y_cm + p.h_cm for p in pages[-1]), default=0.0)
+
+
+def _worth_solving(mapping, width_cm: float, page_cm: float, gap_cm: float):
+    """迁移前用确定性叠放估算；横向大量空缺时 CP-SAT 无法弥补，直接跳过。
+
+    返回 (是否继续求解, 贪心合法布局或 None)。
+    """
+    greedy = _greedy_pages(mapping, width_cm, page_cm, gap_cm)
+    if greedy is None:
+        return True, None
+    area = sum(p.w_cm * p.h_cm for page in mapping.values() for p in page)
+    material = _material_cm(greedy, page_cm)
+    util = area / (width_cm * material) if material > 0 and width_cm > 0 else 0.0
+    return util >= _MIN_MIGRATION_UTIL, greedy
+
+
 def build_pages(pattern: dict, scan, width_cm: float, page_cm: float,
                 gap_cm: float, time_limit: float) -> Optional[List[RollLayout]]:
     items = [i for i in scan.items if not i.excluded]
@@ -617,13 +695,17 @@ def build_pages(pattern: dict, scan, width_cm: float, page_cm: float,
     keeps = []
     removals = []
     for specs in variants:
+        # 先跑所有候选列的默认策略，保证不劣于 P8 基线。
         for keys in removal_sets:
-            # P8-2：被移除列的小图用 4 种顺序/落列策略重新分配。
-            for mode in range(4):
+            removals.append((specs, True, keys, 0))
+        # P8-2：被移除列的小图再用 3 种顺序/落列策略局部搜索。
+        for mode in (1, 2, 3):
+            for keys in removal_sets:
                 removals.append((specs, True, keys, mode))
         # 保留列容量作为兜底。
         keeps.append((specs, False, None, 0))
-    combos = removals[:max(0, 12 - len(keeps))] + keeps
+    # 先保留列容量作为基线，确保 P8-2 不会劣于原 P6/P7 结果。
+    combos = keeps[:1] + removals[:max(0, 12 - len(keeps[:1]))]
     if not combos:
         combos = keeps
     deadline = time.monotonic() + max(0.5, time_limit)
@@ -638,9 +720,14 @@ def build_pages(pattern: dict, scan, width_cm: float, page_cm: float,
                                   assign_mode=assign_mode)
         if mapping is None:
             continue
-        rem = max(0.2, deadline - time.monotonic())
-        budget = max(0.5, rem / max(1, remaining))
+        worth, greedy = _worth_solving(mapping, width_cm, page_cm, gap_cm)
+        if not worth:
+            continue
+        # 每个组合用固定预算（不随墙钟变化），保证相同输入可复现。
+        budget = max(1.0, time_limit / max(1, len(combos)))
         rolls = solve_mapping(mapping, budget, False)
+        if rolls is None and greedy is not None:
+            rolls = to_rolls(greedy)
         if rolls is None:
             continue
         cost = (len(rolls) - 1) * page_cm + rolls[-1].used_length_cm
