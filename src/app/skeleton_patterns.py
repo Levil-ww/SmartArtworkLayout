@@ -10,7 +10,7 @@ import os
 import sys
 import time
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from .models import Placement, RollLayout
 
@@ -78,6 +78,8 @@ def load_patterns() -> List[dict]:
         if not directory.is_dir():
             continue
         for path in sorted(directory.rglob("*" + PATTERN_SUFFIX)):
+            if path.name.startswith(".") or path.name.startswith("_"):
+                continue
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
@@ -190,26 +192,80 @@ def _pattern_columns(pattern: dict, width_cm: float) -> List[dict]:
 
 
 def _map_by_columns(pattern: dict, items, width_cm: float, page_cm: float,
-                    gap_cm: float) -> Optional[dict[int, List[Placement]]]:
-    """P2：长条短边匹配 + 列宽匹配，把小图分配到列；y 交给 CP-SAT。"""
+                    gap_cm: float,
+                    extra_specs: Optional[List[Tuple[int, float]]] = None,
+                    remove_missing: bool = True,
+                    removed_keys: Optional[List[Tuple[int, float]]] = None,
+                    assign_mode: int = 0
+                    ) -> Optional[dict[int, List[Placement]]]:
+    """P2/P6/P7：长条短边匹配 + 列宽匹配；可指定新增列的 (页, x) 候选。"""
+    extra_specs = list(extra_specs or [])
     def dbg(msg):
         if os.environ.get("SKELETON_DEBUG"):
             print("[skeleton]", msg)
 
     tpl_longs = sorted(float(x) for x in (pattern.get("long_bar_widths") or []))
     cur_longs = _current_long_widths(items, width_cm)
-    if len(tpl_longs) != len(cur_longs):
-        dbg("long count mismatch %s %s" % (tpl_longs, cur_longs))
-        return None
-    if any(abs(a - b) > 2.0 for a, b in zip(tpl_longs, cur_longs)):
-        dbg("long width mismatch %s %s" % (tpl_longs, cur_longs))
+    # P6 允许增删 1-2 根长条；差异过大说明不是同一类结构，直接跳过。
+    if abs(len(cur_longs) - len(tpl_longs)) > 2:
+        dbg("long count too different %s %s" % (tpl_longs, cur_longs))
         return None
     columns = _pattern_columns(pattern, width_cm)
     if not columns:
         dbg("no columns")
         return None
-    dbg("longs ok columns=%d" % len(columns))
+    dbg("longs=%s pattern=%s columns=%d" % (cur_longs, tpl_longs, len(columns)))
     columns.sort(key=lambda c: (c["width_cm"], c["page"], c["x_cm"]))
+    entries = list(pattern.get("items") or [])
+    provided = ({(int(p), round(float(x), 3)) for p, x in removed_keys}
+                if removed_keys is not None else None)
+    removed_keys = set()
+    # P8：优先使用外部给出的候选列组合；否则走 P7-2 默认匹配。
+    if provided is not None:
+        removed_idx = {i for i, c in enumerate(columns)
+                       if (c["page"], round(float(c["x_cm"]), 3)) in provided}
+        if removed_idx:
+            removed_keys = {(columns[i]["page"], columns[i]["x_cm"])
+                            for i in removed_idx}
+            columns = [c for i, c in enumerate(columns) if i not in removed_idx]
+            dbg("removed %d columns %s" % (len(removed_idx), removed_keys))
+    elif remove_missing and len(cur_longs) < len(tpl_longs):
+        pat_longs = []
+        for e in entries:
+            try:
+                w = float(e.get("w_cm"))
+                h = float(e.get("h_cm"))
+                page = int(e.get("page", 1))
+                x = float(e["x_cm"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if max(w, h) > 1.5 * width_cm:
+                pat_longs.append((min(w, h), page, x))
+        removed_idx = set()
+        # 按唯一短边找“当前完全没有”的长条；重复长条（同一宽度多张）不误删。
+        missing = [w for w in tpl_longs
+                   if not any(abs(w - v) <= 0.3 for v in cur_longs)]
+        for short in sorted(missing, reverse=True):
+            candidates = [t for t in pat_longs if abs(t[0] - short) <= 2.0]
+            if not candidates:
+                continue
+            # 优先删除宽度最接近、且未被其他缺失长条占用的列。
+            for _, page, x in sorted(candidates,
+                                     key=lambda t: (abs(t[0] - short), -t[0])):
+                ci = next((i for i, c in enumerate(columns)
+                           if i not in removed_idx
+                           and c["page"] == page and abs(c["x_cm"] - x) <= 1.5), None)
+                if ci is not None:
+                    removed_idx.add(ci)
+                    break
+        if removed_idx:
+            removed_keys = {(columns[i]["page"], columns[i]["x_cm"])
+                            for i in removed_idx}
+            columns = [c for i, c in enumerate(columns) if i not in removed_idx]
+            dbg("removed %d columns %s" % (len(removed_idx), removed_keys))
+    if not columns:
+        dbg("all columns removed")
+        return None
     col_height = {(c["page"], i): 0.0 for i, c in enumerate(columns)}
     used_cols = set()
     by_page: dict[int, List[Placement]] = {}
@@ -242,14 +298,20 @@ def _map_by_columns(pattern: dict, items, width_cm: float, page_cm: float,
                 if new_h > page_cm + 1e-9:
                     continue
                 slack = c["width_cm"] - w
-                score = (new_h, slack, c["page"], c["x_cm"])
+                if assign_mode == 1:
+                    score = (slack, new_h, c["page"], c["x_cm"])
+                elif assign_mode == 2:
+                    score = (new_h, c["page"], c["x_cm"], slack)
+                elif assign_mode == 3:
+                    score = (c["page"], new_h, slack, c["x_cm"])
+                else:
+                    score = (new_h, slack, c["page"], c["x_cm"])
                 if best is None or score < best[0]:
                     best = (score, ci, c, w, h, rot)
         return best
 
     # 1) 精确条目优先：保持已验证布局的 x/页
     from .layout_templates import _dims_match
-    entries = list(pattern.get("items") or [])
     used_entries = set()
     for it in items:
         if it.index in used_ids:
@@ -284,6 +346,12 @@ def _map_by_columns(pattern: dict, items, width_cm: float, page_cm: float,
             h = float(e.get("placed_h_cm", e["h_cm"]))
         except (KeyError, TypeError, ValueError):
             continue
+        if any(page == rp and abs(x - rx) <= 1.5 for rp, rx in removed_keys):
+            # 该列已移除：图稿不保留原 x，交给后续列宽 best-fit 重新分配。
+            used_entries.add(ei)
+            dbg("reassign item %s from removed column page=%d x=%.1f" % (
+                it.index, page, x))
+            continue
         used_entries.add(ei)
         add(it, page, x, w, h,
             not (_dims_match((w, h), (it.actual_w_cm, it.actual_h_cm))), y)
@@ -298,19 +366,35 @@ def _map_by_columns(pattern: dict, items, width_cm: float, page_cm: float,
              and max(it.actual_w_cm, it.actual_h_cm) > 1.5 * width_cm]
     for it in sorted(longs, key=lambda i: -min(i.actual_w_cm, i.actual_h_cm)):
         short = min(it.actual_w_cm, it.actual_h_cm)
+        # 未精确匹配的长条视为新增列，不复用旧列，避免宽度/结构错配。
         cand = None
-        for ci, c in enumerate(columns):
-            key = (c["page"], ci)
-            if key in used_cols:
-                continue
-            if abs(c["width_cm"] - short) <= 2.0 or c["width_cm"] + 1e-9 >= short:
-                slack = abs(c["width_cm"] - short)
-                score = (slack, c["page"], c["x_cm"], ci)
-                if cand is None or score < cand[0]:
-                    cand = (score, ci, c)
         if cand is None:
-            dbg("no column for long %s" % short)
-            return None
+            if extra_specs:
+                page, x_new = extra_specs.pop(0)
+                if (x_new < -1e-9 or x_new + short > width_cm + 1e-9
+                        or page < 1):
+                    dbg("bad extra spec page=%s x=%s width=%s" % (page, x_new, short))
+                    return None
+            else:
+                # P6 默认：加到列最少的页，x 优先右边缘。
+                pages_available = sorted({c["page"] for c in columns}) or [1]
+                page = min(pages_available,
+                           key=lambda p: (sum(1 for c in columns if c["page"] == p), p))
+                xs = [width_cm - short]
+                xs.extend(c["x_cm"] for c in columns
+                          if c["page"] == page and c["x_cm"] + short <= width_cm + 1e-9)
+                xs.append(0.0)
+                x_new = next((x for x in xs
+                              if x >= -1e-9 and x + short <= width_cm + 1e-9), None)
+                if x_new is None:
+                    dbg("no slot for extra long %s" % short)
+                    return None
+            ci = len(columns)
+            c = {"page": page, "x_cm": x_new, "width_cm": short, "added": True}
+            columns.append(c)
+            col_height[(page, ci)] = 0.0
+            cand = (None, ci, c)
+            dbg("added column page=%d x=%.1f width=%.1f" % (page, x_new, short))
         _, ci, c = cand
         used_cols.add((c["page"], ci))
         w, h = short, max(it.actual_w_cm, it.actual_h_cm)
@@ -320,8 +404,20 @@ def _map_by_columns(pattern: dict, items, width_cm: float, page_cm: float,
         col_height[(c["page"], ci)] += h + gap_cm
 
     # 3) 其余图按列宽 best-fit 分配
+    def order_key(it):
+        if assign_mode == 1:
+            return (-max(it.actual_w_cm, it.actual_h_cm),
+                    -(it.actual_w_cm * it.actual_h_cm))
+        if assign_mode == 2:
+            return (-max(it.actual_w_cm, it.actual_h_cm),
+                    -min(it.actual_w_cm, it.actual_h_cm))
+        if assign_mode == 3:
+            return (-min(it.actual_w_cm, it.actual_h_cm),
+                    -(it.actual_w_cm * it.actual_h_cm))
+        return (-(it.actual_w_cm * it.actual_h_cm),)
+
     for it in sorted((i for i in items if i.index not in used_ids),
-                     key=lambda i: -(i.actual_w_cm * i.actual_h_cm)):
+                     key=order_key):
         best = choose_column(it)
         if best is None:
             dbg("no column for item %s %.1fx%.1f" % (
@@ -337,6 +433,113 @@ def _map_by_columns(pattern: dict, items, width_cm: float, page_cm: float,
         return None
     remap = {p: i + 1 for i, p in enumerate(pages)}
     return {remap[p]: by_page[p] for p in pages}
+
+
+def _removal_variants(pattern: dict, cur_longs: List[float],
+                      tpl_longs: List[float], width_cm: float,
+                      limit: int = 6) -> List[List[Tuple[int, float]]]:
+    """P8：为缺失长条生成多个候选列组合，供 CP-SAT 择优。"""
+    missing = [w for w in tpl_longs
+               if not any(abs(w - v) <= 0.3 for v in cur_longs)]
+    if not missing:
+        return []
+    columns = _pattern_columns(pattern, width_cm)
+    if not columns:
+        return []
+    entries = list(pattern.get("items") or [])
+    pat_longs = []
+    for e in entries:
+        try:
+            w = float(e.get("w_cm"))
+            h = float(e.get("h_cm"))
+            page = int(e.get("page", 1))
+            x = float(e["x_cm"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if max(w, h) > 1.5 * width_cm:
+            pat_longs.append((min(w, h), page, x))
+
+    def find_col(page, x):
+        return next((c for c in columns
+                     if c["page"] == page and abs(c["x_cm"] - x) <= 1.5), None)
+
+    per_missing = []
+    for short in sorted(missing, reverse=True):
+        cands = []
+        for pshort, page, x in pat_longs:
+            if abs(pshort - short) > 6.0:
+                continue
+            col = find_col(page, x)
+            if col is not None:
+                cands.append((abs(pshort - short), abs(col["width_cm"] - short), col))
+        for col in columns:
+            if abs(col["width_cm"] - short) <= 6.0:
+                cands.append((6.0, abs(col["width_cm"] - short), col))
+        unique = {}
+        for score, width_score, col in sorted(
+                cands, key=lambda t: (t[0], t[1], t[2]["page"], t[2]["x_cm"])):
+            key = (col["page"], round(float(col["x_cm"]), 3))
+            if key not in unique:
+                unique[key] = col
+        top = list(unique.items())[:3]
+        if not top:
+            continue
+        per_missing.append([key for key, _ in top])
+
+    variants = []
+    seen = set()
+
+    def build(idx, keys):
+        if len(variants) >= limit:
+            return
+        if idx >= len(per_missing):
+            key = tuple(sorted(keys))
+            if key not in seen:
+                seen.add(key)
+                variants.append(list(keys))
+            return
+        for key in per_missing[idx]:
+            build(idx + 1, keys + [key])
+
+    build(0, [])
+    return variants
+
+
+def _extra_spec_variants(pattern: dict, cur_longs: List[float],
+                         tpl_longs: List[float], width_cm: float,
+                         limit: int = 8) -> List[List[Tuple[int, float]]]:
+    """P7：为多出的长条生成多个 (页, x) 候选，交给 CP-SAT 择优。"""
+    n = max(0, len(cur_longs) - len(tpl_longs))
+    if n <= 0:
+        return [[]]
+    columns = _pattern_columns(pattern, width_cm)
+    pages = sorted({c["page"] for c in columns},
+                   key=lambda p: (sum(1 for c in columns if c["page"] == p), p)) or [1]
+    pages = pages + [max(pages) + 1]
+    choices = {0.0}
+    choices.update(round(width_cm - w, 3) for w in cur_longs)
+    choices.update(round(c["x_cm"], 3) for c in columns
+                   if 0.0 <= c["x_cm"] <= width_cm)
+    xs = sorted(x for x in choices if 0.0 <= x <= width_cm)
+    # 右边缘优先，其次 0，再其次现有列 x；末尾补一个靠左位置。
+    xs.sort(key=lambda x: (0 if x > 0 else 1, -x))
+    variants: List[List[Tuple[int, float]]] = []
+    seen = set()
+
+    def push(specs):
+        key = tuple((int(p), round(float(x), 3)) for p, x in specs)
+        if key not in seen:
+            seen.add(key)
+            variants.append([(int(p), float(x)) for p, x in specs])
+
+    extra_widths = cur_longs[-n:]
+    for page in pages:
+        push([(page, width_cm - w) for w in extra_widths])
+        for x in xs:
+            push([(page, x)] * n)
+        if len(variants) >= limit:
+            return variants[:limit]
+    return variants[:limit]
 
 
 def build_pages(pattern: dict, scan, width_cm: float, page_cm: float,
@@ -355,8 +558,8 @@ def build_pages(pattern: dict, scan, width_cm: float, page_cm: float,
     from .layout_templates import _map_items, _placement_from_entry, _free_rects_cm
     pairs = _map_items(items, entries)
     exact = pairs is not None
+    by_page: dict[int, List[Placement]] = {}
     if exact:
-        by_page: dict[int, List[Placement]] = {}
         for item, entry in pairs:
             p = _placement_from_entry(item, entry)
             if p is None:
@@ -366,47 +569,101 @@ def build_pages(pattern: dict, scan, width_cm: float, page_cm: float,
             except (TypeError, ValueError):
                 return None
             by_page.setdefault(page_no, []).append(p)
-        page_numbers = sorted(by_page)
-        if page_numbers != list(range(1, len(page_numbers) + 1)):
-            return None
-        pages = [by_page[k] for k in page_numbers]
     else:
         by_page = _map_by_columns(pattern, items, width_cm, page_cm, gap_cm)
         if by_page is None:
             return None
-        pages = [by_page[k] for k in sorted(by_page)]
+
+    def to_rolls(pages: List[List[Placement]]) -> List[RollLayout]:
+        rolls: List[RollLayout] = []
+        for pi, placements in enumerate(pages):
+            used = max((p.y_cm + p.h_cm for p in placements), default=0.0)
+            rolls.append(RollLayout(index=pi + 1, width_cm=width_cm,
+                                    max_length_cm=page_cm,
+                                    placements=placements,
+                                    free_rects_cm=_free_rects_cm(
+                                        placements, width_cm, page_cm, gap_cm),
+                                    used_length_cm=used))
+        return rolls
+
+    def solve_mapping(mapping: dict[int, List[Placement]], budget: float,
+                      must_be_valid: bool) -> Optional[List[RollLayout]]:
+        page_numbers = sorted(mapping)
+        if page_numbers != list(range(1, len(page_numbers) + 1)):
+            return None
+        pages = [mapping[k] for k in page_numbers]
+        if must_be_valid and not _valid_pages(pages, width_cm, page_cm, gap_cm):
+            return None
+        solved = _solve_y(pages, width_cm, page_cm, gap_cm, budget)
+        if solved is not None and _valid_pages(solved, width_cm, page_cm, gap_cm):
+            pages = solved
+        elif not must_be_valid:
+            # 迁移模式没有可靠的原始 y，必须由 CP-SAT 给出合法布局
+            return None
+        if not _valid_pages(pages, width_cm, page_cm, gap_cm):
+            return None
+        return to_rolls(pages)
 
     if exact:
         # 精确模式 y 必须合法；合法时作为 CP-SAT 的 hint，也作为兜底结果
-        if not _valid_pages(pages, width_cm, page_cm, gap_cm):
-            return None
-    solved = _solve_y(pages, width_cm, page_cm, gap_cm, time_limit)
-    if solved is not None and _valid_pages(solved, width_cm, page_cm, gap_cm):
-        pages = solved
-    elif not exact:
-        # 迁移模式没有可靠的原始 y，必须由 CP-SAT 给出合法布局
-        return None
-    if not _valid_pages(pages, width_cm, page_cm, gap_cm):
-        return None
+        return solve_mapping(by_page, time_limit, True)
 
-    rolls: List[RollLayout] = []
-    for pi, placements in enumerate(pages):
-        used = max((p.y_cm + p.h_cm for p in placements), default=0.0)
-        rolls.append(RollLayout(index=pi + 1, width_cm=width_cm,
-                                max_length_cm=page_cm,
-                                placements=placements,
-                                free_rects_cm=_free_rects_cm(placements, width_cm, page_cm, gap_cm),
-                                used_length_cm=used))
-    return rolls
+    # P7：新增列尝试多个 (页, x) 候选，用 CP-SAT 择优
+    tpl_longs = sorted(float(x) for x in (pattern.get("long_bar_widths") or []))
+    cur_longs = _current_long_widths(items, width_cm)
+    variants = _extra_spec_variants(pattern, cur_longs, tpl_longs, width_cm)
+    removal_sets = (_removal_variants(pattern, cur_longs, tpl_longs, width_cm)
+                    if len(cur_longs) < len(tpl_longs) else [])
+    keeps = []
+    removals = []
+    for specs in variants:
+        for keys in removal_sets:
+            # P8-2：被移除列的小图用 4 种顺序/落列策略重新分配。
+            for mode in range(4):
+                removals.append((specs, True, keys, mode))
+        # 保留列容量作为兜底。
+        keeps.append((specs, False, None, 0))
+    combos = removals[:max(0, 12 - len(keeps))] + keeps
+    if not combos:
+        combos = keeps
+    deadline = time.monotonic() + max(0.5, time_limit)
+    best: Optional[List[RollLayout]] = None
+    best_cost = None
+    for idx, (specs, remove_missing, keys, assign_mode) in enumerate(combos):
+        remaining = len(combos) - idx
+        mapping = _map_by_columns(pattern, items, width_cm, page_cm, gap_cm,
+                                  extra_specs=specs,
+                                  remove_missing=remove_missing,
+                                  removed_keys=keys,
+                                  assign_mode=assign_mode)
+        if mapping is None:
+            continue
+        rem = max(0.2, deadline - time.monotonic())
+        budget = max(0.5, rem / max(1, remaining))
+        rolls = solve_mapping(mapping, budget, False)
+        if rolls is None:
+            continue
+        cost = (len(rolls) - 1) * page_cm + rolls[-1].used_length_cm
+        if best_cost is None or cost < best_cost - 1e-6:
+            best, best_cost = rolls, cost
+        if time.monotonic() >= deadline:
+            break
+    return best
 
 
 def best_pattern_pages(scan, width_cm: float, page_cm: float,
                        gap_cm: float, time_limit: float) -> Optional[List[RollLayout]]:
     best: Optional[List[RollLayout]] = None
     best_cost = None
-    for data in load_patterns():
+    patterns = load_patterns()
+    deadline = time.monotonic() + max(0.1, time_limit)
+    for idx, data in enumerate(patterns):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        per_pattern = max(0.25, remaining / max(1, len(patterns) - idx))
         try:
-            pages = build_pages(data, scan, width_cm, page_cm, gap_cm, time_limit)
+            pages = build_pages(data, scan, width_cm, page_cm, gap_cm, per_pattern)
         except Exception:
             continue
         if pages is None:
