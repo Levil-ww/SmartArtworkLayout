@@ -1,11 +1,14 @@
 # -*- coding: utf-8 -*-
-"""进程级并行双挖：文件名序 + 长边降序各跑一次完整搜索，取较优者。
+"""进程级并行三挖：文件名序 / 长边降序 / 短边降序各跑一次完整搜索，取较优者。
 
 Python 的 GIL 让同一进程内的多线程无法真正并行，故用 spawn 子进程。
 每个子进程跑一次 search_until_stopped（自带多轮深挖），主进程用与
-anytime.py 相同的 quality key 比较两个结果，只回传更优的那个。
+anytime.py 相同的 quality key 比较结果，只回传更优的那个。
 
-墙钟时间 ≈ 单次排版（实测 45 张：并行 176s vs 串行 328s）。
+短边降序对「大量等宽长条 + 窄条填缝」的批次更敏感：同一批次实测可达
+88.87%，而文件名序 / 长边序只能到 88.4% 左右，故加入该起点。
+
+墙钟时间 ≈ 单次排版（三个子进程并行）。
 """
 from __future__ import annotations
 
@@ -14,6 +17,18 @@ import traceback
 from dataclasses import replace
 
 from .anytime import search_until_stopped
+
+# 并行搜索使用的图序；文件名为原始顺序，其余为确定性排序。
+ORDERS = ('文件名序', '长边降序', '短边降序')
+
+
+def _ordered_scan(scan, order: str):
+    """按指定图序返回一个副本；文件名序保持原样。"""
+    if order == '长边降序':
+        return replace(scan, items=sorted(scan.items, key=lambda i: -i.long_cm))
+    if order == '短边降序':
+        return replace(scan, items=sorted(scan.items, key=lambda i: -i.short_cm))
+    return scan
 
 
 def quality_key(result, single_roll: bool):
@@ -66,8 +81,7 @@ def _worker(conn, order, scan, width, length, gap, single_roll, page_mode,
             cpsat_cutting, mp_stop, progress_queue):
     """子进程入口：跑一种图序的完整搜索，把结果 pickle 回主进程。"""
     try:
-        trial_scan = (replace(scan, items=sorted(scan.items, key=lambda i: -i.long_cm))
-                      if order == '长边降序' else scan)
+        trial_scan = _ordered_scan(scan, order)
         build_fn = _make_build_fn(page_mode, cpsat_cutting)
         budgets = _page_budgets(scan, width, length, cpsat_cutting) if page_mode else (130.0, 15.0)
         errors = []
@@ -88,7 +102,7 @@ def _worker(conn, order, scan, width, length, gap, single_roll, page_mode,
 
 def run_parallel_best(ctx, scan, width, length, gap, single_roll, page_mode,
                       cpsat_cutting, stop_event, progress_queue):
-    """spawn 两个进程并行跑两种图序，返回较优的 LayoutResult。
+    """spawn 三个进程并行跑三种图序，返回较优的 LayoutResult。
 
     ctx 必须是 multiprocessing.get_context('spawn')，由调用方创建以便
     与进度队列 / 停止事件同源。stop_event 是主线程的 threading.Event，
@@ -96,7 +110,7 @@ def run_parallel_best(ctx, scan, width, length, gap, single_roll, page_mode,
     """
     mp_stop = ctx.Event()
     parents, procs = [], []
-    for order in ('文件名序', '长边降序'):
+    for order in ORDERS:
         parent, child = ctx.Pipe(duplex=False)
         p = ctx.Process(
             target=_worker,
@@ -139,7 +153,8 @@ def run_parallel_best(ctx, scan, width, length, gap, single_roll, page_mode,
         syncer.join(0.5)
 
     if not results:
-        raise RuntimeError('两种图序均失败：' + ' | '.join(errors)[:500])
+        raise RuntimeError('所有图序均失败：' + ' | '.join(errors)[:500])
     best = min(results, key=lambda r: quality_key(r, False if page_mode else single_roll))
-    best.warnings.append('已并行比较两种图序（文件名序 / 长边降序），采用较优方案')
+    best.warnings.append('已并行比较 %d 种图序（%s），采用较优方案'
+                         % (len(ORDERS), ' / '.join(ORDERS)))
     return best

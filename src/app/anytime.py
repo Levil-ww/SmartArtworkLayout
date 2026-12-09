@@ -10,14 +10,13 @@ from .packer import build_layout
 
 def search_until_stopped(scan, width, length, gap, single_roll, stop_event,
                          build=build_layout, on_best=None, on_progress=None,
-                         on_error=None, stagnant_rounds=4, max_search_sec=150,
+                         on_error=None, stagnant_rounds=4, max_search_sec=300,
                          clock=time.monotonic,
                          budgets=(130.0, 15.0)):
     """自动多轮试排：首轮用大预算把原始顺序排深，再用较小预算做多起点扰动，
     取最佳完整方案。
 
-    首轮 130s（150s 上限内取 0.9 余量）：让卷内多起点重启 / LNS / CP-SAT 有
-    足够时间发现并压缩出好结构。多起点重启是确定性的（每个 seed 跑完整），但
+    首轮 130s：让卷内多起点重启 / LNS / CP-SAT 有足够时间发现并压缩出好结构。多起点重启是确定性的（每个 seed 跑完整），但
     一轮内能跑完多少个重启取决于 CPU 速度，首轮越深、越可能跑完发现好结构所
     需的重启数——实测首轮预算低于 ~125s 时，32 张这类批次会稳定卡在更松的
     布局（~907cm / 94.3%），≥130s 才常能压到 ~895cm（95.6%）。剩余约 20s 给
