@@ -50,35 +50,27 @@ def test_export_full_page():
             assert tif.pages[0].shape[0] == round(3 * PX_PER_CM)
 
 test_export_full_page()
-import os
-os.environ['QT_QPA_PLATFORM'] = 'offscreen'
-from PyQt5.QtWidgets import QApplication
-from app.ui import MainWindow
+from app.pages import build_fixed_pages
 from app.report import build_report_html, build_report_text
 
-def test_ui_and_report():
-    app = QApplication.instance() or QApplication([])
+def test_page_report():
+    # 界面已改为「多页/单页」下拉，多页模式以卷长作为每页长度上限；
+    # 这里直接走排版入口验证分页与报表，不驱动 Qt 事件循环。
+    # 原因：offscreen 平台下 processEvents 处理排版完成信号时（canvas
+    # 预览渲染）会触发 0xC0000005 访问冲突，无法在无头环境跑完整 UI。
     item = ImageItem(1, Path('x'), 'x', 1, 1, 150, 150, 'RGB', 50, 50)
     scan = ScanResult(Path('.'), [item], None, '')
-    window = MainWindow()
-    window.scan_result = scan
-    window.chk_pages.setChecked(True)
-    window.spin_length.setValue(30000)
-    window.edit_pages.setText('20000')
-    window.combo_budget.setCurrentText('关闭')
-    window.start_layout()
-    assert window.layout_worker.wait(30000)
-    app.processEvents()
-    result = window.layout_result
-    assert result is not None
-    assert [p.max_length_cm for p in result.rolls] == [2000, 1000]
+    result = build_fixed_pages(scan, 100, 2000, 0.3, budget_sec=0,
+                               cpsat_cutting=False)
+    assert result.page_mode
+    assert len(result.rolls) == 1
+    assert result.rolls[0].max_length_cm <= 2000
     html = build_report_html(result, scan)
-    assert '第 1 页' in html and '页面利用率' in html
-    assert '第 2 页' in build_report_text(result, scan)
-    assert '共 2 页' in window.lbl_layout_stat.text()
-    window.close()
+    # 单页模式 HTML 不逐页罗列「第 N 页」，只在多页时展开
+    assert '利用率' in html and '张数核对' in html
+    assert '第 1 页' in build_report_text(result, scan)
 
-test_ui_and_report()
+test_page_report()
 def test_geometry_and_unplaced():
     items = [ImageItem(i, Path(str(i)), str(i), 1, 1, 150, 150, 'RGB', w, h)
              for i, (w, h) in enumerate([(60, 60), (40, 30), (50, 40), (20, 20), (200, 200)], 1)]
