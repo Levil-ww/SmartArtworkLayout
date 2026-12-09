@@ -1487,7 +1487,7 @@ class MainWindow(QMainWindow):
         header.setMinimumHeight(28)
         self.art_table.setColumnWidth(0, 44)
         self.art_table.setColumnWidth(2, 110)
-        self.art_table.setColumnWidth(3, 66)
+        self.art_table.setColumnWidth(3, 96)
         self.art_table.setColumnWidth(4, 56)
         self.art_table.setColumnWidth(5, 100)
         self.art_table.setToolTip(
@@ -1819,6 +1819,10 @@ class MainWindow(QMainWindow):
                 if col == 5:
                     cell.setForeground(QColor(color))
                 table.setItem(row, col, cell)
+        # 命名规格列按内容自适应，避免「65.5×62」等规格被截断显示为省略号
+        table.resizeColumnToContents(3)
+        if table.columnWidth(3) < 96:
+            table.setColumnWidth(3, 96)
         if layout is None:
             self.lbl_list_summary.setText("共 %d 张 · 待排版" % len(originals))
         else:
