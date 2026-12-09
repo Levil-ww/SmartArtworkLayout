@@ -807,6 +807,22 @@ def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec
         # 生成之后，避免提前改页面数而屏蔽全局/跨页候选。
         pages = _stuff_tail_into_holes(pages, width_cm, page_cm, gap_cm)
     if not single_roll and pages:
+        # P1 列骨架模式：只复用 x/页骨架，y 用 CP-SAT 重解。
+        # 尺寸完全匹配才套用；失败或无提升时保持原结果。
+        try:
+            from .skeleton_patterns import best_pattern_pages
+            pattern_budget = min(5.0, max(1.0, budget_sec * 0.2)) if budget_sec > 0 else 0.0
+            pattern_pages = best_pattern_pages(scan, width_cm, page_cm, gap_cm, pattern_budget)
+            if pattern_pages is not None and (
+                    _material_cost_cm(pattern_pages, page_cm) <
+                    _material_cost_cm(pages, page_cm) - 0.001):
+                pages = pattern_pages
+                pending = []
+                if progress:
+                    progress('采用列骨架模式：%d 页' % len(pages))
+        except Exception:
+            pass
+    if not single_roll and pages:
         # 列骨架模板：人工/已验证的多页布局按图稿尺寸签名复用。
         # 只接受物料严格更省的方案，模板校验失败时保持原结果。
         try:

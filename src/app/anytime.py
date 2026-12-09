@@ -64,12 +64,15 @@ def search_until_stopped(scan, width, length, gap, single_roll, stop_event,
         if single_roll:
             key = (-result.packed_count, -result.packed_area_cm2, result.total_used_length_cm)
         elif result.page_mode:
-            from .pages import _page_quality_key
+            from .pages import _page_material_cm, _page_quality_key
             # With every item placed, tiny orientation/rounding differences in
             # the summed area must not outweigh the quality of the pages.
+            # 先用真实物料长度比较：末页只放少量图时逐页利用率很差，但用布
+            # 更省，不能因此被逐页利用率更高的方案挤掉。
             area_key = -result.packed_area_cm2 if result.unplaced else 0.0
             key = (len(result.unplaced), area_key,
-                   len(result.rolls), *_page_quality_key(result.rolls))
+                   len(result.rolls), _page_material_cm(result.rolls),
+                   *_page_quality_key(result.rolls))
         else:
             key = (len(result.unplaced), -result.packed_area_cm2,
                    result.total_used_length_cm, len(result.rolls))

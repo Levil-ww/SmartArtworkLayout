@@ -22,10 +22,10 @@ def quality_key(result, single_roll: bool):
         return (-result.packed_count, -result.packed_area_cm2,
                 result.total_used_length_cm)
     if getattr(result, 'page_mode', False):
-        from .pages import _page_quality_key
+        from .pages import _page_material_cm, _page_quality_key
         area_key = -result.packed_area_cm2 if result.unplaced else 0.0
         return (len(result.unplaced), area_key, len(result.rolls),
-                *_page_quality_key(result.rolls))
+                _page_material_cm(result.rolls), *_page_quality_key(result.rolls))
     return (len(result.unplaced), -result.packed_area_cm2,
             result.total_used_length_cm, len(result.rolls))
 
