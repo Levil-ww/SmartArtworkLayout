@@ -742,10 +742,41 @@ def build_pages(pattern: dict, scan, width_cm: float, page_cm: float,
     return best
 
 
-def best_pattern_pages(scan, width_cm: float, page_cm: float,
-                       gap_cm: float, time_limit: float) -> Optional[List[RollLayout]]:
+def _column_delta(pattern: dict, pages: List[RollLayout],
+                  width_cm: float) -> Tuple[int, int]:
+    """统计实际布局相对模式新增/减少的列数。"""
+    tpl = _pattern_columns(pattern, width_cm)
+    actual = {}
+    for page in pages:
+        for p in page.placements:
+            actual.setdefault(page.index, set()).add(round(p.x_cm))
+    added = 0
+    for page, xs in actual.items():
+        pat_xs = {c["x_cm"] for c in tpl if c["page"] == page}
+        for x in xs:
+            if not any(abs(x - px) <= 1.5 for px in pat_xs):
+                added += 1
+    removed = 0
+    for c in tpl:
+        xs = actual.get(c["page"], set())
+        if not any(abs(c["x_cm"] - x) <= 1.5 for x in xs):
+            removed += 1
+    return added, removed
+
+
+def _pages_utilization(pages: List[RollLayout], width_cm: float,
+                       page_cm: float) -> float:
+    area = sum(p.w_cm * p.h_cm for page in pages for p in page.placements)
+    used = ((len(pages) - 1) * page_cm + pages[-1].used_length_cm
+            if pages else 0.0)
+    return area / (width_cm * used) if width_cm > 0 and used > 0 else 0.0
+
+
+def best_pattern_match(scan, width_cm: float, page_cm: float,
+                       gap_cm: float, time_limit: float) -> Optional[dict]:
     best: Optional[List[RollLayout]] = None
     best_cost = None
+    best_data = None
     patterns = load_patterns()
     deadline = time.monotonic() + max(0.1, time_limit)
     for idx, data in enumerate(patterns):
@@ -761,5 +792,27 @@ def best_pattern_pages(scan, width_cm: float, page_cm: float,
             continue
         cost = (len(pages) - 1) * page_cm + pages[-1].used_length_cm
         if best_cost is None or cost < best_cost - 1e-6:
-            best, best_cost = pages, cost
-    return best
+            best, best_cost, best_data = pages, cost, data
+    if best is None or best_data is None:
+        return None
+    added, removed = _column_delta(best_data, best, width_cm)
+    # 加/删列统计优先按长条数量差修正，避免小图占用被删列时漏计。
+    tpl_longs = len(best_data.get("long_bar_widths") or [])
+    cur_longs = len(_current_long_widths(
+        [i for i in scan.items if not i.excluded], width_cm))
+    added = max(added, max(0, cur_longs - tpl_longs))
+    removed = max(removed, max(0, tpl_longs - cur_longs))
+    return {
+        "pages": best,
+        "name": best_data.get("name") or best_data.get("source_file") or "未命名",
+        "added": added,
+        "removed": removed,
+        "cost_cm": best_cost,
+        "utilization": _pages_utilization(best, width_cm, page_cm),
+    }
+
+
+def best_pattern_pages(scan, width_cm: float, page_cm: float,
+                       gap_cm: float, time_limit: float) -> Optional[List[RollLayout]]:
+    match = best_pattern_match(scan, width_cm, page_cm, gap_cm, time_limit)
+    return match["pages"] if match else None
