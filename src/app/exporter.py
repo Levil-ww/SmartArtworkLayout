@@ -304,7 +304,10 @@ def export_layout(layout: LayoutResult, out_base: Path,
     plans = []          # (roll, used_rows)
     total_rows = 0
     for roll in layout.rolls:
-        if not roll.placements and not layout.page_mode:
+        # 空页/空卷一律不导出：多页模式下页面长度列表可能按总长补齐出
+        # 空尾页（如 4cm 总长、每页 3cm 得到 [3,1]），导出空页会多出
+        # 一张全白白纸，也被图稿张数核对当成错误。
+        if not roll.placements:
             continue
         used_rows = (int(round(roll.max_length_cm * PX_PER_CM))
                      if layout.page_mode else _roll_used_rows(roll))
