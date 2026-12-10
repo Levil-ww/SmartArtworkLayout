@@ -2623,15 +2623,20 @@ def _pack_uniform_squares(rects: List[_ItemRect], W: int, L: int, gap: int) -> _
 def _pack_single_roll(rects: List[_ItemRect], W: int, L: int, gap: int,
                       budget_sec: float,
                       progress: Optional[Callable[[str], None]] = None,
-                      seed_roll: Optional[_PackResult] = None) -> _PackResult:
+                      seed_roll: Optional[_PackResult] = None,
+                      strict_budget: bool = False) -> _PackResult:
     """单卷模式：只把当前这一卷排到最满，装不下的全部留给下一卷。
 
     选优标准：本卷排入面积最大（＝这一卷装得最满），其次张数更多，
     最后用布更短。seed_roll 为多卷搜索得到的首卷（若有），保证单卷结果
-    不会比多卷模式的第一卷更松。
+    不会比多卷模式的第一卷更松。strict_budget 为真时，无条件确定性候选
+    也在 deadline 后跳过，保证扰动轮不超支。
     """
     t_start = time.time()
     deadline = t_start + budget_sec if budget_sec > 0 else t_start
+
+    def _out_of_time() -> bool:
+        return strict_budget and budget_sec > 0 and time.time() >= deadline
     # 给卷内拆解重排（压短用布）预留约 15% 的时间，避免多起点把预算吃光。
     # 预留太多会导致起点阶段结束太早，错失分治 CP-SAT 等有潜力的候选。
     reserve = min(20.0, max(1.2, budget_sec * 0.15)) if budget_sec > 0 else 0.0
@@ -2666,44 +2671,57 @@ def _pack_single_roll(rects: List[_ItemRect], W: int, L: int, gap: int,
         consider(fam)
     # 已有多卷方案提供的首卷时，不再单跑一次 MaxRects（多卷已试过该策略）。
     # 搜索预算为 0（关闭）时不启动这些无期限随机起点，避免卡死。
-    if seed_roll is None and budget_sec > 0:
+    if seed_roll is None and budget_sec > 0 and not _out_of_time():
         # benchmark 发现低 effort 的随机起点能给出远好于确定性的方案
         # （如 162cm 下 gap 从 557cm 降到 348cm），优先试这些。
         seeds = ((0, 1.0), (4, 0.5), (0, 0.5))
         for seed, effort in seeds:
+            if _out_of_time():
+                break
             # 起点必须跑完整：按 deadline 截断会让同一 seed 在不同预算/机器负载下
             # 停在不同进度，候选变少、用布变松，正是「预算越大反而更差」的来源。
-            consider(_pack_roll(rects, W, L, gap, 1, seed, effort, deadline=None))
+            # 扰动轮（strict_budget）例外：用本轮 deadline 截断，避免超支。
+            consider(_pack_roll(rects, W, L, gap, 1, seed, effort,
+                                deadline=seed_deadline if strict_budget else None))
     # 柱状配对排序必须无条件尝试：即使已有 seed_roll（多卷首卷/车道整带），
     # 贪心也排不出「长图柱芯 + 右侧纵向叠放」结构，不补这几组会漏掉关键候选。
     # 但只在确实更短时才收进候选池，避免差结构污染后面的卷内重排（LNS）。
     # 确定性排序数量有限，完整试完，不按 deadline 截断。
     for col_order in _column_paired_orders(rects, W, L, gap):
+        if _out_of_time():
+            break
         for col_mode in ("bl", "bssf"):
             col = _pack_once(W, L, gap, col_order, col_mode, rot_pref=False)
             if col.placements and (best is None or col.used_height < best.used_height):
                 consider(col)
     # 柱芯-右侧叠放：直接列排布（确定性构造，完整执行）
-    sf_direct = _pack_spine_fill(rects, W, L, gap)
-    if sf_direct is not None and sf_direct.placements:
-        consider(sf_direct)
-    sp_direct = _pack_spine_pairs(rects, W, L, gap)
-    if sp_direct is not None and sp_direct.placements:
-        consider(sp_direct)
-    sh_direct = _pack_spine_hybrid(rects, W, L, gap)
-    if sh_direct is not None and sh_direct.placements:
-        consider(sh_direct)
+    if not _out_of_time():
+        sf_direct = _pack_spine_fill(rects, W, L, gap)
+        if sf_direct is not None and sf_direct.placements:
+            consider(sf_direct)
+    if not _out_of_time():
+        sp_direct = _pack_spine_pairs(rects, W, L, gap)
+        if sp_direct is not None and sp_direct.placements:
+            consider(sp_direct)
+    if not _out_of_time():
+        sh_direct = _pack_spine_hybrid(rects, W, L, gap)
+        if sh_direct is not None and sh_direct.placements:
+            consider(sh_direct)
     # 长条竖放 + 小图全局环绕候选（默认关闭）
-    for wrap in _spine_wrap_candidates(rects, W, L, gap, lane_deadline):
-        consider(wrap)
+    if not _out_of_time():
+        for wrap in _spine_wrap_candidates(rects, W, L, gap, lane_deadline):
+            consider(wrap)
     # 柱芯-右侧叠放：精确匹配 filler 到 spine 右侧条带
-    for sf_order in _spine_fill_orders(rects, W, L, gap):
-        for sf_mode in ("bl", "bssf"):
-            sf = _pack_once(W, L, gap, sf_order, sf_mode, rot_pref=False)
-            if sf.placements and (best is None or sf.used_height < best.used_height):
-                consider(sf)
+    if not _out_of_time():
+        for sf_order in _spine_fill_orders(rects, W, L, gap):
+            if _out_of_time():
+                break
+            for sf_mode in ("bl", "bssf"):
+                sf = _pack_once(W, L, gap, sf_order, sf_mode, rot_pref=False)
+                if sf.placements and (best is None or sf.used_height < best.used_height):
+                    consider(sf)
     # 本卷能装下全部图稿时，再做一次首卷搜索（装满口径）把用布压短。
-    if best is not None and not best.unplaced:
+    if best is not None and not best.unplaced and not _out_of_time():
         consider(_search_first_roll(rects, W, L, gap, 1, 0, 1.0,
                                     fill_only=True, deadline=lane_deadline))
         consider(_search_first_roll(rects, W, L, gap, 1, 4, 0.5,
@@ -2711,8 +2729,10 @@ def _pack_single_roll(rects: List[_ItemRect], W: int, L: int, gap: int,
     # 把当前 best 解喂给 CP-SAT 做一次精修，作为额外候选。
     # CP-SAT 能跳出 MaxRects 贪心的局部最优（特别在穿插堆叠方面），
     # 但从零开始太慢；以 best 为 hint 热启动能在几秒内找到更紧凑的结构。
-    if best is not None and not best.unplaced and budget_sec > 3.0:
+    if best is not None and not best.unplaced and budget_sec > 3.0 and not _out_of_time():
         cpsat_budget = min(5.0, max(0.5, budget_sec * 0.1))
+        if strict_budget:
+            cpsat_budget = min(cpsat_budget, max(0.3, deadline - time.time()))
         cpsat_deadline = time.time() + cpsat_budget
         try:
             cpsat_better = _improve_cpsat(best, W, L, gap, budget_sec=cpsat_budget,
@@ -2740,17 +2760,19 @@ def _pack_single_roll(rects: List[_ItemRect], W: int, L: int, gap: int,
     # - _search_first_roll：fill_only 口径，偏重装满
     all_fit = best is not None and not best.unplaced
     seed_off = 5
-    while budget_sec > 0 and time.time() < seed_deadline:
+    while budget_sec > 0 and time.time() < seed_deadline and not _out_of_time():
         if progress:
             progress("单卷试排：第 %d 组随机起点…" % (seed_off))
         # 交替试两种策略：_pack_roll 侧重结构质量，_search_first_roll 侧重装满。
         # 每组跑完整（deadline=None）：预算只决定「跑多少组」而不是把某组截断到
         # 一半，避免同预算下机器越快反而漏掉候选、结果变差。
+        # 扰动轮（strict_budget）例外：按本轮 deadline 截断，保证不超支。
         consider(_pack_roll(rects, W, L, gap, 1, seed_off, 0.5,
-                            deadline=None))
+                            deadline=seed_deadline if strict_budget else None))
         if all_fit:
             consider(_search_first_roll(rects, W, L, gap, 1, seed_off, 0.5,
-                                        fill_only=True, deadline=None))
+                                        fill_only=True,
+                                        deadline=seed_deadline if strict_budget else None))
         seed_off += 1
 
     # 卷内拆解重排：张数已定，继续压低用布长度（与多卷模式同一收尾步骤，
@@ -3190,33 +3212,25 @@ def _improve_cpsat(roll: _PackResult, W: int, L: int, gap: int,
                        list(roll.unplaced), used)
 
 
-def _improve_cpsat_neighborhood(roll: _PackResult, W: int, L: int, gap: int,
-                                budget_sec: float, seed: int = 20261201,
-                                max_active: int = 16) -> _PackResult:
-    """用小型 CP-SAT 子问题联合重排邻域，其余图稿作为固定障碍。
+def _neighborhood_groups(placements: List[_Packed], W: int, L: int, gap: int,
+                         used: int, count: int,
+                         rng: random.Random) -> List[Tuple[Tuple[int, ...],
+                                                           List[_Packed]]]:
+    """构造多个「固定外围、放开内部」的邻域候选，按预期收益排序。
 
-    每次只撤出少量图，但这些图可以在整卷内换位并自由旋转；固定图也参与
-    NoOverlap2D，避免子集内部合法、整卷却重叠。模型直接要求用布至少缩短一个
-    单位，因此任何可行解都是严格改进，超时或无解则原样返回。
+    邻域不只依赖底边图，还覆盖：
+    - 最大空档周围的图（消除局部空洞）；
+    - 相邻两条横向带（允许带间互锁）；
+    - 纵向条带（消除左右贯穿空白）；
+    - 随机矩形窗口与随机抽样（补充规则遗漏的结构）。
+    每个候选都包含所有底边图，避免模型无法降低整卷用布。
     """
-    if budget_sec <= 0 or len(roll.placements) < 4 or roll.used_height <= 1:
-        return roll
-    try:
-        from ortools.sat.python import cp_model
-    except ImportError:
-        return roll
-
-    placements = list(roll.placements)
-    count = min(len(placements), max(4, min(24, max_active)))
-    mandatory = [p for p in placements if p.y + p.h >= roll.used_height]
-    if len(mandatory) > count:
-        return roll
+    mandatory = [p for p in placements if p.y + p.h >= used]
     mandatory_ids = {id(p) for p in mandatory}
-    rng = random.Random(seed)
+    groups: List[Tuple[Tuple[int, ...], List[_Packed]]] = []
+    seen = set()
 
-    groups = []
-
-    def add_group(ranked):
+    def add(ranked):
         chosen = list(mandatory)
         chosen_ids = set(mandatory_ids)
         for p in ranked:
@@ -3229,114 +3243,209 @@ def _improve_cpsat_neighborhood(roll: _PackResult, W: int, L: int, gap: int,
         if len(chosen) < 4:
             return
         key = tuple(sorted(p.item.index for p in chosen))
-        if key not in {g[0] for g in groups}:
-            groups.append((key, chosen))
+        if key in seen:
+            return
+        seen.add(key)
+        groups.append((key, chosen))
 
     by_bottom = sorted(placements, key=lambda p: (-(p.y + p.h), -p.w * p.h,
                                                   p.item.index))
     anchor = by_bottom[0]
-    anchor_x = anchor.x + anchor.w / 2.0
-    anchor_y = anchor.y + anchor.h / 2.0
+    ax, ay = anchor.x + anchor.w / 2.0, anchor.y + anchor.h / 2.0
 
-    def anchor_distance(p):
+    def distance(p):
         cx, cy = p.x + p.w / 2.0, p.y + p.h / 2.0
-        return ((cx - anchor_x) ** 2 + (cy - anchor_y) ** 2,
+        return ((cx - ax) ** 2 + (cy - ay) ** 2,
                 -(p.y + p.h), p.item.index)
 
     # 连续空间邻域比在全卷挑若干 deepest 图更容易形成可行的大幅换位。
-    add_group(sorted(placements, key=anchor_distance))
+    add(sorted(placements, key=distance))
 
-    free = _free_from_placed(placements, W, roll.used_height, gap)
-    largest_holes = sorted(free, key=lambda r: (-(r[2] * r[3]), r[1], r[0]))[:5]
-    largest_holes.sort(key=lambda r: ((r[0] + r[2] / 2.0 - anchor_x) ** 2 +
-                                      (r[1] + r[3] / 2.0 - anchor_y) ** 2))
-    for hx, hy, hw, hh in largest_holes[:1]:
-        def distance_key(p, rect=(hx, hy, hw, hh)):
+    free = _free_from_placed(placements, W, used, gap)
+    holes = sorted(free, key=lambda r: (-(r[2] * r[3]), r[1], r[0]))[:3]
+    for hx, hy, hw, hh in holes:
+        def overlap_key(p, rect=(hx, hy, hw, hh)):
             rx, ry, rw, rh = rect
+            ox = max(0.0, min(p.x + p.w, rx + rw) - max(p.x, rx))
+            oy = max(0.0, min(p.y + p.h, ry + rh) - max(p.y, ry))
             cx, cy = p.x + p.w / 2.0, p.y + p.h / 2.0
             dx = max(rx - cx, 0.0, cx - (rx + rw))
             dy = max(ry - cy, 0.0, cy - (ry + rh))
-            return (dx * dx + dy * dy, -(p.y + p.h), p.item.index)
+            return (-(ox * oy), dx * dx + dy * dy, p.item.index)
 
-        add_group(sorted(placements, key=distance_key))
+        add(sorted(placements, key=overlap_key))
 
-    add_group(by_bottom)
+    # 相邻横向带：整对带一起放开，专门消除带间贯穿空洞。
+    bands = []
+    for p in sorted(placements, key=lambda p: (p.y, p.x)):
+        if not bands or p.y >= bands[-1][1]:
+            bands.append([p.y, p.y + p.h, [p]])
+        else:
+            bands[-1][1] = max(bands[-1][1], p.y + p.h)
+            bands[-1][2].append(p)
+    band_pairs = []
+    for i in range(len(bands) - 1):
+        lo, hi = bands[i][0], bands[i + 1][1]
+        members = bands[i][2] + bands[i + 1][2]
+        if len(members) < 4:
+            continue
+        waste = (hi - lo) * W - sum(p.w * p.h for p in members)
+        band_pairs.append((waste, members))
+    for _, members in sorted(band_pairs, key=lambda t: -t[0])[:2]:
+        add(sorted(members, key=lambda p: (-p.y, p.x, p.item.index)))
+
+    # 纵向条带：放开一条约半卷宽的竖带，针对左右贯穿的大块空白。
+    strip_w = max(1, int(W * 0.55))
+    strips = []
+    for p in placements:
+        for x0 in (max(0, p.x - gap), min(W - strip_w, p.x)):
+            x1 = min(W, x0 + strip_w)
+            members = [q for q in placements if q.x < x1 and q.x + q.w > x0]
+            if len(members) < 4:
+                continue
+            waste = (x1 - x0) * used - sum(q.w * q.h for q in members)
+            strips.append((waste, x0, members))
+    for _, _x0, members in sorted(strips, key=lambda t: -t[0])[:1]:
+        add(sorted(members, key=lambda p: (p.x, p.y, p.item.index)))
+
+    # 随机窗口 + 随机抽样，补充几何规则遗漏的局部结构。
+    for _ in range(3):
+        win_w = int(W * rng.uniform(0.45, 0.95))
+        win_h = int(max(1, used - 1) * rng.uniform(0.25, 0.65))
+        x0 = rng.randint(0, max(0, W - win_w))
+        y0 = rng.randint(0, max(0, used - win_h))
+        members = [p for p in placements
+                   if p.x < x0 + win_w and p.x + p.w > x0 and
+                   p.y < y0 + win_h and p.y + p.h > y0]
+        if len(members) >= 4:
+            add(sorted(members, key=lambda p: (-(p.w * p.h), p.item.index)))
+
     shuffled = list(placements)
     rng.shuffle(shuffled)
-    add_group(shuffled)
+    add(shuffled)
+    return groups
 
-    if not groups:
+
+def _improve_cpsat_neighborhood(roll: _PackResult, W: int, L: int, gap: int,
+                                budget_sec: float, seed: int = 20261201,
+                                max_active: int = 16) -> _PackResult:
+    """用小型 CP-SAT 子问题联合重排邻域，其余图稿作为固定障碍。
+
+    每次只撤出少量图，但这些图可以在整卷内换位并自由旋转；固定图也参与
+    NoOverlap2D，避免子集内部合法、整卷却重叠。模型直接要求用布至少缩短一个
+    单位，因此任何可行解都是严格改进；一次改进后会重新计算邻域继续搜索，
+    直到预算耗尽。超时或无解则返回当前最优布局。
+    """
+    if budget_sec <= 0 or len(roll.placements) < 4 or roll.used_height <= 1:
         return roll
-    deadline = time.monotonic() + budget_sec
-    original_ids = sorted(p.item.index for p in placements)
+    try:
+        from ortools.sat.python import cp_model
+    except ImportError:
+        return roll
 
-    for group_pos, (_key, active) in enumerate(groups):
+    deadline = time.monotonic() + budget_sec
+    rng = random.Random(seed)
+    current = roll
+    attempted = set()
+    solve_seq = 0
+    active_cap = max(4, min(28, int(max_active)))
+
+    while time.monotonic() < deadline:
         remaining = deadline - time.monotonic()
         if remaining <= 0.05:
             break
-        active_ids = {id(p) for p in active}
-        fixed = [p for p in placements if id(p) not in active_ids]
-        fixed_height = max((p.y + p.h for p in fixed), default=0)
-        limit = min(L, roll.used_height - 1)
-        # 固定图若已经顶住当前底边，这个子集不可能缩短整卷。
-        if fixed_height > limit:
-            continue
-
-        model = cp_model.CpModel()
-        height = model.NewIntVar(fixed_height, limit, "neighborhood_height")
-        xs, ys, choices = [], [], []
-        for index, p in enumerate(fixed):
-            xs.append(model.NewFixedSizeIntervalVar(p.x, p.w + gap,
-                                                    "fixed_x_%d" % index))
-            ys.append(model.NewFixedSizeIntervalVar(p.y, p.h + gap,
-                                                    "fixed_y_%d" % index))
-        for index, p in enumerate(active):
-            original_w = cm_to_units(p.item.actual_w_cm)
-            original_h = cm_to_units(p.item.actual_h_cm)
-            orientations = [(original_w, original_h, False)]
-            if original_w != original_h:
-                orientations.append((original_h, original_w, True))
-            present = []
-            for oi, (w, h, rotated) in enumerate(orientations):
-                if w > W or h > limit:
-                    continue
-                selected = model.NewBoolVar("n_selected_%d_%d" % (index, oi))
-                x = model.NewIntVar(0, W - w, "n_x_%d_%d" % (index, oi))
-                y = model.NewIntVar(0, limit - h, "n_y_%d_%d" % (index, oi))
-                xs.append(model.NewOptionalFixedSizeIntervalVar(
-                    x, w + gap, selected, "n_xi_%d_%d" % (index, oi)))
-                ys.append(model.NewOptionalFixedSizeIntervalVar(
-                    y, h + gap, selected, "n_yi_%d_%d" % (index, oi)))
-                model.Add(height >= y + h).OnlyEnforceIf(selected)
-                chosen = w == p.w and h == p.h
-                model.AddHint(selected, int(chosen))
-                model.AddHint(x, p.x if chosen else 0)
-                model.AddHint(y, p.y if chosen and p.y + p.h <= limit else 0)
-                present.append(selected)
-                choices.append((p.item, x, y, w, h, rotated, selected))
-            if not present:
+        placements = list(current.placements)
+        count = min(len(placements), active_cap)
+        mandatory = [p for p in placements if p.y + p.h >= current.used_height]
+        if len(mandatory) > count:
+            break
+        groups = _neighborhood_groups(placements, W, L, gap,
+                                      current.used_height, count, rng)
+        if not groups:
+            break
+        progressed = False
+        for key, active in groups:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.05:
                 break
-            model.AddExactlyOne(present)
-        else:
+            if key in attempted:
+                continue
+            solve_seq += 1
+            active_ids = {id(p) for p in active}
+            fixed = [p for p in placements if id(p) not in active_ids]
+            fixed_height = max((p.y + p.h for p in fixed), default=0)
+            limit = min(L, current.used_height - 1)
+            # 固定图若已经顶住当前底边，这个子集不可能缩短整卷。
+            if fixed_height > limit:
+                attempted.add(key)
+                continue
+
+            model = cp_model.CpModel()
+            height = model.NewIntVar(fixed_height, limit, "neighborhood_height")
+            xs, ys, choices = [], [], []
+            for index, p in enumerate(fixed):
+                xs.append(model.NewFixedSizeIntervalVar(p.x, p.w + gap,
+                                                        "fixed_x_%d" % index))
+                ys.append(model.NewFixedSizeIntervalVar(p.y, p.h + gap,
+                                                        "fixed_y_%d" % index))
+            built = True
+            for index, p in enumerate(active):
+                original_w = cm_to_units(p.item.actual_w_cm)
+                original_h = cm_to_units(p.item.actual_h_cm)
+                orientations = [(original_w, original_h, False)]
+                if original_w != original_h:
+                    orientations.append((original_h, original_w, True))
+                present = []
+                for oi, (w, h, rotated) in enumerate(orientations):
+                    if w > W or h > limit:
+                        continue
+                    selected = model.NewBoolVar("n_selected_%d_%d" % (index, oi))
+                    x = model.NewIntVar(0, W - w, "n_x_%d_%d" % (index, oi))
+                    y = model.NewIntVar(0, limit - h, "n_y_%d_%d" % (index, oi))
+                    xs.append(model.NewOptionalFixedSizeIntervalVar(
+                        x, w + gap, selected, "n_xi_%d_%d" % (index, oi)))
+                    ys.append(model.NewOptionalFixedSizeIntervalVar(
+                        y, h + gap, selected, "n_yi_%d_%d" % (index, oi)))
+                    model.Add(height >= y + h).OnlyEnforceIf(selected)
+                    chosen = w == p.w and h == p.h
+                    model.AddHint(selected, int(chosen))
+                    model.AddHint(x, p.x if chosen else 0)
+                    model.AddHint(y, p.y if chosen and p.y + p.h <= limit else 0)
+                    present.append(selected)
+                    choices.append((p.item, x, y, w, h, rotated, selected))
+                if not present:
+                    built = False
+                    break
+                model.AddExactlyOne(present)
+            if not built:
+                attempted.add(key)
+                continue
+
             model.AddNoOverlap2D(xs, ys)
             model.Minimize(height)
             model.AddHint(height, limit)
             solver = cp_model.CpSolver()
-            solver.parameters.max_time_in_seconds = min(2.0, remaining)
+            solver.parameters.max_time_in_seconds = max(0.4, min(3.0, remaining * 0.7))
             solver.parameters.num_search_workers = 4
-            solver.parameters.random_seed = (seed + group_pos) % 100000
+            solver.parameters.random_seed = (seed + solve_seq * 7919) % 100000
             try:
                 status = solver.Solve(model)
             except Exception:
+                attempted.add(key)
                 continue
             if status not in (cp_model.FEASIBLE, cp_model.OPTIMAL):
+                attempted.add(key)
                 continue
             moved = [_Packed(item, solver.Value(x), solver.Value(y), w, h, rotated)
                      for item, x, y, w, h, rotated, selected in choices
                      if solver.Value(selected)]
             trial = _compact(fixed + moved, W, L, gap)
             used = max((p.y + p.h for p in trial), default=0)
-            if used >= roll.used_height or sorted(p.item.index for p in trial) != original_ids:
+            if used >= current.used_height:
+                attempted.add(key)
+                continue
+            if sorted(p.item.index for p in trial) != sorted(p.item.index for p in placements):
+                attempted.add(key)
                 continue
             valid = True
             for i, p in enumerate(trial):
@@ -3352,10 +3461,17 @@ def _improve_cpsat_neighborhood(roll: _PackResult, W: int, L: int, gap: int,
                        for q in trial[i + 1:]):
                     valid = False
                     break
-            if valid:
-                return _PackResult(trial, _free_from_placed(trial, W, L, gap),
-                                   list(roll.unplaced), used)
-    return roll
+            if not valid:
+                attempted.add(key)
+                continue
+            current = _PackResult(trial, _free_from_placed(trial, W, L, gap),
+                                  list(current.unplaced), used)
+            attempted.clear()
+            progressed = True
+            break
+        if not progressed:
+            break
+    return current
 
 
 def _refine_adjacent_bands(roll: _PackResult, W: int, L: int, gap: int,
@@ -3950,7 +4066,8 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
                  cpsat_cutting: Optional[bool] = None,
                  cpsat_budget: Optional[float] = None,
                  use_patterns: bool = True,
-                 deep_lns: bool = True) -> LayoutResult:
+                 deep_lns: bool = True,
+                 strict_budget: bool = False) -> LayoutResult:
     """排版入口。
 
     cpsat_cutting：是否尝试 CP-SAT 切割树候选。None 时回落到环境变量开关
@@ -3983,8 +4100,10 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
     baseline_result = None
     # 基线试排保持固定 5s（2026-12-08 消融实测：缩到 1.2s 会让 45 张利用率
     # 从 89.942% 掉到 88.5%，恢复 5s 耗时几乎不变，因为只在更优时被采纳）。
+    # 自动搜索的扰动轮（strict_budget）跳过：5s 基线几乎不可能优于首轮深挖
+    # 结果，却会让 15/20 秒的轮次额外超支。
     baseline_budget = 5.0
-    if single_roll and budget_sec > 5.0 and baseline_budget >= 0.5:
+    if single_roll and not strict_budget and budget_sec > 5.0 and baseline_budget >= 0.5:
         baseline_result = build_layout(scan, roll_width_cm, roll_length_cm, gap_cm,
                                        progress=progress, budget_sec=baseline_budget,
                                        single_roll=True, cpsat_cutting=False,
@@ -4036,7 +4155,8 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
             # 只把约 2/3 预算交给起排/拆解，剩下约 1/3 留给下面的空档压实阶段
             # （只接受更短的布局），否则起排阶段会用光预算、压实阶段没有时间。
             seed_budget = (_left() * 0.68) if budget_sec > 0 else 0.0
-            packed = _pack_single_roll(rects, W, L, gap, seed_budget, progress)
+            packed = _pack_single_roll(rects, W, L, gap, seed_budget, progress,
+                                       strict_budget=strict_budget)
         # 列骨架模式（单卷）：只重排本卷已放入的图稿集合，装不下的图仍留在
         # unplaced，不改变「本卷排入面积优先」的选优口径。候选只在物料严格
         # 更省时替换，异常静默回退，保证不劣于原算法。放在分治 CP-SAT 之前，
@@ -4124,7 +4244,11 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
         # 多页模式下每页 packed.unplaced 非空（溢出到下一页），此时只对
         # 「本页已放置的图稿」跑候选，并保留原溢出列表不变。
         if (cpsat_enabled and packed.placements and not uniform_fast
-                and cpsat_budget > 0):
+                and cpsat_budget > 0
+                and (not strict_budget or _left() > 0.5)):
+            if strict_budget:
+                # 扰动轮：候选只能吃本轮剩余时间，不能占用下一轮预算。
+                cpsat_budget = min(cpsat_budget, _left())
             try:
                 from .cpsat_cutting import pack_cutting_tree
                 if packed.unplaced:
@@ -4223,6 +4347,14 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
 
             def _cap(phase_budget: float) -> float:
                 return min(phase_budget, max(0.0, _left() - reserved))
+        elif strict_budget:
+            reserve_group = 0.0
+
+            def _cap(phase_budget: float) -> float:
+                # 扰动轮：所有后处理阶段都必须在本轮 deadline 内收口。
+                # 原实现对 <20s 的轮次返回原预算，interior/fill/long_small
+                # 会各自吃满固定预算，把 15/20 秒拖成 60~90 秒。
+                return min(phase_budget, max(0.0, _left()))
         else:
             reserve_group = 0.0
 
@@ -4255,6 +4387,8 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
                         progress("正在整体组合搜索：图稿可自由组合和旋转…")
                     # 至少拿到预留量；前置阶段若提前结束，剩余时间也让给 CP-SAT
                     # （上限 60s），但始终给整组交换留出 reserve_group。
+                    # 不从这里给邻域模型预留预算：≤60 张时整卷模型更强，
+                    # 邻域模型只使用随后真正剩余的时间，避免削弱主优化器。
                     packed = _improve_cpsat(packed, W, L, gap,
                                             min(60.0, max(0.0, _left() - reserve_group)))
         if single_roll:
@@ -4285,12 +4419,25 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
         # （2455.8 → 2458.8cm），而追加 60s 深挖可到 2437.8cm，说明额外
         # 一分钟交给区域级破坏-修复比继续跑既有阶段更有效。
         if (single_roll and deep_lns and not uniform_fast and budget_sec >= 60
-                and packed.placements):
+                and not strict_budget and packed.placements):
             deep_budget = min(60.0, budget_sec * 0.5)
             deep = _improve_lns_deep(packed, rects, W, L, gap, deep_budget, progress)
             if deep is not None and deep.used_height < packed.used_height:
                 packed = deep
                 pattern_note = ""
+        # 层 2：固定外围图稿、只放开一个局部窗口（≤28 张），用自由 2D
+        # CP-SAT 消除贯穿空洞。放在所有既有阶段之后，只使用真正剩余的时间，
+        # 不挤占主优化器；规模远小于整卷模型，可覆盖 >60 张的大批次。
+        # 只接受严格变短且合法的结果，因此不会让当前布局退化。
+        if (not uniform_fast and packed.used_height > 0 and budget_sec > 0
+                and len(packed.placements) >= 6 and _left() > 0.5):
+            neigh_budget = min(8.0, max(0.0, _left() - reserve_group))
+            if neigh_budget > 0.5:
+                try:
+                    packed = _improve_cpsat_neighborhood(
+                        packed, W, L, gap, neigh_budget, max_active=24)
+                except Exception:
+                    pass
         placements = [
             Placement(
                 item=p.item,

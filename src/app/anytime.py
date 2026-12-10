@@ -12,21 +12,25 @@ def search_until_stopped(scan, width, length, gap, single_roll, stop_event,
                          build=build_layout, on_best=None, on_progress=None,
                          on_error=None, stagnant_rounds=4, max_search_sec=300,
                          clock=time.monotonic,
-                         budgets=(130.0, 15.0)):
-    """自动多轮试排：首轮用大预算把原始顺序排深，再用较小预算做多起点扰动，
+                         budgets=(130.0, 15.0), max_rounds=2):
+    """自动多轮试排：首轮用大预算把原始顺序排深，再用 1 轮小预算扰动，
     取最佳完整方案。
 
     首轮 130s：让卷内多起点重启 / LNS / CP-SAT 有足够时间发现并压缩出好结构。多起点重启是确定性的（每个 seed 跑完整），但
     一轮内能跑完多少个重启取决于 CPU 速度，首轮越深、越可能跑完发现好结构所
     需的重启数——实测首轮预算低于 ~125s 时，32 张这类批次会稳定卡在更松的
-    布局（~907cm / 94.3%），≥130s 才常能压到 ~895cm（95.6%）。剩余约 20s 给
+    布局（~907cm / 94.3%），≥130s 才常能压到 ~895cm（95.6%）。剩余给
     1 轮短扰动（打乱图序），跨轮保留最优；短扰动只接受更短用布，不会退化。
     对 >60 张（CP-SAT 被跳过）的批次，单轮深挖也比拆成多轮浅搜更不劣（实测
     多轮浅搜会让大批次利用率回退），故统一用深首轮。
 
-    每轮取剩余时间的 0.9 封顶，留 10% 余量防止 build_layout 阶段越过 deadline
-    导致总时长超出上限。低于 95% 时不按「连续未改进」提前结束，而是继续搜索
-    直到时间上限：低利用率往往需要更大预算的卷内重排才能改善。
+    首轮行为完全不变；从第 2 轮起给 build 传 strict_budget=True，让各阶段
+    严格收口在本轮 deadline 内。原先 15/20 秒的扰动轮会因独立预算池实际跑到
+    85~110 秒（实测 66 张 300s 上限反而耗时 352.7s 且结果与 150s 上限一致），
+    这些超支不产生更优结果，故只保留 1 轮并按预算硬收口。
+
+    max_rounds 限制总轮数（默认 2：深首轮 + 1 轮扰动）；每轮取剩余时间的
+    0.9 封顶，留 10% 余量防止 build 阶段越过 deadline。
     """
     started = clock()
     best = None
@@ -51,9 +55,14 @@ def search_until_stopped(scan, width, length, gap, single_roll, stop_event,
         if on_progress:
             on_progress('自动搜索：第 %d 轮（预算 %.0f 秒），连续 %d 轮未改进'
                         % (round_no, round_budget, stagnant))
+        build_kwargs = {}
+        if round_no > 1:
+            # 扰动轮严格按本轮 deadline 收口，禁止独立预算池把 15/20 秒
+            # 拖成 85~110 秒；首轮保持原有深挖行为不变。
+            build_kwargs['strict_budget'] = True
         try:
             result = build(trial_scan, width, length, gap, budget_sec=round_budget,
-                           single_roll=single_roll)
+                           single_roll=single_roll, **build_kwargs)
         except Exception as exc:
             if best is None:
                 raise
@@ -84,6 +93,11 @@ def search_until_stopped(scan, width, length, gap, single_roll, stop_event,
         else:
             stagnant += 1
         if stop_event.is_set():
+            break
+        if max_rounds and round_no >= max_rounds:
+            if on_progress:
+                on_progress('自动结束：已完成首轮深挖 + %d 轮扰动，采用最佳方案'
+                            % (round_no - 1))
             break
         if clock() - started >= max_search_sec:
             if on_progress:

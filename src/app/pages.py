@@ -599,12 +599,15 @@ def _optimize_page_exchanges(pages, width_cm, page_cm, gap_cm, budget_sec):
 
 
 def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec=3.0,
-                      single_roll=False, cpsat_cutting=False):
+                      single_roll=False, cpsat_cutting=False,
+                      strict_budget=False):
     """逐页排满并继续处理剩余图稿，页长作为每页容量。
 
     cpsat_cutting：为每一页额外尝试 CP-SAT 切割树候选（独立预算）。
     整轮候选总预算封顶 _CPSAT_PAGE_POOL 秒，避免页数多时耗时过度增长；
     候选只在结果更优时替换，因此开启不会比关闭更差。
+    strict_budget：自动搜索扰动轮使用。内部各次 build_layout 都按本轮
+    deadline 硬收口，避免 15/20 秒的轮次因独立预算池实际跑到 85~110 秒。
     """
     from dataclasses import replace
     from .packer import build_layout
@@ -670,7 +673,8 @@ def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec
             gl = build_layout(replace(scan, items=pending), width_cm, L_global, gap_cm,
                               budget_sec=global_budget, single_roll=True,
                               cpsat_cutting=True, progress=progress,
-                              use_patterns=False, deep_lns=False)
+                              use_patterns=False, deep_lns=False,
+                              strict_budget=strict_budget)
             placed = [p for r in gl.rolls for p in r.placements]
             if len(placed) == len(pending) and not gl.unplaced:
                 packed_global = _PackResult(
@@ -706,7 +710,8 @@ def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec
                                budget_sec=page_budget, single_roll=True,
                                cpsat_cutting=page_cpsat > 0,
                                cpsat_budget=page_cpsat,
-                               use_patterns=False, deep_lns=False)
+                               use_patterns=False, deep_lns=False,
+                               strict_budget=strict_budget)
         if not current.rolls or not current.rolls[0].placements:
             break
         page = replace(current.rolls[0], index=len(pages) + 1)
@@ -742,7 +747,8 @@ def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec
                                        single_roll=True,
                                        cpsat_cutting=merge_cpsat > 0,
                                        cpsat_budget=merge_cpsat,
-                                       use_patterns=False, deep_lns=False)
+                                       use_patterns=False, deep_lns=False,
+                                       strict_budget=strict_budget)
         if combined_layout.rolls and combined_layout.rolls[0].placements:
             new_page = combined_layout.rolls[0]
             if len(new_page.placements) == len(combined_items):

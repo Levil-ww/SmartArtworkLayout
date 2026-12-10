@@ -30,10 +30,14 @@ LANE_SLACK = 1200
 _H_TARGETS = (20000, 26000, 32000, 38000)
 # 每段候选列宽组合数
 _COMBO_RANK = 8
+# 每段最多试算的带高数量（动态候选 + 随机采样）
+_H_TRIES = 2
+# 动态带高候选上限，避免枚举过多
+_MAX_H_CANDIDATES = 12
 
 
 def _lane_combos(rects: Sequence[_ItemRect], W: int, gap: int,
-                 max_cols: int = 4, limit: int = 400) -> List[Tuple[int, ...]]:
+                 max_cols: int = 5, limit: int = 400) -> List[Tuple[int, ...]]:
     """枚举列宽组合（宽度和 + 间距 <= 卷宽）。
 
     列宽来源：各图稿短边；近满幅宽图（短边超过卷宽一半）额外用其长边做列宽。
@@ -100,19 +104,65 @@ def _stats_h(rem: Sequence[_ItemRect]) -> List[Tuple[int, int]]:
 
 
 def _combo_fit(combo: Sequence[int], stats_h: List[Tuple[int, int]], H: int) -> float:
-    """列宽组合适配度：按真实入列规则统计各列可堆高度 / 段高，取最差列。"""
+    """列宽组合适配度：按真实入列规则统计各列可堆高度 / 段高，取最差列。
+
+    同一短边可能同时适配多列，优先放进当前负载更低的列，避免所有图都挤到
+    最窄列、而宽列空着，导致整段高度被单一列拖长。
+    """
     lanes = sorted(combo)
     loads = [0] * len(lanes)
     for short, hs in stats_h:
         feasible = [k for k, lw in enumerate(lanes) if short <= lw <= short + LANE_SLACK]
         if feasible:
-            loads[min(feasible)] += hs
+            k = min(feasible, key=lambda i: (loads[i], lanes[i]))
+            loads[k] += hs
     worst = 1.0
     for load in loads:
         ratio = min(1.0, load / float(max(1, H)))
         if ratio < worst:
             worst = ratio
     return worst
+
+
+def _band_heights(rects: Sequence[_ItemRect], W: int, gap: int, L: int) -> List[int]:
+    """根据剩余图稿生成动态带高候选。
+
+    固定 200/260/320/380cm 的粗粒度带高经常偏离真实图高：过高会让短图在列内
+    叠不满，过低会把高图推到下一段。这里综合面积下界、长边分位与短边叠加，
+    生成贴合当前剩余图稿的候选；最后一个值始终不小于最长单图。
+    """
+    if not rects or L <= 0:
+        return []
+    longs = sorted(max(r.w, r.h) for r in rects)
+    shorts = sorted(min(r.w, r.h) for r in rects)
+    area = sum(r.w * r.h for r in rects)
+    maxlong = longs[-1]
+    cands = set()
+    # 面积下界：按 1/2/3/4/6 段估算带高
+    for k in (1, 2, 3, 4, 6):
+        cands.add(int(area / float(max(1, W * k))))
+    # 长边分位，覆盖真实图高分布
+    for q in (0.25, 0.5, 0.75, 1.0):
+        cands.add(longs[min(len(longs) - 1, int(round(q * (len(longs) - 1))))])
+    # 短边叠加：模拟同宽图在列内连续堆叠后的高度
+    acc = 0
+    for s in shorts[:12]:
+        acc += s + gap
+        cands.add(acc)
+    cands.update(_H_TARGETS)
+
+    out: List[int] = []
+    for h in sorted(cands):
+        h = min(L, max(maxlong, h))
+        if h <= 0:
+            continue
+        if not out or h - out[-1] > max(200, gap * 4):
+            out.append(h)
+    if len(out) > _MAX_H_CANDIDATES:
+        idx = sorted({int(round(i * (len(out) - 1) / float(_MAX_H_CANDIDATES - 1)))
+                      for i in range(_MAX_H_CANDIDATES)})
+        out = [out[i] for i in idx]
+    return out
 
 
 def _solve_band_cpsat(items: Sequence[_ItemRect], lanes: Sequence[int], H: int,
@@ -198,30 +248,42 @@ def _cutting_pass(rects: Sequence[_ItemRect], W: int, L: int, gap: int,
         if not rem:
             break
         maxlong = max(max(r.w, r.h) for r in rem)
-        H = max(maxlong, rng.choice(_H_TARGETS))
+        heights = _band_heights(rem, W, gap, L - y)
+        if not heights:
+            heights = [min(L - y, maxlong)]
         stats_h = _stats_h(rem)
         must_i = max(range(len(rem)), key=lambda k: max(rem[k].w, rem[k].h))
         must = rem[must_i]
         pool = [c for c in combos if any(_lane_options(must, lw) for lw in c)] or combos
-        ranked = sorted(pool, key=lambda c: -_combo_fit(c, stats_h, H))[:_COMBO_RANK]
-        picks = ([ranked[0]] + rng.sample(ranked[1:], 3)) if len(ranked) > 4 else ranked
+
+        # 动态带高：优先试贴近当前剩余图稿的中间候选，再随机补一个不同厚度。
+        # 固定 200/260/320/380cm 容易让短图在列内叠不满，或把高图推到下一段。
+        hs = [heights[len(heights) // 2]]
+        extra = [h for h in heights if h != hs[0]]
+        if extra and _H_TRIES > 1:
+            hs.append(rng.choice(extra))
+        hs = sorted({min(L - y, max(maxlong, h)) for h in hs})
 
         best = None
-        for combo in picks:
-            left = deadline - time.time()
-            if left <= 0:
-                return None
-            assign = _solve_band_cpsat(rem, combo, H, gap,
-                                       max(0.2, min(0.8, left / 6)), must_i)
-            if not assign:
-                continue
-            ps, bh = _band_from_assign(rem, combo, assign, y, gap)
-            if bh <= 0:
-                continue
-            area = sum(p[3] * p[4] for p in ps)
-            key = (area / float(bh * W), area)
-            if best is None or key > best[0]:
-                best = (key, ps, bh, {id(rem[i]) for (i, _l, _w, _h, _r) in assign})
+        for H in hs:
+            ranked = sorted(pool, key=lambda c: -_combo_fit(c, stats_h, H))[:_COMBO_RANK]
+            picks = ([ranked[0]] + rng.sample(ranked[1:], 3)) if len(ranked) > 4 else ranked
+            for combo in picks:
+                left = deadline - time.time()
+                if left <= 0:
+                    return None
+                assign = _solve_band_cpsat(
+                    rem, combo, H, gap,
+                    max(0.15, min(0.5, left / max(6, 2 * len(picks)))), must_i)
+                if not assign:
+                    continue
+                ps, bh = _band_from_assign(rem, combo, assign, y, gap)
+                if bh <= 0:
+                    continue
+                area = sum(p[3] * p[4] for p in ps)
+                key = (area / float(bh * W), area)
+                if best is None or key > best[0]:
+                    best = (key, ps, bh, {id(rem[i]) for (i, _l, _w, _h, _r) in assign})
         if best is None:
             # 兜底：整幅放下最长的一张，保证一定得到完整解
             ir = max(rem, key=lambda r: max(r.w, r.h))
