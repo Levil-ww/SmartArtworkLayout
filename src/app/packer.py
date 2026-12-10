@@ -2184,6 +2184,105 @@ def _lns_roll(roll: _PackResult, rect_by_id: dict, W: int, L: int, gap: int,
     return cur
 
 
+def _improve_lns_deep(roll: _PackResult, rects: List[_ItemRect], W: int, L: int,
+                      gap: int, budget_sec: float,
+                      progress: Optional[Callable[[str], None]] = None,
+                      seed: int = 20261210) -> Optional[_PackResult]:
+    """卷内分钟级大邻域搜索（破坏-修复）。
+
+    与 _lns_roll 的区别：
+      - 破坏按「区域」而不是随机图稿：顶部横带（决定用布长度的那一段）、
+        纵向条带、随机子集，尽量保留其余结构，重排后仍能与原结构嵌套；
+      - 修复用多种顺序 + 多种落点策略，只要全部撤出的图能放回就接受；
+      - 等长布局以一定概率也接受（平台移动），否则只接受严格变短会很快停在
+        局部最优；对外只返回历史最优，因此不会比入参更差。
+    返回严格更短的合法布局；没有改进返回 None（调用方据此保持原结果）。
+    """
+    if budget_sec <= 0 or len(roll.placements) < 6:
+        return None
+    by_id = {id(r.item): r for r in rects}
+    start_placements = list(roll.placements)
+    n = len(start_placements)
+    cur, cur_h = start_placements, roll.used_height
+    best, best_h = cur, cur_h
+    rng = random.Random(seed)
+    deadline = time.time() + budget_sec
+    stale = 0
+    while time.time() < deadline:
+        kind = rng.random()
+        if kind < 0.45:
+            # 顶部横带：撤掉压在最高处的一段，直接针对决定用布长度的结构
+            band = max(600, int(cur_h * rng.uniform(0.06, 0.20)))
+            cut = cur_h - band
+            removed = [p for p in cur if p.y + p.h > cut]
+            keep = [p for p in cur if p.y + p.h <= cut]
+        elif kind < 0.80:
+            # 纵向条带：撤掉一条竖带内的图，允许跨带重排相邻图稿
+            sw = max(800, int(W * rng.uniform(0.12, 0.40)))
+            sx = rng.randint(0, max(0, W - sw))
+            removed = [p for p in cur if p.x < sx + sw and p.x + p.w > sx]
+            keep = [p for p in cur if not (p.x < sx + sw and p.x + p.w > sx)]
+        else:
+            # 随机子集：跳出前两种区域模式覆盖不到的结构
+            k = rng.randint(3, max(4, min(n // 2, 16)))
+            idx = set(rng.sample(range(n), k))
+            removed = [cur[i] for i in idx]
+            keep = [p for i, p in enumerate(cur) if i not in idx]
+        if not removed or not keep:
+            stale += 1
+            continue
+        items = [by_id[id(p.item)] for p in removed]
+        seqs = [sorted(items, key=lambda r: -(r.w * r.h)),
+                sorted(items, key=lambda r: -max(r.w, r.h)),
+                sorted(items, key=lambda r: -min(r.w, r.h))]
+        trial_best = None
+        # 每次破坏后 keep 相同，空档表只算一次；_insert_into 只读 free，
+        # 各次修复都从同一份空档表出发，顺序/策略不同才产生差异。
+        base_free = _free_from_placed(keep, W, L, gap)
+        for seq in seqs:
+            for mode in ("bssf", "bl"):
+                free = base_free
+                trial = list(keep)
+                ok = True
+                for ir in seq:
+                    ok, trial, free = _insert_into(trial, free, ir, W, L, gap, mode)
+                    if not ok:
+                        break
+                if not ok:
+                    continue
+                trial = _compact(trial, W, L, gap, rounds=30)
+                used = max((p.y + p.h for p in trial), default=0)
+                if trial_best is None or used < trial_best[0]:
+                    trial_best = (used, trial)
+        if trial_best is None:
+            stale += 1
+            continue
+        used, trial = trial_best
+        if used < best_h:
+            if _layout_is_valid(_PackResult(list(trial), [], [], used), W, L, gap):
+                best, best_h = trial, used
+                cur, cur_h = trial, used
+                stale = 0
+                if progress:
+                    progress("卷内深挖：%.2f cm → %.2f cm"
+                             % (units_to_cm(roll.used_height), units_to_cm(best_h)))
+                continue
+        # 平台移动：等长布局按概率接受，用于跳出局部最优；更长的直接丢弃
+        if used <= cur_h and rng.random() < 0.35:
+            cur, cur_h = trial, used
+        stale += 1
+        if stale > 250:
+            cur, cur_h = best, best_h
+            stale = 0
+    if best_h >= roll.used_height:
+        return None
+    best = _compact(best, W, L, gap)
+    used = max((p.y + p.h for p in best), default=0)
+    if used >= roll.used_height:
+        return None
+    return _PackResult(best, _free_from_placed(best, W, L, gap), list(roll.unplaced), used)
+
+
 def _simulate_rects(rects: List[_ItemRect], W: int, L: int, gap: int,
                     strategy: str, roll_index: int = 1,
                     depth: int = 0, seed_off: int = 0,
@@ -3850,7 +3949,8 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
                  single_roll: bool = False,
                  cpsat_cutting: Optional[bool] = None,
                  cpsat_budget: Optional[float] = None,
-                 use_patterns: bool = True) -> LayoutResult:
+                 use_patterns: bool = True,
+                 deep_lns: bool = True) -> LayoutResult:
     """排版入口。
 
     cpsat_cutting：是否尝试 CP-SAT 切割树候选。None 时回落到环境变量开关
@@ -3860,6 +3960,9 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
     上限仍为 _CPSAT_CUTTING_BUDGET；显式传值（多页按整轮池分配）优先。
     use_patterns：单卷模式下是否尝试列骨架模式候选。多页模式内部逐页调用时
     关闭，由 build_fixed_pages 统一做骨架匹配；顶层单卷调用默认开启。
+    deep_lns：单卷长预算档（≥60s）是否在全部阶段之后追加卷内分钟级大邻域
+    搜索。它使用独立预算，不挤占既有阶段，只接受严格更短的布局；多页模式
+    由 pages 显式关闭（非末页按满页长落盘，缩短用布没有物料收益）。
     """
     cpsat_enabled = (ENABLE_CPSAT_CUTTING if cpsat_cutting is None
                      else bool(cpsat_cutting))
@@ -4176,6 +4279,18 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
             else:
                 ge_budget = min(15.0, _left())
             packed = _improve_group_exchange(packed, W, L, gap, ge_budget)
+        # 分钟级卷内深挖：长预算档才启用，使用独立预算（在既有阶段全部结束
+        # 之后运行），只接受严格更短且合法的布局，所以不会让结果退化。
+        # 实测（66 张 60s 档）：既有阶段从 60s 加到 120s 用布基本不变
+        # （2455.8 → 2458.8cm），而追加 60s 深挖可到 2437.8cm，说明额外
+        # 一分钟交给区域级破坏-修复比继续跑既有阶段更有效。
+        if (single_roll and deep_lns and not uniform_fast and budget_sec >= 60
+                and packed.placements):
+            deep_budget = min(60.0, budget_sec * 0.5)
+            deep = _improve_lns_deep(packed, rects, W, L, gap, deep_budget, progress)
+            if deep is not None and deep.used_height < packed.used_height:
+                packed = deep
+                pattern_note = ""
         placements = [
             Placement(
                 item=p.item,

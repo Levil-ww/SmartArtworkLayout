@@ -670,7 +670,7 @@ def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec
             gl = build_layout(replace(scan, items=pending), width_cm, L_global, gap_cm,
                               budget_sec=global_budget, single_roll=True,
                               cpsat_cutting=True, progress=progress,
-                              use_patterns=False)
+                              use_patterns=False, deep_lns=False)
             placed = [p for r in gl.rolls for p in r.placements]
             if len(placed) == len(pending) and not gl.unplaced:
                 packed_global = _PackResult(
@@ -706,7 +706,7 @@ def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec
                                budget_sec=page_budget, single_roll=True,
                                cpsat_cutting=page_cpsat > 0,
                                cpsat_budget=page_cpsat,
-                               use_patterns=False)
+                               use_patterns=False, deep_lns=False)
         if not current.rolls or not current.rolls[0].placements:
             break
         page = replace(current.rolls[0], index=len(pages) + 1)
@@ -742,7 +742,7 @@ def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec
                                        single_roll=True,
                                        cpsat_cutting=merge_cpsat > 0,
                                        cpsat_budget=merge_cpsat,
-                                       use_patterns=False)
+                                       use_patterns=False, deep_lns=False)
         if combined_layout.rolls and combined_layout.rolls[0].placements:
             new_page = combined_layout.rolls[0]
             if len(new_page.placements) == len(combined_items):
