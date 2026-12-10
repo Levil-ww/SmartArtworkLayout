@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import multiprocessing as mp
+import json
 import queue
+import re
 import threading
 import traceback
 from collections import Counter, OrderedDict
@@ -60,6 +62,7 @@ from .packer import add_fillers, build_layout, plan_fillers, remove_fillers
 from .anytime import search_until_stopped
 from .parallel_pack import run_parallel_best
 from .layout_history import fingerprint, choose_and_save
+from .reference_import import generate_template
 from .report import build_report_html
 from .naming import natural_key
 from .scanner import SUPPORTED_EXTS, apply_exclusion, scan_files, scan_folder
@@ -250,6 +253,34 @@ class ParallelLayoutWorker(QThread):
         finally:
             self._pump_stop.set()
             pump.join(1.0)
+
+
+class ReferenceImportWorker(QThread):
+    """后台从人工参考排布图生成模板，避免界面卡顿。"""
+
+    progress = pyqtSignal(str)
+    done = pyqtSignal(object)
+    failed = pyqtSignal(str)
+
+    def __init__(self, scan: ScanResult, paths, width_cm: float, page_cm: float,
+                 gap_cm: float):
+        super().__init__()
+        self.scan = scan
+        self.paths = [Path(p) for p in paths]
+        self.width_cm = width_cm
+        self.page_cm = page_cm
+        self.gap_cm = gap_cm
+        self.stop_event = threading.Event()
+
+    def run(self):
+        try:
+            result = generate_template(
+                self.scan, self.paths, self.width_cm, self.page_cm, self.gap_cm,
+                progress=self.progress.emit, stop_event=self.stop_event)
+        except Exception as exc:  # noqa: BLE001
+            self.failed.emit(str(exc) or exc.__class__.__name__)
+        else:
+            self.done.emit(result)
 
 
 class ExportWorker(QThread):
@@ -1026,276 +1057,6 @@ class PreviewCanvas(QWidget):
         QToolTip.hideText()
 
 
-class SkeletonPatternDialog(QDialog):
-    """骨架模式：查看/刷新自动聚类结果，配置利用率阈值。"""
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("骨架模式")
-        self.resize(900, 720)
-        from .skeleton_cluster import (auto_pattern_dir, config_path, history_dir,
-                                       load_config, save_config)
-        self._auto_pattern_dir = auto_pattern_dir
-        self._history_dir = history_dir
-        self._config_path = config_path
-        self._load_config = load_config
-        self._save_config = save_config
-        cfg = load_config()
-
-        layout = QVBoxLayout(self)
-        tip = QLabel(
-            "从历史布局自动提取高利用率骨架。阈值越高越严格；\n"
-            "只有达到阈值的布局才会进入聚类，保存新布局后会自动增量刷新。"
-        )
-        tip.setWordWrap(True)
-        layout.addWidget(tip)
-
-        row = QHBoxLayout()
-        row.addWidget(QLabel("利用率阈值"))
-        self.spin_threshold = QDoubleSpinBox()
-        self.spin_threshold.setRange(80.0, 100.0)
-        self.spin_threshold.setDecimals(0)
-        self.spin_threshold.setSuffix(" %")
-        self.spin_threshold.setValue(cfg["threshold"] * 100.0)
-        self.spin_threshold.setFixedWidth(90)
-        row.addWidget(self.spin_threshold)
-        row.addSpacing(16)
-        row.addWidget(QLabel("最少图稿"))
-        self.spin_min = QSpinBox()
-        self.spin_min.setRange(1, 999)
-        self.spin_min.setValue(cfg["min_items"])
-        self.spin_min.setFixedWidth(80)
-        row.addWidget(self.spin_min)
-        row.addStretch(1)
-        layout.addLayout(row)
-
-        self.lbl_status = QLabel()
-        self.lbl_status.setWordWrap(True)
-        layout.addWidget(self.lbl_status)
-
-        self.table = QTableWidget(0, 9)
-        self.table.setHorizontalHeaderLabels(
-            ["名称", "利用率", "图数", "页数", "列数", "长条短边(cm)",
-             "候选/采用", "加/删列", "最近批次"])
-        self.table.verticalHeader().setVisible(False)
-        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
-        self.table.setSelectionBehavior(QTableWidget.SelectRows)
-        self.table.setColumnWidth(0, 170)
-        self.table.setColumnWidth(1, 70)
-        self.table.setColumnWidth(2, 55)
-        self.table.setColumnWidth(3, 50)
-        self.table.setColumnWidth(4, 50)
-        self.table.setColumnWidth(5, 160)
-        self.table.setColumnWidth(6, 90)
-        self.table.setColumnWidth(7, 65)
-        self.table.setColumnWidth(8, 150)
-        self.table.horizontalHeader().setStretchLastSection(True)
-        self.table.setMaximumHeight(180)
-        layout.addWidget(self.table, 1)
-
-        batch_row = QHBoxLayout()
-        batch_row.addWidget(QLabel("按批次查看"))
-        self.combo_batch = QComboBox()
-        self.combo_batch.setMinimumWidth(240)
-        self.combo_batch.currentIndexChanged.connect(self._fill_events)
-        batch_row.addWidget(self.combo_batch)
-        batch_row.addStretch(1)
-        layout.addLayout(batch_row)
-
-        self.event_table = QTableWidget(0, 6)
-        self.event_table.setHorizontalHeaderLabels(
-            ["时间", "批次", "模式", "动作", "利用率", "加/删列"])
-        self.event_table.verticalHeader().setVisible(False)
-        self.event_table.setEditTriggers(QTableWidget.NoEditTriggers)
-        self.event_table.setSelectionBehavior(QTableWidget.SelectRows)
-        self.event_table.setColumnWidth(0, 145)
-        self.event_table.setColumnWidth(1, 220)
-        self.event_table.setColumnWidth(2, 150)
-        self.event_table.setColumnWidth(3, 55)
-        self.event_table.setColumnWidth(4, 70)
-        self.event_table.horizontalHeader().setStretchLastSection(True)
-        self.event_table.setMaximumHeight(160)
-        layout.addWidget(self.event_table, 1)
-
-        btns = QHBoxLayout()
-        self.btn_refresh = QPushButton("立即增量刷新")
-        self.btn_refresh.setObjectName("primary")
-        self.btn_refresh.clicked.connect(lambda: self._refresh(False))
-        self.btn_full = QPushButton("全量重建")
-        self.btn_full.clicked.connect(lambda: self._refresh(True))
-        self.btn_open = QPushButton("打开模式目录")
-        self.btn_open.clicked.connect(self._open_dir)
-        self.btn_clear = QPushButton("清空统计")
-        self.btn_clear.clicked.connect(self._clear_stats)
-        self.btn_export = QPushButton("导出统计…")
-        self.btn_export.clicked.connect(self._export_stats)
-        b_close = QPushButton("关闭")
-        b_close.clicked.connect(self.accept)
-        btns.addWidget(self.btn_refresh)
-        btns.addWidget(self.btn_full)
-        btns.addWidget(self.btn_open)
-        btns.addWidget(self.btn_clear)
-        btns.addWidget(self.btn_export)
-        btns.addStretch(1)
-        btns.addWidget(b_close)
-        layout.addLayout(btns)
-
-        self._update_status()
-
-    def _values(self):
-        return (self.spin_threshold.value() / 100.0, self.spin_min.value())
-
-    def _update_status(self):
-        try:
-            from .skeleton_patterns import load_patterns
-            from .skeleton_cluster import load_config
-            from .skeleton_stats import load_stats
-            cfg = load_config()
-            patterns = load_patterns()
-            stats = load_stats().get("patterns", {})
-            try:
-                history_count = len(list(self._history_dir().glob("*.json")))
-            except OSError:
-                history_count = 0
-            self.table.setRowCount(0)
-            for p in patterns:
-                pages = 0
-                for e in p.get("items") or []:
-                    try:
-                        pages = max(pages, int(e.get("page", 1)))
-                    except (TypeError, ValueError):
-                        pass
-                util = p.get("source_utilization")
-                name = str(p.get("name") or "未命名")
-                st = stats.get(name) or {}
-                attempts = int(st.get("attempts", 0) or 0)
-                adopted = int(st.get("adopted", 0) or 0)
-                if attempts:
-                    rate = int(round(adopted * 100.0 / attempts))
-                    hit = "%d/%d %d%%" % (attempts, adopted, rate)
-                else:
-                    hit = "-"
-                delta = ("%d/%d" % (int(st.get("added", 0) or 0),
-                                   int(st.get("removed", 0) or 0))
-                         if st else "-")
-                values = [
-                    name,
-                    ("%.1f%%" % (float(util) * 100)) if util is not None else "-",
-                    str(len(p.get("items") or [])),
-                    str(pages),
-                    str(len(p.get("columns") or [])),
-                    ", ".join("%g" % float(v) for v in (p.get("long_bar_widths") or [])),
-                    hit,
-                    delta,
-                    str(st.get("last_batch") or "-"),
-                ]
-                row = self.table.rowCount()
-                self.table.insertRow(row)
-                for col, value in enumerate(values):
-                    self.table.setItem(row, col, QTableWidgetItem(value))
-            self.lbl_status.setText(
-                "当前：历史布局 %d 个，已加载骨架模式 %d 个。\n"
-                "阈值 %.0f%%，最少 %d 张；保存新布局后自动增量刷新。\n"
-                "多页模式与单卷模式生效；列宽/列位置会按当前批次重新压实。\n"
-                "缓存：%s" % (history_count, len(patterns), cfg["threshold"] * 100,
-                              cfg["min_items"], self._config_path())
-            )
-            self._fill_events()
-        except Exception as exc:
-            self.lbl_status.setText("读取骨架模式失败：%s" % exc)
-
-    def _fill_events(self):
-        try:
-            from .skeleton_stats import load_stats
-            events = load_stats().get("events", [])
-            current = self.combo_batch.currentData()
-            batches = sorted({str(e.get("batch", "")) for e in events
-                              if e.get("batch")})
-            self.combo_batch.blockSignals(True)
-            self.combo_batch.clear()
-            self.combo_batch.addItem("全部批次", None)
-            for batch in batches:
-                self.combo_batch.addItem(batch, batch)
-            idx = self.combo_batch.findData(current)
-            self.combo_batch.setCurrentIndex(max(0, idx))
-            self.combo_batch.blockSignals(False)
-
-            selected = self.combo_batch.currentData()
-            shown = [e for e in events
-                     if selected is None or e.get("batch") == selected]
-            self.event_table.setRowCount(0)
-            for e in reversed(shown):
-                values = [
-                    str(e.get("time", "")),
-                    str(e.get("batch", "")),
-                    str(e.get("name", "")),
-                    str(e.get("action", "")),
-                    "%.1f%%" % (float(e.get("utilization", 0.0)) * 100),
-                    "%d/%d" % (int(e.get("added", 0)), int(e.get("removed", 0))),
-                ]
-                row = self.event_table.rowCount()
-                self.event_table.insertRow(row)
-                for col, value in enumerate(values):
-                    self.event_table.setItem(row, col, QTableWidgetItem(value))
-        except Exception:
-            pass
-
-    def _clear_stats(self):
-        if QMessageBox.question(
-                self, "清空统计",
-                "确定清空所有骨架模式的命中、采用和批次记录吗？",
-                QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
-            return
-        try:
-            from .skeleton_stats import clear_stats
-            clear_stats()
-            self._update_status()
-        except Exception as exc:
-            QMessageBox.warning(self, "清空失败", str(exc))
-
-    def _export_stats(self):
-        try:
-            from datetime import datetime
-            from .skeleton_stats import export_stats
-            default = "skeleton_stats_%s.json" % datetime.now().strftime("%Y%m%d")
-            path, _ = QFileDialog.getSaveFileName(
-                self, "导出骨架统计", default, "JSON (*.json)")
-            if not path:
-                return
-            if export_stats(path):
-                QMessageBox.information(self, "导出完成", "统计已导出到：\n%s" % path)
-            else:
-                QMessageBox.warning(self, "导出失败", "无法写入文件：%s" % path)
-        except Exception as exc:
-            QMessageBox.warning(self, "导出失败", str(exc))
-
-    def _refresh(self, force: bool):
-        threshold, min_items = self._values()
-        self._save_config(threshold, min_items)
-        self.btn_refresh.setEnabled(False)
-        self.btn_full.setEnabled(False)
-        try:
-            from .skeleton_cluster import auto_cluster
-            written = auto_cluster(threshold=threshold, min_items=min_items, force=force)
-            self._update_status()
-            self.lbl_status.setText(
-                self.lbl_status.text() + "\n本次%s：写入 %d 个自动模式。" % (
-                    "全量重建" if force else "增量刷新", len(written)))
-        except Exception as exc:
-            QMessageBox.warning(self, "刷新失败", str(exc))
-        finally:
-            self.btn_refresh.setEnabled(True)
-            self.btn_full.setEnabled(True)
-
-    def _open_dir(self):
-        try:
-            path = self._auto_pattern_dir()
-            path.mkdir(parents=True, exist_ok=True)
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
-        except OSError:
-            pass
-
-
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -1303,6 +1064,7 @@ class MainWindow(QMainWindow):
         self.layout_result: Optional[LayoutResult] = None
         self.export_result: Optional[ExportResult] = None
         self.layout_worker: Optional[LayoutWorker] = None
+        self.reference_worker: Optional[ReferenceImportWorker] = None
         self.export_worker: Optional[ExportWorker] = None
         self._last_dir = str(Path.home())
         self._pending_fillers: List[ImageItem] = []
@@ -1407,11 +1169,14 @@ class MainWindow(QMainWindow):
         self.combo_comp.setToolTip("LZW/ZIP 为无损压缩，不改变图稿颜色；无压缩兼容性最好但文件最大")
         row2.addWidget(self.combo_comp)
         row2.addStretch(1)
-        self.btn_skeleton = QPushButton("骨架模式…")
-        self.btn_skeleton.setMinimumWidth(96)
-        self.btn_skeleton.setToolTip("查看/刷新从高利用率历史自动提取的列骨架模式，并配置聚类阈值")
-        self.btn_skeleton.clicked.connect(self.open_skeleton_patterns)
-        row2.addWidget(self.btn_skeleton)
+        self.btn_reference = QPushButton("导入参考排布…")
+        self.btn_reference.setMinimumWidth(112)
+        self.btn_reference.setToolTip(
+            "选择人工参考排布图（TIFF/PNG/JPG，按页序），自动识别每张图稿位置并生成模板；"
+            "之后同尺寸图稿会自动复用该模板，只在物料更省时采用")
+        self.btn_reference.setEnabled(False)
+        self.btn_reference.clicked.connect(self.import_reference_layout)
+        row2.addWidget(self.btn_reference)
         self.btn_start = QPushButton("开始排版")
         self.btn_start.setObjectName("primary")
         self.btn_start.setMinimumWidth(96)
@@ -1721,6 +1486,7 @@ class MainWindow(QMainWindow):
         self.btn_detail.setEnabled(False)
         self.btn_fill.setEnabled(False)
         self.btn_remove_fill.setEnabled(False)
+        self.btn_reference.setEnabled(True)
         self.lbl_layout_stat.setText("")
         self.edit_path.setText(path_label)
         self.setWindowTitle("图稿自动智能排版 v%s - %s" % (__version__, scan.folder.name))
@@ -1929,8 +1695,71 @@ class MainWindow(QMainWindow):
         self.report_view.verticalScrollBar().setValue(0)
         self.report_view.horizontalScrollBar().setValue(0)
 
-    def open_skeleton_patterns(self):
-        SkeletonPatternDialog(self).exec_()
+
+    # ---------------- 参考排布 → 模板 ----------------
+    def import_reference_layout(self):
+        if self.scan_result is None:
+            QMessageBox.information(self, "提示", "请先选择批次文件夹或图稿文件。")
+            return
+        if self.reference_worker is not None and self.reference_worker.isRunning():
+            return
+        files, _ = QFileDialog.getOpenFileNames(
+            self, "选择人工参考排布图（按页序）", self._last_dir,
+            "参考排布图 (*.tif *.tiff *.png *.jpg *.jpeg);;所有文件 (*.*)")
+        if not files:
+            return
+        self._last_dir = str(Path(files[0]).parent)
+        width = float(self.combo_width.currentText().split()[0]) / 10.0
+        length = self.spin_length.value() / 10.0
+        gap = self.spin_gap.value() / 10.0
+        self._set_busy(True, "正在识别参考排布…")
+        self.progress.setVisible(True)
+        self.progress.setRange(0, 0)
+        self.reference_worker = ReferenceImportWorker(
+            self.scan_result, files, width, length, gap)
+        self.reference_worker.progress.connect(self.lbl_status.setText)
+        self.reference_worker.done.connect(self._on_reference_done)
+        self.reference_worker.failed.connect(self._on_reference_failed)
+        self.reference_worker.start()
+
+    def _finish_reference(self):
+        self._set_busy(False)
+        self.progress.setVisible(False)
+        self.progress.setRange(0, 100)
+
+    def _on_reference_done(self, result):
+        self._finish_reference()
+        from .layout_templates import template_dirs
+
+        folder = getattr(getattr(self.scan_result, "folder", None), "name", "") or "手动选择"
+        safe = re.sub(r'[\\/:*?"<>|\s]+', "_", folder).strip("_") or "手动选择"
+        target_dir = template_dirs()[-1]
+        target = target_dir / ("%s_reference.json" % safe)
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            target.write_text(json.dumps(result.template, ensure_ascii=False, indent=2),
+                              encoding="utf-8")
+        except OSError as exc:
+            QMessageBox.critical(self, "保存失败", "模板已生成，但保存失败：%s" % exc)
+            return
+        low = ""
+        if result.low_scores:
+            low = "\n匹配度较低的图稿：%s" % "、".join(
+                "%s（%.0f%%）" % (name[:24], score * 100)
+                for name, score in result.low_scores[:3])
+        self.lbl_status.setText("参考模板已生成，排版时会自动复用")
+        QMessageBox.information(
+            self, "参考模板已生成",
+            "已识别 %d 张图稿，生成 %d 页模板，参考利用率 %.2f%%（用布 %.0f cm）。%s\n\n"
+            "模板已保存到：\n%s\n\n下次对同尺寸图稿排版时会自动套用，"
+            "且仅在物料更省时采用。"
+            % (result.matched, result.page_count, result.utilization,
+               result.material_cm, low, target))
+
+    def _on_reference_failed(self, message: str):
+        self._finish_reference()
+        self.lbl_status.setText("参考模板生成失败")
+        QMessageBox.critical(self, "参考模板生成失败", message)
 
     # ---------------- 排版 ----------------
     def start_layout(self):
@@ -2498,6 +2327,7 @@ class MainWindow(QMainWindow):
         self.btn_fill.setEnabled(not busy and _can_upload_fillers(self.layout_result))
         self.btn_remove_fill.setEnabled(not busy and self.layout_result is not None and bool(self.layout_result.filler_indices))
         self.btn_start.setEnabled(not busy)
+        self.btn_reference.setEnabled(not busy and self.scan_result is not None)
         self.btn_select_printed.setEnabled(not busy and self.layout_result is not None and bool(self.layout_result.packed_count))
         if busy:
             self.btn_select_printed.setChecked(False)
