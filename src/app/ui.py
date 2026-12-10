@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import multiprocessing as mp
+import hashlib
 import json
 import queue
 import re
@@ -1734,10 +1735,17 @@ class MainWindow(QMainWindow):
         folder = getattr(getattr(self.scan_result, "folder", None), "name", "") or "手动选择"
         safe = re.sub(r'[\\/:*?"<>|\s]+', "_", folder).strip("_") or "手动选择"
         target_dir = template_dirs()[-1]
-        target = target_dir / ("%s_reference.json" % safe)
+        # 文件名带上模板几何内容的短哈希：不同批次文件夹同名时不会互相覆盖。
+        geometry = {k: v for k, v in result.template.items() if k not in ("name", "note")}
+        digest = hashlib.sha1(
+            json.dumps(geometry, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        ).hexdigest()[:10]
+        template_name = "%s_%s_reference" % (safe, digest)
+        template = dict(result.template, name=template_name)
+        target = target_dir / ("%s.json" % template_name)
         try:
             target_dir.mkdir(parents=True, exist_ok=True)
-            target.write_text(json.dumps(result.template, ensure_ascii=False, indent=2),
+            target.write_text(json.dumps(template, ensure_ascii=False, indent=2),
                               encoding="utf-8")
         except OSError as exc:
             QMessageBox.critical(self, "保存失败", "模板已生成，但保存失败：%s" % exc)
