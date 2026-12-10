@@ -80,6 +80,14 @@ def _fmt_util(v: float) -> str:
     return "%.1f%%" % (v * 100)
 
 
+def _parse_width_cm(text: str) -> float:
+    """解析卷宽输入（单位 mm），兼容用户输入「1625.0mm」「1625 mm」等形式。"""
+    m = re.search(r"[-+]?\d*\.?\d+", text or "")
+    if not m:
+        raise ValueError("卷宽输入无效：%r" % text)
+    return float(m.group()) / 10.0
+
+
 def _can_upload_fillers(layout: Optional[LayoutResult]) -> bool:
     """当前排版是否还能补图。
 
@@ -1712,7 +1720,7 @@ class MainWindow(QMainWindow):
         if not files:
             return
         self._last_dir = str(Path(files[0]).parent)
-        width = float(self.combo_width.currentText().split()[0]) / 10.0
+        width = _parse_width_cm(self.combo_width.currentText())
         length = self.spin_length.value() / 10.0
         gap = self.spin_gap.value() / 10.0
         self._set_busy(True, "正在识别参考排布…")
@@ -1807,7 +1815,7 @@ class MainWindow(QMainWindow):
             self._pending_fillers = [i for i in self.layout_result.items
                                      if i.index in filler_ids]
 
-        width = float(self.combo_width.currentText().split()[0]) / 10.0
+        width = _parse_width_cm(self.combo_width.currentText())
         length = self.spin_length.value() / 10.0
         gap = self.spin_gap.value() / 10.0
         budget_text = self.combo_budget.currentText()
