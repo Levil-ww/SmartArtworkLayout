@@ -6,7 +6,8 @@ import random
 import time
 
 from .models import LayoutResult, Placement, RollLayout, cm_to_units, units_to_cm
-from .packer import _ItemRect, _pack_roll, _pack_roll_lanes, _free_regions_cm
+from .packer import (_ItemRect, _free_regions_cm, _pack_dynamic_pages,
+                     _pack_roll, _pack_roll_lanes)
 
 # 多页模式下「切割树优化」整轮候选中使用的独立预算上限（秒）。
 # 每页候选最多 10 秒，整轮合计不超过该值，避免页数多时耗时过度增长。
@@ -756,6 +757,7 @@ def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec
         if progress:
             progress('采用全局排版切页方案：%d 页' % len(global_pages))
         pages = global_pages
+
     if len(pages) > 1 and not pending and budget_sec >= 15 and remaining() > 0.5:
         if progress:
             progress('正在尝试将尾页图稿插入前页并重排邻近图稿…')
@@ -829,6 +831,37 @@ def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec
         # 最终收尾：把尾页图稿塞进前页已有的纯空隙（零冲突），放在所有候选
         # 生成之后，避免提前改页面数而屏蔽全局/跨页候选。
         pages = _stuff_tail_into_holes(pages, width_cm, page_cm, gap_cm)
+
+    # 独立候选放在原有优化之后，不挤占任何既有阶段的时间预算。
+    # 多页直接优化真实物料；单页只试少量确定性构造，避免无效随机搜索开销。
+    dynamic_items = [i for i in scan.items
+                     if not i.excluded and id(i) not in oversized_ids]
+    if dynamic_items:
+        dynamic_rects = [_ItemRect(i, cm_to_units(i.actual_w_cm),
+                                   cm_to_units(i.actual_h_cm)) for i in dynamic_items]
+        dynamic_budget = budget_sec if len(pages) > 1 or pending else 0.0
+        packed_dynamic = _pack_dynamic_pages(
+            dynamic_rects, cm_to_units(width_cm), cm_to_units(page_cm),
+            max(0, cm_to_units(gap_cm)), dynamic_budget)
+        if packed_dynamic:
+            dynamic_pages = []
+            for page_index, packed_page in enumerate(packed_dynamic, 1):
+                placements = [Placement(
+                    item=p.item, x_cm=units_to_cm(p.x), y_cm=units_to_cm(p.y),
+                    w_cm=units_to_cm(p.w), h_cm=units_to_cm(p.h), rotated=p.rotated)
+                    for p in packed_page.placements]
+                dynamic_pages.append(RollLayout(
+                    index=page_index, width_cm=width_cm, max_length_cm=page_cm,
+                    placements=placements,
+                    free_rects_cm=_free_regions_cm(placements, width_cm, page_cm),
+                    used_length_cm=units_to_cm(packed_page.used_height)))
+            if (not pages or _material_cost_cm(dynamic_pages, page_cm) <
+                    _material_cost_cm(pages, page_cm) - 0.001):
+                if progress:
+                    progress('采用动态联合排布：%d 页，物料 %.0f mm' % (
+                        len(dynamic_pages), _material_cost_cm(dynamic_pages, page_cm) * 10))
+                pages = dynamic_pages
+                pending = []
     source_note = ""
     if not single_roll and pages:
         # P1 列骨架模式：只复用 x/页骨架，y 用 CP-SAT 重解。

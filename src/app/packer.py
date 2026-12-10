@@ -1245,6 +1245,115 @@ def _compact(placements: List[_Packed], W: int, L: int, gap: int,
             for p in ps]
 
 
+def _pack_dynamic_once(rects: List[_ItemRect], W: int, L: int, gap: int,
+                       mode: str, rng: Optional[random.Random] = None,
+                       top_k: int = 1) -> _PackResult:
+    """每步联合选择剩余图稿、朝向和空档，而不是先固定图稿顺序。"""
+    _bump_trials()
+    free: List[Rect] = [(0, 0, W, L)]
+    placed: List[_Packed] = []
+    pending = list(rects)
+    used = 0
+    top_k = max(1, top_k)
+    while pending:
+        choices = []
+        for rect_index, ir in enumerate(pending):
+            for w, h, rotated in ((ir.w, ir.h, False), (ir.h, ir.w, True)):
+                if w > W or h > L:
+                    continue
+                zw, zh, xoff, yoff = _zone_for(w, h, W, L, gap)
+                for fx, fy, fw, fh in free:
+                    if zw > fw or zh > fh:
+                        continue
+                    dw, dh = fw - zw, fh - zh
+                    new_used = max(used, int(round(fy + yoff + h)))
+                    area = w * h
+                    if mode == "bssf":
+                        score = (min(dw, dh), max(dw, dh), new_used, -area, fy, fx)
+                    elif mode == "baf":
+                        score = (dw * dh, min(dw, dh), new_used, -area, fy, fx)
+                    elif mode == "height":
+                        score = (new_used, dw * dh, -area, fy, fx)
+                    elif mode == "fill":
+                        score = (new_used > used, -area, dw * dh, new_used, fy, fx)
+                    elif mode == "fill_fit":
+                        score = (new_used > used, min(dw, dh), -area,
+                                 new_used, max(dw, dh), fy, fx)
+                    elif mode == "long":
+                        score = (new_used > used, -max(w, h), -area,
+                                 min(dw, dh), new_used, fy, fx)
+                    else:
+                        raise ValueError("未知动态排布评分：%s" % mode)
+                    score += (1 if rotated else 0, ir.item.index)
+                    candidate = (rect_index, ir, fx, fy, w, h, rotated,
+                                 zw, zh, xoff, yoff)
+                    if len(choices) < top_k:
+                        choices.append((score, candidate))
+                        choices.sort(key=lambda choice: choice[0])
+                    elif score < choices[-1][0]:
+                        choices[-1] = (score, candidate)
+                        choices.sort(key=lambda choice: choice[0])
+        if not choices:
+            break
+        pick = 0
+        if rng is not None and len(choices) > 1:
+            pick = rng.choices(range(len(choices)),
+                               weights=[0.62, 0.25, 0.09, 0.04][:len(choices)])[0]
+        (rect_index, ir, fx, fy, w, h, rotated,
+         zw, zh, xoff, yoff) = choices[pick][1]
+        x, y = int(round(fx + xoff)), int(round(fy + yoff))
+        placed.append(_Packed(ir.item, x, y, w, h, rotated))
+        free = _split_free(free, (fx, fy, zw, zh))
+        used = max(used, y + h)
+        pending.pop(rect_index)
+    placed = _compact(placed, W, L, gap)
+    used = max((p.y + p.h for p in placed), default=0)
+    return _PackResult(placed, [], pending, used)
+
+
+def _pack_dynamic_pages(rects: List[_ItemRect], W: int, L: int, gap: int,
+                        budget_sec: float) -> Optional[List[_PackResult]]:
+    """动态选图的多起点整批候选，按真实分页物料而非各页高度和选优。"""
+    if not rects:
+        return []
+    best = None
+    best_key = None
+
+    def run(mode: str, rng: Optional[random.Random], top_k: int):
+        nonlocal best, best_key
+        pending = list(rects)
+        pages = []
+        while pending and len(pages) < len(rects):
+            page = _pack_dynamic_once(pending, W, L, gap, mode, rng, top_k)
+            if not page.placements:
+                return
+            pages.append(page)
+            pending = page.unplaced
+        if pending or not pages:
+            return
+        if any(not _layout_is_valid(page, W, L, gap) for page in pages):
+            return
+        material = (len(pages) - 1) * L + pages[-1].used_height
+        key = (material, sum(page.used_height for page in pages))
+        if best_key is None or key < best_key:
+            best_key = key
+            best = pages
+
+    for mode in ("bssf", "baf", "height", "fill", "fill_fit", "long"):
+        run(mode, None, 1)
+
+    # 固定试验数而非按截止时间截断，保证同输入、同预算的结果可复现。
+    # 大图批按 n² 缩减试验数，避免联合选点的计算量随批大小失控。
+    size_cap = max(24, min(320, 320 * 66 * 66 // max(1, len(rects) ** 2)))
+    trials = min(int(max(0.0, budget_sec) * 40), size_cap)
+    for trial in range(trials):
+        rng = random.Random(20261209 + trial * 7919)
+        mode = rng.choices(("bssf", "baf", "height", "fill_fit"),
+                           weights=(0.45, 0.25, 0.15, 0.15))[0]
+        run(mode, rng, rng.choice((1, 2, 2, 3, 3, 4)))
+    return best
+
+
 def _lane_splits(rects: List[_ItemRect], W: int, gap: int,
                  limit: int = 60) -> List[Tuple[int, ...]]:
     """生成候选车道宽度组合（1~6 列，宽度取自图稿短边实际尺寸）。
