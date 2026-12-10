@@ -61,7 +61,7 @@ from .exporter import ExportCancelled, export_layout
 from .models import UTIL_TARGET, ExportResult, ImageItem, LayoutResult, ScanResult
 from .packer import add_fillers, build_layout, plan_fillers, remove_fillers
 from .anytime import search_until_stopped
-from .parallel_pack import run_parallel_best
+from .parallel_pack import ORDERS, run_parallel_best
 from .layout_history import fingerprint, choose_and_save
 from .reference_import import generate_template
 from .report import build_report_html
@@ -191,7 +191,7 @@ class LayoutWorker(QThread):
 
 
 class ParallelLayoutWorker(QThread):
-    """自动搜索模式下并行跑两种图序，取较优者（墙钟≈单次排版）。"""
+    """自动搜索模式下并行跑多种图序，取较优者（墙钟≈单次排版）。"""
 
     progress = pyqtSignal(str)
     done = pyqtSignal(object)
@@ -219,7 +219,7 @@ class ParallelLayoutWorker(QThread):
                 order, msg = self._progress_q.get(timeout=0.3)
             except queue.Empty:
                 continue
-            self.progress.emit('双路并行 · %s：%s' % (order, msg))
+            self.progress.emit('并行排版 · %s：%s' % (order, msg))
 
     def run(self):
         pump = threading.Thread(target=self._pump_progress, daemon=True)
@@ -232,7 +232,7 @@ class ParallelLayoutWorker(QThread):
             except OSError:
                 history_key = None
 
-            self.progress.emit('双路并行：文件名序 / 长边降序 同时排版，取较优方案…')
+            self.progress.emit('%d 种图序并行排版，取较优方案…' % len(ORDERS))
             result = run_parallel_best(
                 self._ctx, self.scan, self.width_cm, self.length_cm, self.gap_cm,
                 self.single_roll, self.page_mode, self.cpsat_cutting,
@@ -1182,9 +1182,6 @@ class MainWindow(QMainWindow):
         self.btn_start.setObjectName("primary")
         self.btn_start.setMinimumWidth(96)
         self.btn_start.clicked.connect(self.start_layout)
-        self.btn_stop_layout = QPushButton("停止并采用最优")
-        self.btn_stop_layout.setVisible(False)
-        self.btn_stop_layout.clicked.connect(self.stop_layout)
         self.btn_export = QPushButton("导出 TIFF…")
         self.btn_export.setMinimumWidth(104)
         self.btn_export.setEnabled(False)
@@ -1198,7 +1195,6 @@ class MainWindow(QMainWindow):
         self.btn_new.setMinimumWidth(82)
         self.btn_new.clicked.connect(self.open_new_window)
         row2.addWidget(self.btn_start)
-        row2.addWidget(self.btn_stop_layout)
         row2.addWidget(self.btn_export)
         row2.addWidget(self.btn_open_rest)
         row2.addWidget(self.btn_new)
@@ -1373,6 +1369,12 @@ class MainWindow(QMainWindow):
         self.btn_cancel.setVisible(False)
         self.btn_cancel.clicked.connect(self._cancel_export)
         bottom.addWidget(self.btn_cancel)
+        # 放在底部状态栏：只占一行且不挤压顶部工具条；仅排版进行中显示。
+        self.btn_stop_layout = QPushButton("停止并采用最优")
+        self.btn_stop_layout.setToolTip("结束当前自动搜索，立即采用已找到的最佳方案")
+        self.btn_stop_layout.setVisible(False)
+        self.btn_stop_layout.clicked.connect(self.stop_layout)
+        bottom.addWidget(self.btn_stop_layout)
         bottom.addWidget(self.progress)
         root.addLayout(bottom)
 
@@ -1728,8 +1730,15 @@ class MainWindow(QMainWindow):
         self.progress.setVisible(False)
         self.progress.setRange(0, 100)
 
+    def _reference_stopped(self) -> bool:
+        return (self.reference_worker is not None
+                and self.reference_worker.stop_event.is_set())
+
     def _on_reference_done(self, result):
         self._finish_reference()
+        if self._reference_stopped():
+            self.lbl_status.setText("已取消参考图识别")
+            return
         from .layout_templates import template_dirs
 
         folder = getattr(getattr(self.scan_result, "folder", None), "name", "") or "手动选择"
@@ -1766,6 +1775,9 @@ class MainWindow(QMainWindow):
 
     def _on_reference_failed(self, message: str):
         self._finish_reference()
+        if self._reference_stopped():
+            self.lbl_status.setText("已取消参考图识别")
+            return
         self.lbl_status.setText("参考模板生成失败")
         QMessageBox.critical(self, "参考模板生成失败", message)
 
@@ -1802,15 +1814,14 @@ class MainWindow(QMainWindow):
         continuous = budget_text == "自动搜索"
         budget = 0.0 if budget_text == "关闭" else (3.0 if continuous else float(budget_text.split()[0]))
 
-        # 图序固定为扫描顺序（文件名序）：实测长边/短边降序对整体利用率没有
-        # 优势（三种排序差异 <0.6 个百分点），已移除该选项。
+        # 图序由 ParallelLayoutWorker 决定（parallel_pack.ORDERS 中的多种排序并行比选）。
         self._set_busy(True, "正在排版…")
         self._populate_art_table(None)
         self.progress.setVisible(True)
         self.progress.setRange(0, 0)
         page_mode = self.combo_mode.currentText() == "多页"
         if continuous:
-            # 自动搜索：进程级并行跑文件名序 + 长边降序，墙钟≈单次，取较优者。
+            # 自动搜索：进程级并行跑多种图序，墙钟≈单次，取较优者。
             self.layout_worker = ParallelLayoutWorker(
                 self.scan_result, width, length, gap,
                 single_roll=not page_mode, page_mode=page_mode,
@@ -1820,9 +1831,9 @@ class MainWindow(QMainWindow):
                                               single_roll=not page_mode, continuous=continuous,
                                               page_mode=page_mode,
                                               cpsat_cutting=self.chk_cpsat.isChecked())
-        # 「停止并采用最优」不再展示：自动搜索会自行收敛并在时限后采用最佳方案。
-        self.btn_stop_layout.setVisible(False)
-        self.btn_stop_layout.setEnabled(False)
+        # 排版结束后自行收敛；中途可点「停止并采用最优」提前采用最佳方案。
+        self.btn_stop_layout.setVisible(True)
+        self.btn_stop_layout.setEnabled(True)
         self.layout_worker.progress.connect(self.lbl_status.setText)
         self.layout_worker.done.connect(self._on_layout_worker_done)
         self.layout_worker.failed.connect(self._layout_failed)
@@ -2384,6 +2395,12 @@ class MainWindow(QMainWindow):
                 return
             self.export_worker.cancel_event.set()
             self.export_worker.wait(8000)
+        if self.reference_worker is not None and self.reference_worker.isRunning():
+            # 识别线程只有收到停止信号才会尽快退出，直接销毁会触发 QThread 崩溃。
+            self.reference_worker.stop_event.set()
+            self.lbl_status.setText('正在停止参考图识别，请稍后关闭窗口。')
+            event.ignore()
+            return
         if self.layout_worker is not None and self.layout_worker.isRunning():
             self.layout_worker.stop_event.set()
             self.lbl_status.setText('正在完成当前轮并停止排版，请稍后关闭窗口。')
