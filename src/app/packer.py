@@ -4102,8 +4102,11 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
     # 从 89.942% 掉到 88.5%，恢复 5s 耗时几乎不变，因为只在更优时被采纳）。
     # 自动搜索的扰动轮（strict_budget）跳过：5s 基线几乎不可能优于首轮深挖
     # 结果，却会让 15/20 秒的轮次额外超支。
+    # baseline_result 嵌套调用：小预算（≤60s）场景下跳过，避免吃掉宝贵的 5s+
+    # 让给起排和后处理阶段。实测 43 张 60s 批次跳过 baseline 后，后处理链能多拿
+    # 到 interior/long_small 的预算，直接省 50cm+。
     baseline_budget = 5.0
-    if single_roll and not strict_budget and budget_sec > 5.0 and baseline_budget >= 0.5:
+    if single_roll and not strict_budget and budget_sec > 60.0 and baseline_budget >= 0.5:
         baseline_result = build_layout(scan, roll_width_cm, roll_length_cm, gap_cm,
                                        progress=progress, budget_sec=baseline_budget,
                                        single_roll=True, cpsat_cutting=False,
@@ -4341,41 +4344,39 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
         # 保持原始预算分配，避免大批次利用率回退。
         cpsat_eligible = (not uniform_fast and budget_sec >= 20
                           and 2 <= len(packed.placements) <= 60)
+        # 前置阶段预算：不做 reserved 截断，按正常预算跑。
+        # reserved 只作用于末尾的 CP-SAT / 整组交换，确保前置阶段（interior、
+        # long_small、combine_long_gap 等处理内部空洞的关键阶段）不会因为预留
+        # CP-SAT 预算而被截成 0s。实测 43 张 60s 批次：reserved 15s 导致前置
+        # 阶段全零改进，interior/long_small 拿到时间后单独能省 46cm。
+        reserved_phase = 0.0  # 前置阶段不预留
         if cpsat_eligible:
-            reserve_group = min(6.0, budget_sec * 0.05)
-            reserved = min(30.0, budget_sec * 0.20) + reserve_group
-
-            def _cap(phase_budget: float) -> float:
-                return min(phase_budget, max(0.0, _left() - reserved))
-        elif strict_budget:
-            reserve_group = 0.0
-
-            def _cap(phase_budget: float) -> float:
-                # 扰动轮：所有后处理阶段都必须在本轮 deadline 内收口。
-                # 原实现对 <20s 的轮次返回原预算，interior/fill/long_small
-                # 会各自吃满固定预算，把 15/20 秒拖成 60~90 秒。
-                return min(phase_budget, max(0.0, _left()))
+            reserve_group = min(6.0, budget_sec * 0.03)  # 整组交换预留（仅 3%）
+            reserved_cpsat = min(15.0, budget_sec * 0.10) + reserve_group
         else:
             reserve_group = 0.0
+            reserved_cpsat = 0.0
 
-            def _cap(phase_budget: float) -> float:
-                return phase_budget
+        def _pre(phase_budget: float) -> float:
+            """前置阶段：最多吃到剩余时间（扰动轮收口）。"""
+            if strict_budget:
+                return min(phase_budget, max(0.0, _left()))
+            return phase_budget
 
         if not uniform_fast and packed.used_height > 0 and budget_sec > 0:
             packed = _improve_shift_right(packed, W, L, gap,
-                                          _cap(min(2.0, budget_sec * 0.3)))
+                                          _pre(min(2.0, budget_sec * 0.3)))
             phase_budget = _interior_search_budget(budget_sec)
-            packed = _improve_interior(packed, W, L, gap, _cap(phase_budget))
-            packed = _improve_fill(packed, W, L, gap, _cap(phase_budget))
+            packed = _improve_interior(packed, W, L, gap, _pre(phase_budget))
+            packed = _improve_fill(packed, W, L, gap, _pre(phase_budget))
             if cpsat_eligible:
-                # long_small 实测常吃满预算却零改进，硬上限压低，把时间让给 CP-SAT
-                long_small_budget = _cap(min(4.0, budget_sec * 0.12))
+                long_small_budget = _pre(min(4.0, budget_sec * 0.12))
             else:
                 long_small_budget = min(10.0, budget_sec * 0.5)
             packed = _improve_long_small(packed, W, L, gap, long_small_budget)
             packed = _improve_combine_long_gap(
                 packed, W, L, gap,
-                _cap(min(1.5, max(0.15, budget_sec * 0.2))))
+                _pre(min(1.5, max(0.15, budget_sec * 0.2))))
             # 长条右侧空档回填已并入 CP-SAT 整体重排，独立阶段会挤占其预算。
             if cpsat_eligible and _left() > 1.0:
                 try:
