@@ -907,11 +907,11 @@ class PreviewCanvas(QWidget):
             roll_h = (roll.max_length_cm if self.layout_result.page_mode else roll.used_length_cm) * self.scale
             p.setFont(QFont("Microsoft YaHei UI", 10, QFont.Bold))
             p.setPen(QColor("#1f2a37"))
-            header = "第 %d 卷　%d 张　利用率 %s　用布 %.0f mm（卷长上限 %.0f mm）" % (
+            header = "第 %d 卷　%d 张　利用率 %s　用布 %.1f mm（卷长上限 %.0f mm）" % (
                 roll.index, len(roll.placements), _fmt_util(roll.utilization_used),
                 roll.used_length_cm * 10.0, roll.max_length_cm * 10.0)
             if self.layout_result.page_mode:
-                header = "第 %d 页　%d 张　利用率 %s　用布 %.0f mm / 页面 %.0f mm" % (
+                header = "第 %d 页　%d 张　利用率 %s　用布 %.1f mm / 页面 %.0f mm" % (
                     roll.index, len(roll.placements), _fmt_util(roll.utilization_used),
                     roll.used_length_cm * 10.0, roll.max_length_cm * 10.0)
             p.drawText(QRectF(x0, y, max(roll_w + gutter, 600), self.HEADER_H - 6),
@@ -1923,12 +1923,12 @@ class MainWindow(QMainWindow):
                 len(layout.rolls), total_util, layout.elapsed_sec, layout.search_trials))
         elif layout.single_roll:
             self.lbl_layout_stat.setText(
-                "单页模式　本页 %d 张　用布 %.0f mm　利用率 %.1f%%　%.1f 秒"
+                "单页模式　本页 %d 张　用布 %.1f mm　利用率 %.1f%%　%.1f 秒"
                 % (layout.packed_count, layout.total_used_length_cm * 10.0,
                    total_util, layout.elapsed_sec))
         else:
             self.lbl_layout_stat.setText(
-                "共 %d 卷　实际用布 %.0f mm　利用率 %.1f%%　%.1f 秒　试排 %d 种"
+                "共 %d 卷　实际用布 %.1f mm　利用率 %.1f%%　%.1f 秒　试排 %d 种"
                 % (len(layout.rolls), layout.total_used_length_cm * 10.0,
                    total_util, layout.elapsed_sec, layout.search_trials))
         if layout.page_mode:

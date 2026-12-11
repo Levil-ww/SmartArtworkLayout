@@ -185,7 +185,7 @@ def unplaced_reason(it, layout: "LayoutResult") -> str:
 
 
 def _fmt_len(cm: float) -> str:
-    return "%.0f mm" % (cm * 10.0)
+    return "%.1f mm" % (cm * 10.0)
 
 
 def _uniq(items: List[str]) -> List[str]:
