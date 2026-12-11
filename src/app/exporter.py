@@ -52,7 +52,12 @@ class _ImageCache:
         if rotated:
             im = im.transpose(Image.Transpose.ROTATE_90)
 
-        if im.mode == "RGB":
+        if "A" in im.getbands() or "transparency" in im.info:
+            rgba = im.convert("RGBA")
+            background = Image.new("RGB", rgba.size, "white")
+            background.paste(rgba, mask=rgba.getchannel("A"))
+            im = background
+        elif im.mode == "RGB":
             pass
         elif im.mode == "CMYK" and im.info.get("icc_profile"):
             try:
@@ -238,9 +243,17 @@ def _estimate_bytes_per_row(roll: RollLayout, used_rows: int, width_px: int,
 def _write_tiff(path: Path, roll: RollLayout, s0: int, s1: int, width_px: int,
                 cache: _ImageCache, comp: Optional[str], desc: str,
                 on_rows: Callable[[int], None],
-                cancel: Optional[Callable[[], bool]]) -> None:
+                cancel: Optional[Callable[[], bool]]) -> Path:
     """流式写入一个 TIFF 文件；失败时删除半成品。"""
-    fh = open(path, "wb")
+    original = path
+    number = 0
+    while True:
+        try:
+            fh = open(path, "xb")
+            break
+        except FileExistsError:
+            number += 1
+            path = original.with_name(f"{original.stem}-{number}{original.suffix}")
     ok = False
     try:
         tif = tifffile.TiffWriter(fh, bigtiff=False)
@@ -265,6 +278,7 @@ def _write_tiff(path: Path, roll: RollLayout, s0: int, s1: int, width_px: int,
                 os.remove(path)
             except OSError:
                 pass
+    return path
 
 
 def _file_path(out_base: Path, layout: LayoutResult, roll: RollLayout,
@@ -349,7 +363,7 @@ def export_layout(layout: LayoutResult, out_base: Path,
 
         for si, (s0, s1, cut_through) in enumerate(segs, start=1):
             path = _file_path(out_base, layout, roll, len(plans), si, len(segs))
-            _write_tiff(path, roll, s0, s1, width_px, cache, comp,
+            path = _write_tiff(path, roll, s0, s1, width_px, cache, comp,
                         "AutoLayoutTool roll %d segment %d/%d 150dpi"
                         % (roll.index, si, len(segs)),
                         on_rows, cancel)

@@ -2184,28 +2184,14 @@ class MainWindow(QMainWindow):
         default_dir = self._default_output_dir()
         default_path = default_dir / ("%s_排版.tif" % self.scan_result.folder.name)
         path, _ = QFileDialog.getSaveFileName(
-            self, "导出 150dpi TIFF", str(default_path), "TIFF 图像 (*.tif *.tiff)")
+            self, "导出 150dpi TIFF", str(default_path), "TIFF 图像 (*.tif *.tiff)",
+            options=QFileDialog.DontConfirmOverwrite)
         if not path:
             return
         out_base = Path(path)
         if out_base.suffix.lower() not in (".tif", ".tiff"):
             out_base = out_base.with_suffix(".tif")
         stem = out_base.with_suffix("")
-        existing = list(stem.parent.glob(stem.name + "_卷*段.tif"))
-        existing += list(stem.parent.glob(stem.name + "_第*页-第*段.tif"))
-        if out_base.exists() or existing:
-            ret = QMessageBox.question(
-                self, "确认覆盖",
-                "目标位置已存在同名导出文件（可能包含分段文件），继续将覆盖它们。\n是否继续？",
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-            if ret != QMessageBox.Yes:
-                return
-            for p in existing:
-                try:
-                    p.unlink()
-                except OSError:
-                    pass
-
         comp_index = self.combo_comp.currentIndex()
         compression = ("lzw", "none", "zip")[comp_index]
         self._set_busy(True, "正在导出 TIFF…")
