@@ -603,10 +603,11 @@ def build_report_html(layout: LayoutResult, scan: Optional[ScanResult] = None,
     item_warnings = []
     for it in layout.items:
         for w in it.warnings:
-            if w.startswith("尺寸校验：命名") and not it.mismatch:
+            if w.startswith("文件 DPI 为") or (w.startswith("尺寸校验：命名") and not it.mismatch):
                 continue
             item_warnings.append("#%d %s：%s" % (it.index, it.filename, w))
-    all_warnings = _uniq((scan.warnings if scan else []) + layout.warnings + item_warnings)
+    layout_warnings = [w for w in layout.warnings if not w.startswith("已并行比较")]
+    all_warnings = _uniq((scan.warnings if scan else []) + layout_warnings + item_warnings)
     if all_warnings:
         h.append("<h3 style='margin:16px 0 6px 0;color:#8a5a00;font-size:11pt;'>告警</h3>"
                  "<ul style='margin:4px 0 10px 20px;color:#8a5a00;'>")

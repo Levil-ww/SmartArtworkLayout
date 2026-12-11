@@ -101,3 +101,17 @@ def test_disabled_search_has_one_candidate():
     assert result.search_trials == 1
 
 test_disabled_search_has_one_candidate()
+
+
+def test_report_hides_dpi_and_parallel_messages_but_keeps_other_warnings():
+    item = ImageItem(1, Path('x'), 'x', 1, 1, 151, 151, 'RGB', 50, 50)
+    item.warnings = ['文件 DPI 为 151×151，不是 150；实际尺寸按文件 DPI 换算，请确认原图', '图稿其他告警']
+    scan = ScanResult(Path('.'), [item], None, '')
+    result = build_fixed_pages(scan, 100, 2000, 0.3, budget_sec=0, cpsat_cutting=False)
+    result.warnings.append('已并行比较 3 种图序，采用较优方案')
+    result.warnings.append('其他排版告警')
+    html = build_report_html(result, scan)
+    assert '文件 DPI 为' not in html
+    assert '已并行比较' not in html
+    assert '图稿其他告警' in html
+    assert '其他排版告警' in html
