@@ -2,6 +2,7 @@
 """批次文件夹扫描：读取像素尺寸、DPI、颜色模式并做命名校验。"""
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 from typing import List, Optional
 
@@ -11,6 +12,14 @@ from .models import DPI, ImageItem, ScanResult
 from .naming import natural_key, parse_expected_count, parse_size_from_name, validate_item
 
 SUPPORTED_EXTS = {".jpg", ".jpeg", ".png"}
+
+
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def _swap_for_orientation(size, orientation) -> tuple:
@@ -37,12 +46,15 @@ def _read_dpi(im: Image.Image):
 def _load_item(path: Path, index: int, warnings: List[str]) -> Optional[ImageItem]:
     """读取单个图稿文件并生成 ImageItem；读取失败返回 None。"""
     try:
+        content_sha256 = file_sha256(path)
         with Image.open(path) as im:
             orientation = im.getexif().get(274)
             w, h = _swap_for_orientation(im.size, orientation)
             dx, dy, dpi_ok = _read_dpi(im)
             dx, dy = _swap_for_orientation((dx, dy), orientation)
             mode = im.mode
+        if file_sha256(path) != content_sha256:
+            raise ValueError("Image changed during scan")
     except Exception as exc:  # noqa: BLE001
         warnings.append("无法读取图片，已跳过：%s（%s）" % (path.name, exc))
         return None
@@ -60,6 +72,7 @@ def _load_item(path: Path, index: int, warnings: List[str]) -> Optional[ImageIte
         dpi_x=dx,
         dpi_y=dy,
         mode=mode,
+        content_sha256=content_sha256,
         actual_w_cm=round(actual_w, 2),
         actual_h_cm=round(actual_h, 2),
         named_w_cm=named_w,

@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import List, Optional
 
 from PIL import Image, ImageOps
-from PyQt5.QtCore import QRectF, QSize, Qt, QThread, QUrl, pyqtSignal
+from PyQt5.QtCore import QRectF, QSize, Qt, QThread, QUrl, QSettings, pyqtSignal
 from PyQt5.QtGui import (
     QColor,
     QDesktopServices,
@@ -57,7 +57,7 @@ from PyQt5.QtWidgets import (
 )
 
 from . import __version__
-from .exporter import ExportCancelled, export_layout
+from .exporter import ExportCancelled, export_layout, image_to_srgb
 from .models import UTIL_TARGET, ExportResult, ImageItem, LayoutResult, ScanResult
 from .packer import add_fillers, build_layout, plan_fillers, remove_fillers
 from .anytime import search_until_stopped
@@ -65,7 +65,7 @@ from .parallel_pack import ORDERS, run_parallel_best
 from .layout_history import fingerprint, choose_and_save
 from .reference_import import generate_template
 from .report import build_report_html
-from .naming import natural_key
+from .naming import natural_key, export_batch_name
 from .scanner import SUPPORTED_EXTS, apply_exclusion, scan_files, scan_folder
 
 _WINDOWS: List["MainWindow"] = []
@@ -631,7 +631,7 @@ class ThumbnailLoader(QThread):
             im = ImageOps.exif_transpose(im)
             if rotated:
                 im = im.transpose(Image.Transpose.ROTATE_90)
-            im = im.convert("RGB")
+            im = image_to_srgb(im)
             im.thumbnail((size, size), Image.Resampling.LANCZOS)
             data = im.tobytes("raw", "RGB")
             qimg = QImage(data, im.width, im.height, im.width * 3,
@@ -1131,6 +1131,11 @@ class MainWindow(QMainWindow):
         self.combo_width.addItems(["1440 mm", "1620 mm"])
         self.combo_width.setEditable(True)
         self.combo_width.setFixedWidth(100)
+        saved_width = QSettings("AutoLayoutTool", "图稿自动智能排版").value("roll_width", "1440 mm", type=str)
+        if re.fullmatch(r"\s*\d+(?:\.\d+)?\s*(?:mm)?\s*", saved_width, re.IGNORECASE) and _parse_width_cm(saved_width) > 0:
+            self.combo_width.setCurrentText(saved_width)
+        self.combo_width.activated.connect(self._save_roll_width)
+        self.combo_width.lineEdit().editingFinished.connect(self._save_roll_width)
         row2.addWidget(self.combo_width)
         row2.addWidget(QLabel("卷长"))
         self.spin_length = QDoubleSpinBox()
@@ -2182,7 +2187,8 @@ class MainWindow(QMainWindow):
             return
 
         default_dir = self._default_output_dir()
-        default_path = default_dir / ("%s_排版.tif" % self.scan_result.folder.name)
+        batch_name = export_batch_name(self.scan_result.folder.name)
+        default_path = default_dir / ("%s-1.tif" % batch_name)
         path, _ = QFileDialog.getSaveFileName(
             self, "导出 150dpi TIFF", str(default_path), "TIFF 图像 (*.tif *.tiff)",
             options=QFileDialog.DontConfirmOverwrite)
@@ -2192,6 +2198,8 @@ class MainWindow(QMainWindow):
         if out_base.suffix.lower() not in (".tif", ".tiff"):
             out_base = out_base.with_suffix(".tif")
         stem = out_base.with_suffix("")
+        if stem.name == batch_name + "-1":
+            stem = stem.with_name(batch_name)
         comp_index = self.combo_comp.currentIndex()
         compression = ("lzw", "none", "zip")[comp_index]
         self._set_busy(True, "正在导出 TIFF…")
@@ -2374,7 +2382,15 @@ class MainWindow(QMainWindow):
             return
         DetailDialog(self.layout_result, self).exec_()
 
+    def _save_roll_width(self):
+        text = self.combo_width.currentText().strip()
+        if re.fullmatch(r"\d+(?:\.\d+)?\s*(?:mm)?", text, re.IGNORECASE) and _parse_width_cm(text) > 0:
+            settings = QSettings("AutoLayoutTool", "图稿自动智能排版")
+            settings.setValue("roll_width", text)
+            settings.sync()
+
     def open_new_window(self):
+        self._save_roll_width()
         win = MainWindow()
         win.move(self.x() + 40, self.y() + 40)
         win.show()

@@ -8,6 +8,12 @@ from typing import Optional, Tuple
 from .models import ImageItem
 
 BLEED_TOTAL_CM = 1.0          # 命名 + 1cm ≈ 实际（每边 0.5cm 出血）
+
+
+def export_batch_name(folder_name: str) -> str:
+    name = folder_name.strip()
+    match = re.match(r"^(\d{8})(?=\D|$)", name)
+    return match.group(1) if match else name
 SIZE_TOLERANCE_CM = 1.0       # 超过 1cm 视为异常
 
 _CIRCLE_RE = re.compile(r"直径\s*([0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)

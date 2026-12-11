@@ -23,6 +23,8 @@ from .models import (
     SegmentInfo,
 )
 
+from .scanner import file_sha256
+
 PX_PER_CM = DPI / 2.54
 TILE = 512
 MAX_FILE_BYTES = 3_900_000_000        # 4GB 以下保守值
@@ -34,9 +36,29 @@ class ExportCancelled(Exception):
     pass
 
 
+def image_to_srgb(im: Image.Image) -> Image.Image:
+    profile = im.info.get("icc_profile")
+    rgba = im.convert("RGBA") if ("A" in im.getbands() or "transparency" in im.info) else None
+    color = rgba.convert("RGB") if rgba is not None else im
+    if profile:
+        try:
+            color = ImageCms.profileToProfile(color, ImageCms.ImageCmsProfile(io.BytesIO(profile)),
+                                              ImageCms.createProfile("sRGB"), outputMode="RGB")
+        except Exception as exc:
+            raise ValueError("图稿的 ICC 色彩配置无效或不兼容，请检查原图") from exc
+    else:
+        color = color.convert("RGB")
+    if rgba is not None:
+        background = Image.new("RGB", rgba.size, "white")
+        background.paste(color, mask=rgba.getchannel("A"))
+        return background
+    return color
+
+
 class _ImageCache:
-    def __init__(self, budget: int = CACHE_BUDGET_BYTES):
+    def __init__(self, budget: int = CACHE_BUDGET_BYTES, expected=None):
         self.budget = budget
+        self.expected = expected or {}
         self.items: "OrderedDict[Tuple[str, bool], Image.Image]" = OrderedDict()
         self.bytes = 0
 
@@ -47,27 +69,17 @@ class _ImageCache:
             self.items.move_to_end(key)
             return im
 
+        expected = self.expected.get(str(path))
+        if expected and file_sha256(path) != expected:
+            raise ValueError("图稿已变化，请重新选择并排版：%s" % path)
         im = Image.open(path)
         im = ImageOps.exif_transpose(im)
         if rotated:
             im = im.transpose(Image.Transpose.ROTATE_90)
 
-        if "A" in im.getbands() or "transparency" in im.info:
-            rgba = im.convert("RGBA")
-            background = Image.new("RGB", rgba.size, "white")
-            background.paste(rgba, mask=rgba.getchannel("A"))
-            im = background
-        elif im.mode == "RGB":
-            pass
-        elif im.mode == "CMYK" and im.info.get("icc_profile"):
-            try:
-                src = ImageCms.ImageCmsProfile(io.BytesIO(im.info["icc_profile"]))
-                dst = ImageCms.createProfile("sRGB")
-                im = ImageCms.profileToProfile(im, src, dst, outputMode="RGB")
-            except Exception:  # noqa: BLE001
-                im = im.convert("RGB")
-        else:
-            im = im.convert("RGB")
+        im = image_to_srgb(im)
+        if expected and file_sha256(path) != expected:
+            raise ValueError("读取图稿时文件发生变化：%s" % path)
 
         size = im.width * im.height * 4
         self.items[key] = im
@@ -243,17 +255,17 @@ def _estimate_bytes_per_row(roll: RollLayout, used_rows: int, width_px: int,
 def _write_tiff(path: Path, roll: RollLayout, s0: int, s1: int, width_px: int,
                 cache: _ImageCache, comp: Optional[str], desc: str,
                 on_rows: Callable[[int], None],
-                cancel: Optional[Callable[[], bool]]) -> Path:
+                cancel: Optional[Callable[[], bool]], start_number: int) -> tuple:
     """流式写入一个 TIFF 文件；失败时删除半成品。"""
     original = path
-    number = 0
+    number = start_number
     while True:
+        path = original.with_name(f"{original.name}-{number}.tif")
         try:
             fh = open(path, "xb")
             break
         except FileExistsError:
             number += 1
-            path = original.with_name(f"{original.stem}-{number}{original.suffix}")
     ok = False
     try:
         tif = tifffile.TiffWriter(fh, bigtiff=False)
@@ -268,6 +280,7 @@ def _write_tiff(path: Path, roll: RollLayout, s0: int, s1: int, width_px: int,
             resolutionunit="INCH",
             software="AutoLayoutTool 1.0",
             description=desc,
+            iccprofile=ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes(),
         )
         tif.close()
         ok = True
@@ -278,20 +291,7 @@ def _write_tiff(path: Path, roll: RollLayout, s0: int, s1: int, width_px: int,
                 os.remove(path)
             except OSError:
                 pass
-    return path
-
-
-def _file_path(out_base: Path, layout: LayoutResult, roll: RollLayout,
-               plan_count: int, seg_index: int, seg_count: int) -> Path:
-    if layout.page_mode:
-        if seg_count == 1:
-            return out_base.with_name("%s_第%d页.tif" % (out_base.name, roll.index))
-        return out_base.with_name(
-            "%s_第%d页-第%d段.tif" % (out_base.name, roll.index, seg_index))
-    if plan_count == 1 and seg_count == 1:
-        return out_base.with_name(out_base.name + ".tif")
-    return out_base.with_name(
-        "%s_卷%d-第%d段.tif" % (out_base.name, roll.index, seg_index))
+    return path, number
 
 
 def export_layout(layout: LayoutResult, out_base: Path,
@@ -323,7 +323,8 @@ def export_layout(layout: LayoutResult, out_base: Path,
         # 一张全白白纸，也被图稿张数核对当成错误。
         if not roll.placements:
             continue
-        used_rows = (int(round(roll.max_length_cm * PX_PER_CM))
+        used_rows = (max(int(round(roll.max_length_cm * PX_PER_CM)),
+                         max((_placement_px(p, width_px)[3] for p in roll.placements), default=0))
                      if layout.page_mode else _roll_used_rows(roll))
         plans.append((roll, used_rows))
         total_rows += used_rows
@@ -331,12 +332,19 @@ def export_layout(layout: LayoutResult, out_base: Path,
     if not plans:
         raise ValueError("没有可导出的图稿。")
 
-    cache = _ImageCache()
+    for roll, _ in plans:
+        for p in roll.placements:
+            if p.item.content_sha256 and file_sha256(p.item.path) != p.item.content_sha256:
+                raise ValueError("图稿已变化，请重新选择并排版：%s" % p.item.path)
+
+    cache = _ImageCache(expected={str(p.item.path): p.item.content_sha256
+                                  for roll, _ in plans for p in roll.placements})
     files: List[ExportedFile] = []
     segments: List[SegmentInfo] = []
     warnings: List[str] = []
     done_rows = 0
 
+    next_number = 1
     for roll, used_rows in plans:
         unit = "第 %d 页" % roll.index if layout.page_mode else "第 %d 卷" % roll.index
 
@@ -362,11 +370,11 @@ def export_layout(layout: LayoutResult, out_base: Path,
                                   avoid_cut=layout.page_mode)
 
         for si, (s0, s1, cut_through) in enumerate(segs, start=1):
-            path = _file_path(out_base, layout, roll, len(plans), si, len(segs))
-            path = _write_tiff(path, roll, s0, s1, width_px, cache, comp,
+            path, number = _write_tiff(out_base, roll, s0, s1, width_px, cache, comp,
                         "AutoLayoutTool roll %d segment %d/%d 150dpi"
                         % (roll.index, si, len(segs)),
-                        on_rows, cancel)
+                        on_rows, cancel, next_number)
+            next_number = number + 1
 
             size_bytes = path.stat().st_size
             files.append(ExportedFile(

@@ -43,6 +43,7 @@ class ImageItem:
     mismatch_detail: str = ""
     excluded: bool = False
     exclude_reason: str = ""
+    content_sha256: str = ""
 
     @property
     def area_cm2(self) -> float:
