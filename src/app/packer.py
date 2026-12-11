@@ -1413,6 +1413,8 @@ def _pack_dynamic_once(rects: List[_ItemRect], W: int, L: int, gap: int,
                     elif mode == "long":
                         score = (new_used > used, -max(w, h), -area,
                                  min(dw, dh), new_used, fy, fx)
+                    elif mode == "long_fill":
+                        score = (-max(w, h), new_used, min(dw, dh), -area, fy, fx)
                     else:
                         raise ValueError("未知动态排布评分：%s" % mode)
                     score += (1 if rotated else 0, ir.item.index)
@@ -1455,7 +1457,8 @@ def _pack_dynamic_pages(rects: List[_ItemRect], W: int, L: int, gap: int,
         pending = list(rects)
         pages = []
         while pending and len(pages) < len(rects):
-            page = _pack_dynamic_once(pending, W, L, gap, mode, rng, top_k)
+            page_top_k = rng.choice((2, 3, 4)) if mode == "long_fill" and rng is not None else top_k
+            page = _pack_dynamic_once(pending, W, L, gap, mode, rng, page_top_k)
             if not page.placements:
                 return
             pages.append(page)
@@ -1470,7 +1473,7 @@ def _pack_dynamic_pages(rects: List[_ItemRect], W: int, L: int, gap: int,
             best_key = key
             best = pages
 
-    for mode in ("bssf", "baf", "height", "fill", "fill_fit", "long"):
+    for mode in ("bssf", "baf", "height", "fill", "fill_fit", "long", "long_fill"):
         run(mode, None, 1)
 
     # 固定试验数而非按截止时间截断，保证同输入、同预算的结果可复现。
@@ -1482,6 +1485,11 @@ def _pack_dynamic_pages(rects: List[_ItemRect], W: int, L: int, gap: int,
         mode = rng.choices(("bssf", "baf", "height", "fill_fit"),
                            weights=(0.45, 0.25, 0.15, 0.15))[0]
         run(mode, rng, rng.choice((1, 2, 2, 3, 3, 4)))
+    # 在全批范围内扰动选图、位置和朝向，保留真实分页物料更省的合法方案。
+    long_fill_trials = min(int(max(0.0, budget_sec) * 4), size_cap, 60)
+    for trial in range(long_fill_trials):
+        rng = random.Random(921211 + trial * 7919)
+        run("long_fill", rng, 2)
     return best
 
 
@@ -4821,6 +4829,71 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
             baseline_result.elapsed_sec = time.time() - t0
             return baseline_result
     return result
+
+
+def polish_single_roll(result: LayoutResult, gap_cm: float, budget_sec: float,
+                       progress: Optional[Callable[[str], None]] = None) -> LayoutResult:
+    """自动搜索收尾抛光：对单页/单卷的最终布局再跑一次整卷 CP-SAT。
+
+    build_layout 内部的整卷 CP-SAT 在起排与前置局部改良之后执行，起点还不是
+    最终方案；这里改用「空档压实 / LNS / 整组交换都跑完」的最终布局作为提示，
+    在剩余预算内（实测 60 秒即可收敛）再求一次最短用布。只接受图稿集合不变、
+    合法且严格更短的结果，异常或没有变短时原样返回，因此不会让结果退化。
+    多页结果（rolls 多于 1 页）直接跳过：非末页按页长落盘，缩短没有物料收益。
+    """
+    if budget_sec <= 0 or not result.rolls or len(result.rolls) != 1:
+        return result
+    roll = result.rolls[0]
+    count = len(roll.placements)
+    if not (2 <= count <= 60) or roll.used_length_cm <= 0 or roll.width_cm <= 0:
+        return result
+    W = cm_to_units(roll.width_cm)
+    L = cm_to_units(result.roll_length_cm or roll.max_length_cm)
+    gap = max(0, cm_to_units(gap_cm))
+    packed = _PackResult(
+        [_Packed(p.item, cm_to_units(p.x_cm), cm_to_units(p.y_cm),
+                 cm_to_units(p.w_cm), cm_to_units(p.h_cm), p.rotated)
+         for p in roll.placements], [], [], cm_to_units(roll.used_length_cm))
+    try:
+        out = _improve_cpsat(packed, W, L, gap, budget_sec)
+    except Exception:
+        return result
+    if (not out.placements or out.used_height >= packed.used_height
+            or len(out.placements) != count or not _layout_is_valid(out, W, L, gap)):
+        return result
+    placements = [
+        Placement(item=p.item, x_cm=round(units_to_cm(p.x), 2),
+                  y_cm=round(units_to_cm(p.y), 2),
+                  w_cm=round(units_to_cm(p.w), 2),
+                  h_cm=round(units_to_cm(p.h), 2), rotated=p.rotated)
+        for p in out.placements
+    ]
+    used_cm = round(max((p.bottom_cm for p in placements), default=0.0), 2)
+    if used_cm >= roll.used_length_cm:
+        return result
+    new_roll = RollLayout(
+        index=roll.index,
+        width_cm=roll.width_cm,
+        max_length_cm=roll.max_length_cm,
+        placements=placements,
+        free_rects_cm=_free_regions_cm(placements, roll.width_cm, roll.max_length_cm),
+        used_length_cm=used_cm,
+    )
+    suggestions: List[Suggestion] = []
+    if new_roll.interior_free_ratio >= 0.03:
+        try:
+            suggestions = _make_suggestions(new_roll, gap_cm)
+        except Exception:
+            suggestions = []
+    suggestions.sort(key=lambda s: -s.area_cm2)
+    warnings = list(result.warnings)
+    warnings.append("收尾 CP-SAT 抛光：用布 %.2fcm → %.2fcm，利用率 %.2f%% → %.2f%%"
+                    % (roll.used_length_cm, used_cm,
+                       roll.utilization_used * 100, new_roll.utilization_used * 100))
+    if progress:
+        progress(warnings[-1])
+    return replace(result, rolls=[new_roll], suggestions=suggestions[:8],
+                   warnings=warnings)
 
 
 def add_fillers(layout: LayoutResult, items: List[ImageItem],

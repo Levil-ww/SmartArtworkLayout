@@ -409,6 +409,35 @@ def _stuff_tail_into_holes(pages, width_cm, page_cm, gap_cm):
     return result
 
 
+def _polish_tail_page(tail, width_cm, page_cm, gap_cm, budget_sec):
+    """Reposition and rotate a tail page; retain it only when shorter and valid."""
+    from dataclasses import replace
+    from .packer import (_Packed, _PackResult, _improve_cpsat_neighborhood,
+                         _layout_is_valid)
+    if budget_sec <= 0 or len(tail.placements) < 4:
+        return tail
+    W, L, gap = map(cm_to_units, (width_cm, page_cm, gap_cm))
+    packed = [_Packed(p.item, cm_to_units(p.x_cm), cm_to_units(p.y_cm),
+                      cm_to_units(p.w_cm), cm_to_units(p.h_cm), p.rotated)
+              for p in tail.placements]
+    base = _PackResult(packed, [], [], cm_to_units(tail.used_length_cm))
+    improved = _improve_cpsat_neighborhood(base, W, L, gap, budget_sec)
+    if (improved.used_height >= base.used_height or
+            sorted(id(p.item) for p in improved.placements) != sorted(id(p.item) for p in packed) or
+            not _layout_is_valid(improved, W, L, gap)):
+        return tail
+    for p in improved.placements:
+        w, h = cm_to_units(p.item.actual_w_cm), cm_to_units(p.item.actual_h_cm)
+        if (p.w, p.h) != ((h, w) if p.rotated else (w, h)):
+            return tail
+    placements = [Placement(p.item, units_to_cm(p.x), units_to_cm(p.y),
+                            units_to_cm(p.w), units_to_cm(p.h), p.rotated)
+                  for p in improved.placements]
+    return replace(tail, placements=placements,
+                   free_rects_cm=_free_regions_cm(placements, width_cm, page_cm),
+                   used_length_cm=units_to_cm(improved.used_height))
+
+
 def _insert_tail_neighborhood(pages, width_cm, page_cm, gap_cm, budget_sec):
     """Insert a tail piece by repacking only the pieces it would overlap."""
     from .packer import _pack_roll_fast
@@ -953,6 +982,15 @@ def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec
                         pages[-1] = replace(tail_layout.rolls[0], index=tail.index)
                 except Exception:
                     pass  # 末页重排异常不影响已有多页结果
+                polish_budget = min(15.0, tail_budget)
+                if strict_budget:
+                    polish_budget = min(polish_budget, remaining())
+                if polish_budget >= 0.5:
+                    try:
+                        pages[-1] = _polish_tail_page(pages[-1], width_cm, page_cm,
+                                                      gap_cm, polish_budget)
+                    except Exception:
+                        pass  # 保留此前已验证的结果
     if pages:
         pages[-1] = replace(pages[-1], max_length_cm=pages[-1].used_length_cm)
     unplaced = [i for i in scan.items if not i.excluded and (id(i) in oversized_ids or i in pending)]

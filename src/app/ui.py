@@ -59,7 +59,7 @@ from PyQt5.QtWidgets import (
 from . import __version__
 from .exporter import ExportCancelled, export_layout, image_to_srgb
 from .models import UTIL_TARGET, ExportResult, ImageItem, LayoutResult, ScanResult
-from .packer import add_fillers, build_layout, plan_fillers, remove_fillers
+from .packer import add_fillers, build_layout, plan_fillers, polish_single_roll, remove_fillers
 from .anytime import search_until_stopped
 from .parallel_pack import ORDERS, run_parallel_best
 from .layout_history import fingerprint, choose_and_save
@@ -100,6 +100,39 @@ def _can_upload_fillers(layout: Optional[LayoutResult]) -> bool:
 
 
 from .pages import build_fixed_pages
+
+# 自动搜索收尾抛光的预算（秒）。实测整卷 CP-SAT 从最终布局出发约 60 秒收敛，
+# 再延长没有收益；只在自动搜索且结果为单页时启用。
+_POLISH_BUDGET_SEC = 60.0
+
+
+def _polish_final(scan: ScanResult, result: LayoutResult, gap_cm: float, stop_event,
+                  emit, history_key: Optional[str]) -> LayoutResult:
+    """自动搜索收尾：对最终采用的布局（含历史最优）再做一次整卷 CP-SAT。
+
+    多轮搜索收敛后往往还剩大段时间，而 build_layout 内部那次 CP-SAT 的起点
+    早于空档压实 / LNS / 整组交换，提示不够好。这里用最终布局作为提示再解一次，
+    只接受图稿集合不变、合法且严格更短的结果；异常或没有变短时原样返回，
+    因此不会让任何批次结果变差。多页结果跳过（非末页按页长落盘没有物料收益）。
+    """
+    if result is None or not result.rolls or len(result.rolls) != 1:
+        return result
+    if stop_event.is_set():
+        return result
+    try:
+        emit('收尾抛光：用 %.0f 秒做整卷 CP-SAT（只接受更短的方案）…'
+             % _POLISH_BUDGET_SEC)
+        polished = polish_single_roll(result, gap_cm, _POLISH_BUDGET_SEC, emit)
+        if polished.total_used_length_cm >= result.total_used_length_cm:
+            return result
+        if history_key is not None:
+            try:
+                polished = choose_and_save(scan, polished, history_key)
+            except OSError:
+                pass
+        return polished
+    except Exception:  # noqa: BLE001
+        return result
 
 
 class LayoutWorker(QThread):
@@ -192,6 +225,9 @@ class LayoutWorker(QThread):
                         result = choose_and_save(self.scan, result, history_key)
                 except OSError:
                     pass
+            if self.continuous:
+                result = _polish_final(self.scan, result, self.gap_cm,
+                                       self.stop_event, self.progress.emit, history_key)
         except Exception:  # noqa: BLE001
             self.failed.emit(traceback.format_exc())
         else:
@@ -255,6 +291,8 @@ class ParallelLayoutWorker(QThread):
                         result = choose_and_save(self.scan, result, history_key)
                 except OSError:
                     pass
+            result = _polish_final(self.scan, result, self.gap_cm,
+                                   self.stop_event, self.progress.emit, history_key)
         except Exception:  # noqa: BLE001
             self.failed.emit(traceback.format_exc())
         else:
