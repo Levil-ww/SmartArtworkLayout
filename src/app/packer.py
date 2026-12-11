@@ -672,6 +672,137 @@ def _pack_spine_fill(rects: List[_ItemRect], W: int, L: int,
                        unplaced, used)
 
 
+def _build_spine_bands(spines: List[_ItemRect], W: int, gap: int,
+                       variant: str,
+                       rng: Optional[random.Random] = None
+                       ) -> List[List[_ItemRect]]:
+    """把必须竖放的长条分组为若干横向带，每条带的宽度尽量凑满卷宽。"""
+    remaining = sorted(spines, key=lambda r: (-max(r.w, r.h), -min(r.w, r.h)))
+    bands: List[List[_ItemRect]] = []
+    while remaining:
+        base = remaining.pop(0)          # 剩余长条中最高的作为带基准
+        band_h = max(base.w, base.h)
+        used_w = min(base.w, base.h)
+        band = [base]
+        while True:
+            pick = None
+            pick_score = None
+            for i, r in enumerate(remaining):
+                rw, rh = min(r.w, r.h), max(r.w, r.h)
+                if used_w + gap + rw > W:
+                    continue
+                step = band_h - rh          # 矮条下方台阶高度
+                new_w = used_w + gap + rw
+                if variant == "width":
+                    score = (-new_w, step, -rh)          # 宽度凑得最满
+                elif variant == "height":
+                    score = (step, -new_w, -rh)          # 高度最接近
+                else:
+                    score = ((W - new_w) * band_h + step * rw, step)
+                if rng is not None:
+                    score = (score[0] + rng.uniform(0.0, W * 0.02),) + score[1:]
+                if pick_score is None or score < pick_score:
+                    pick_score = score
+                    pick = i
+            if pick is None:
+                break
+            r = remaining.pop(pick)
+            band.append(r)
+            used_w += gap + min(r.w, r.h)
+        bands.append(band)
+    return bands
+
+
+def _assemble_spine_bands(bands: List[List[_ItemRect]],
+                          rest_all: List[_ItemRect],
+                          W: int, L: int,
+                          gap: int) -> Optional[_PackResult]:
+    """按带摆放长条，带内台阶/右侧条带用其余图回填，带下方排剩余图。"""
+    placed: List[_Packed] = []
+    unused = list(rest_all)
+    y = 0
+    for band in bands:
+        band_h = max(max(r.w, r.h) for r in band)
+        if y + band_h > L:
+            return None
+        local: List[_Packed] = []
+        x = 0
+        for r in band:
+            sw, sh = min(r.w, r.h), max(r.w, r.h)
+            local.append(_Packed(r.item, x, 0, sw, sh, r.w > r.h))
+            x += sw + gap
+        # 带内回填：以带高为卷长口径算空闲区，台阶与右侧条带都能落子
+        filled = list(local)
+        free = _free_from_placed(filled, W, band_h, gap)
+        for ir in sorted(unused, key=lambda r: -(r.w * r.h)):
+            _ok, filled, free = _insert_into(filled, free, ir, W, band_h, gap, "bssf")
+        for p in filled:
+            placed.append(_Packed(p.item, p.x, p.y + y, p.w, p.h, p.rotated))
+        used_ids = {id(p.item) for p in filled}
+        unused = [r for r in unused if id(r.item) not in used_ids]
+        y += band_h + gap
+
+    # 带下方排剩余图：换多种顺序与落点评分，取排入最多、用布最短者
+    best = None
+    best_key = None
+    for keyf in (lambda r: -(r.w * r.h), lambda r: -max(r.w, r.h),
+                 lambda r: -min(r.w, r.h)):
+        for mode in ("bl", "bssf", "baf"):
+            trial = list(placed)
+            free = [(0, y, W, L - y)]
+            left: List[_ItemRect] = []
+            for ir in sorted(unused, key=keyf):
+                ok, trial, free = _insert_into(trial, free, ir, W, L, gap, mode)
+                if not ok:
+                    left.append(ir)
+            used = max((p.y + p.h for p in trial), default=0)
+            key = (-len(trial), used)
+            if best_key is None or key < best_key:
+                best_key = key
+                best = (trial, left)
+    if best is None:
+        return None
+    trial, left = best
+    trial = _compact(trial, W, L, gap)
+    used = max((p.y + p.h for p in trial), default=0)
+    return _PackResult(trial, _free_from_placed(trial, W, L, gap), left, used)
+
+
+def _pack_spine_bands(rects: List[_ItemRect], W: int, L: int,
+                      gap: int) -> Optional[_PackResult]:
+    """长条「高度相近 + 宽度凑满」分组带排布。
+
+    必须竖放的长条按高度降序、用宽度互补的长条凑成接近满卷宽的横向带，
+    避免顶部只放得下一两根长条、右侧留下竖向贯穿大空洞的低效结构；
+    带内矮条下方台阶与右侧剩余条带用其余图回填，带下方再排剩余图。
+    """
+    spines = [r for r in rects
+              if max(r.w, r.h) > W and min(r.w, r.h) <= W]
+    if len(spines) < 2:
+        return None
+    spine_ids = {id(r) for r in spines}
+    rest_all = [r for r in rects if id(r) not in spine_ids]
+    if not rest_all:
+        return None
+
+    best = None
+    best_key = None
+    rng = random.Random(20261211)
+    trials = [("width", None), ("height", None), ("score", None),
+              ("width", rng), ("height", rng), ("score", rng),
+              ("width", rng), ("score", rng)]
+    for variant, rand in trials:
+        bands = _build_spine_bands(spines, W, gap, variant, rand)
+        res = _assemble_spine_bands(bands, rest_all, W, L, gap)
+        if res is None or not res.placements:
+            continue
+        key = (-len(res.placements), -res.packed_area, res.used_height)
+        if best_key is None or key < best_key:
+            best_key = key
+            best = res
+    return best
+
+
 def _expand_spine_block(children, block_w: int, block_h: int,
                         x: int, y: int, rotated: bool) -> List[_Packed]:
     """Expand a block, applying the same 90-degree rotation as the exporter."""
@@ -2707,6 +2838,11 @@ def _pack_single_roll(rects: List[_ItemRect], W: int, L: int, gap: int,
         sh_direct = _pack_spine_hybrid(rects, W, L, gap)
         if sh_direct is not None and sh_direct.placements:
             consider(sh_direct)
+    # 长条「高度相近 + 宽度凑满」分组带：消除顶部竖条右侧的贯穿空洞
+    if not _out_of_time():
+        sb_direct = _pack_spine_bands(rects, W, L, gap)
+        if sb_direct is not None and sb_direct.placements:
+            consider(sb_direct)
     # 长条竖放 + 小图全局环绕候选（默认关闭）
     if not _out_of_time():
         for wrap in _spine_wrap_candidates(rects, W, L, gap, lane_deadline):
