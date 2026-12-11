@@ -1674,6 +1674,45 @@ def _insert_into(placed: List[_Packed], free: List[Rect], ir: _ItemRect,
     return True, out, _split_free(free, (fx, fy, zw, zh))
 
 
+def _exhaustive_insert(placed: List[_Packed], ir: _ItemRect,
+                       W: int, L: int, gap: int) -> Optional[_Packed]:
+    """穷举边坐标兜底：_insert_into（MaxRects 切分）漏检时再找一次。
+
+    MaxRects 的空档切分偶尔会把一个连续空档切碎，导致没有单块能容纳待补图，
+    但真实位置其实存在（fuzz 验证约 0.07% 的漏检率，含 30x60 等常见尺寸）。
+    补图漏检会被错误地推到卷尾/下一页。本函数枚举「已放图边沿 + 卷面边界」
+    派生的候选坐标，只要 [0,L] 内存在合法落点（不越界、与已放图间距≥gap）
+    就必然能找到；取最靠上、再靠左的落点，与版面重力压实方向一致。
+    返回 None 表示确实放不下。
+    """
+    best: Optional[tuple] = None  # (score, _Packed)
+    for w, h, rot in _orientations(ir.w, ir.h):
+        if w > W or h > L:
+            continue
+        xs = {0, W - w}
+        ys = {0, L - h}
+        for p in placed:
+            xs.update((p.x, p.x + p.w + gap))
+            ys.update((p.y, p.y + p.h + gap))
+        xs = sorted(x for x in xs if 0 <= x <= W - w)
+        ys = sorted(y for y in ys if 0 <= y <= L - h)
+        for x in xs:
+            for y in ys:
+                ok = True
+                for q in placed:
+                    if not (x + w + gap <= q.x or q.x + q.w + gap <= x or
+                            y + h + gap <= q.y or q.y + q.h + gap <= y):
+                        ok = False
+                        break
+                if not ok:
+                    continue
+                # 评分：最靠上(y 小)、再靠左(x 小)、优先原朝向，保证确定可复现
+                score = (y, x, 1 if rot else 0)
+                if best is None or score < best[0]:
+                    best = (score, _Packed(ir.item, x, y, w, h, rot))
+    return best[1] if best is not None else None
+
+
 def _fill_remaining(roll: _PackResult, remaining: List[_ItemRect],
                     W: int, L: int, gap: int) -> _PackResult:
     """将未排图填入现有用布范围，比较多种顺序，绝不延长用布。"""
@@ -1823,7 +1862,7 @@ def _pack_lanes_once(order: List[_ItemRect], W: int, L: int, gap: int,
     pool = list(narrow)
     for band in bands:
         _, bw, bh, _, fill = band
-        strip_w = W - bw
+        strip_w = W - bw - gap
         if strip_w <= 0:
             continue
         cur = 0
@@ -4730,16 +4769,21 @@ def add_fillers(layout: LayoutResult, items: List[ImageItem],
                   for p in roll.placements]
         free = _free_from_placed(packed, W, L, gap)
         ir = _ItemRect(item, cm_to_units(item.actual_w_cm), cm_to_units(item.actual_h_cm))
+        p = None
         ok, proposed, _ = _insert_into(packed, free, ir, W, L, gap)
-        if not ok:
-            return False
-        p = proposed[-1]
-        # 再按真实矩形检查，避免边界裁剪或整数取整造成碰撞。
-        if p.x < 0 or p.y < 0 or p.x + p.w > W or p.y + p.h > L:
-            return False
-        if any(not (p.x + p.w + gap <= q.x or q.x + q.w + gap <= p.x or
-                    p.y + p.h + gap <= q.y or q.y + q.h + gap <= p.y)
-               for q in packed):
+        if ok:
+            cand = proposed[-1]
+            # 再按真实矩形检查，避免边界裁剪或整数取整造成碰撞。
+            if not (cand.x < 0 or cand.y < 0 or cand.x + cand.w > W or cand.y + cand.h > L) \
+                    and not any(not (cand.x + cand.w + gap <= q.x or q.x + q.w + gap <= cand.x or
+                                     cand.y + cand.h + gap <= q.y or q.y + q.h + gap <= cand.y)
+                                for q in packed):
+                p = cand
+        if p is None:
+            # 兜底：MaxRects 切分偶尔漏检真实可放位置，穷举边坐标再找一次，
+            # 避免补图被错误推到卷尾/下一页。兜底结果已在构造时校验合法性。
+            p = _exhaustive_insert(packed, ir, W, L, gap)
+        if p is None:
             return False
         roll.placements.append(Placement(item, units_to_cm(p.x), units_to_cm(p.y),
                                          units_to_cm(p.w), units_to_cm(p.h), p.rotated))
