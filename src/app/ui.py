@@ -915,7 +915,8 @@ class PreviewCanvas(QWidget):
                 roll.used_length_cm * 10.0, roll.max_length_cm * 10.0)
             if self.layout_result.page_mode:
                 header = "第 %d 页　%d 张　利用率 %s　用布 %.1f mm / 页面 %.0f mm" % (
-                    roll.index, len(roll.placements), _fmt_util(roll.utilization_used),
+                    roll.index, len(roll.placements),
+                    _fmt_util(self.layout_result.roll_utilization(roll)),
                     roll.used_length_cm * 10.0, roll.max_length_cm * 10.0)
             p.drawText(QRectF(x0, y, max(roll_w + gutter, 600), self.HEADER_H - 6),
                        Qt.AlignLeft | Qt.AlignVCenter, header)
@@ -1907,7 +1908,7 @@ class MainWindow(QMainWindow):
         unit = "页" if layout.page_mode else "卷"
         if layout.page_mode and len(layout.rolls) > 1:
             # 多页模式：分别显示每页利用率
-            utils_txt = "、".join("第%d页 %.1f%%" % (r.index, r.utilization_used * 100)
+            utils_txt = "、".join("第%d页 %.1f%%" % (r.index, layout.roll_utilization(r) * 100)
                                   for r in layout.rolls[:4])
             if len(layout.rolls) > 4:
                 utils_txt += "…"
@@ -1927,12 +1928,12 @@ class MainWindow(QMainWindow):
         elif layout.single_roll:
             self.lbl_layout_stat.setText(
                 "单页模式　本页 %d 张　用布 %.1f mm　利用率 %.1f%%　%.1f 秒"
-                % (layout.packed_count, layout.total_used_length_cm * 10.0,
+                % (layout.packed_count, layout.material_length_cm * 10.0,
                    total_util, layout.elapsed_sec))
         else:
             self.lbl_layout_stat.setText(
                 "共 %d 卷　实际用布 %.1f mm　利用率 %.1f%%　%.1f 秒　试排 %d 种"
-                % (len(layout.rolls), layout.total_used_length_cm * 10.0,
+                % (len(layout.rolls), layout.material_length_cm * 10.0,
                    total_util, layout.elapsed_sec, layout.search_trials))
         if layout.page_mode:
             self.lbl_status.setText("排版完成：共 %d 页，%d 张已排入，%d 张未排入（可直接导出 TIFF，每页一个文件）"

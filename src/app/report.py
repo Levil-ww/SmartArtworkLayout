@@ -223,19 +223,19 @@ def build_report_text(layout: LayoutResult, scan: Optional[ScanResult] = None,
     if layout.page_mode and len(layout.rolls) > 1:
         add("  利用率：")
         for r in layout.rolls:
-            add("    第 %d 页：%s" % (r.index, _fmt_util(r.utilization_used)))
+            add("    第 %d 页：%s" % (r.index, _fmt_util(layout.roll_utilization(r))))
     else:
         add("  利用率：  %s" % _fmt_util(layout.overall_utilization))
     if layout.original_utilization is not None:
         add("  原图排版利用率：%s；补图 %d 张（已排 %d，未排 %d）" %
             (_fmt_util(layout.original_utilization), layout.filler_count, layout.filler_packed_count,
              layout.filler_count - layout.filler_packed_count))
-    add("  实际用布合计：%s" % _fmt_len(layout.total_used_length_cm))
+    add("  实际用布合计：%s" % _fmt_len(layout.material_length_cm))
     if layout.geom_bound_length_cm > 0:
         add("  纯面积极限（忽略图宽与间距，实际不可达）：%s"
             % _fmt_len(layout.area_bound_length_cm))
         add("  当前用布比纯面积极限多：%s（差距主要来自图宽档位与图间间距）"
-            % _fmt_len(max(0.0, layout.total_used_length_cm - layout.area_bound_length_cm)))
+            % _fmt_len(max(0.0, layout.material_length_cm - layout.area_bound_length_cm)))
     if layout.rolls:
         ratio = (layout.interior_free_area_cm2 /
                  max(1.0, layout.roll_width_cm * layout.total_used_length_cm))
@@ -301,7 +301,7 @@ def build_report_text(layout: LayoutResult, scan: Optional[ScanResult] = None,
             add("  第 %d 页：%d 张，用布 %s，卷尾剩余 %s，利用率 %s"
                 % (r.index, len(r.placements), _fmt_len(r.used_length_cm),
                    _fmt_len(remain_cm),
-                   _fmt_util(r.utilization_used)))
+                   _fmt_util(layout.roll_utilization(r))))
             continue
         add("  第 %d 卷：%d 张，用布 %s / %.0f mm，卷内空档 %.1f%%，卷尾剩余 %s，"
             "利用率 %s，占卷长上限比 %s，纯面积极限 %s"
@@ -432,7 +432,7 @@ def build_report_html(layout: LayoutResult, scan: Optional[ScanResult] = None,
         ("张数", "%d 张 · 已排 %d · %s"
          % (len(layout.items), layout.packed_count, unplaced_html)),
         ("卷数", "<b>%d 卷</b>" % len(layout.rolls)),
-        ("实际用布", "%s" % _fmt_len(layout.total_used_length_cm)),
+        ("实际用布", "%s" % _fmt_len(layout.material_length_cm)),
     ]
     if layout.page_mode:
         summary_rows[1] = ("页数", "%d 页" % len(layout.rolls))
@@ -440,7 +440,7 @@ def build_report_html(layout: LayoutResult, scan: Optional[ScanResult] = None,
     util_value_parts = []
     if layout.page_mode and len(layout.rolls) > 1:
         util_value_parts.extend(
-            "第 %d 页 <b>%s</b>" % (r.index, _fmt_util(r.utilization_used))
+            "第 %d 页 <b>%s</b>" % (r.index, _fmt_util(layout.roll_utilization(r)))
             for r in layout.rolls)
     else:
         util_value_parts.append("<b>%s</b>" % _fmt_util(layout.overall_utilization))
@@ -557,7 +557,7 @@ def build_report_html(layout: LayoutResult, scan: Optional[ScanResult] = None,
                          % (cell("center", striped), r.index, cell("center", striped), len(r.placements),
                             cell("center", striped), _fmt_len(r.used_length_cm),
                             cell("center", striped), r.interior_free_ratio * 100,
-                            cell("center", striped), _fmt_util(r.utilization_used)))
+                            cell("center", striped), _fmt_util(layout.roll_utilization(r))))
                 continue
             color = "#b26a00" if r.interior_free_ratio >= 0.05 else "#1e7d32"
             h.append("<tr><td %s>%d</td><td %s>%d</td><td %s>%s</td>"
@@ -570,7 +570,10 @@ def build_report_html(layout: LayoutResult, scan: Optional[ScanResult] = None,
                         _fmt_util(r.utilization_used)))
         h.append("</table>")
         h.append("<div style='color:#7a8595;font-size:8.5pt;margin:6px 0 0 0;'>"
-                 "利用率 = 图稿面积 ÷（卷宽 × 实际用布），卷尾不计入；空档 = 图间可补空间。</div>")
+                 "利用率 = 图稿面积 ÷（卷宽 × 真实耗料）；"
+                 + ("多页模式中间页按整页长计、末页按实际用布计。"
+                    if layout.page_mode else "卷尾未用部分不计入。")
+                 + "空档 = 图间可补空间。</div>")
 
     if layout.unplaced:
         single = getattr(layout, "single_roll", False)
