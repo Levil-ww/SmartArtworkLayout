@@ -4480,18 +4480,15 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
         # 保持原始预算分配，避免大批次利用率回退。
         cpsat_eligible = (not uniform_fast and budget_sec >= 20
                           and 2 <= len(packed.placements) <= 60)
-        # 前置阶段预算：不做 reserved 截断，按正常预算跑。
-        # reserved 只作用于末尾的 CP-SAT / 整组交换，确保前置阶段（interior、
-        # long_small、combine_long_gap 等处理内部空洞的关键阶段）不会因为预留
-        # CP-SAT 预算而被截成 0s。实测 43 张 60s 批次：reserved 15s 导致前置
-        # 阶段全零改进，interior/long_small 拿到时间后单独能省 46cm。
-        reserved_phase = 0.0  # 前置阶段不预留
+        # 前置阶段预算：不做 reserved 截断，按正常预算跑（_pre 仅在扰动轮收口）。
+        # reserved 只通过 reserve_group 作用于末尾的 CP-SAT / 整组交换，确保前置
+        # 阶段（interior、long_small、combine_long_gap 等处理内部空洞的关键阶段）
+        # 不会因为预留 CP-SAT 预算而被截成 0s。实测 43 张 60s 批次：旧 reserved
+        # 15s 导致前置阶段全零改进，interior/long_small 拿到时间后单独能省 46cm。
         if cpsat_eligible:
             reserve_group = min(6.0, budget_sec * 0.03)  # 整组交换预留（仅 3%）
-            reserved_cpsat = min(15.0, budget_sec * 0.10) + reserve_group
         else:
             reserve_group = 0.0
-            reserved_cpsat = 0.0
 
         def _pre(phase_budget: float) -> float:
             """前置阶段：最多吃到剩余时间（扰动轮收口）。"""
