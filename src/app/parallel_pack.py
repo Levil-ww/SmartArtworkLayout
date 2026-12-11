@@ -13,7 +13,9 @@ anytime.py 相同的 quality key 比较结果，只回传更优的那个。
 from __future__ import annotations
 
 import threading
+import time
 import traceback
+from multiprocessing.connection import wait
 from dataclasses import replace
 
 from .anytime import search_until_stopped
@@ -90,6 +92,7 @@ def _worker(conn, order, scan, width, length, gap, single_roll, page_mode,
             False if page_mode else single_roll, mp_stop,
             build=build_fn,
             on_progress=lambda s: progress_queue.put((order, s)),
+            on_best=lambda result: conn.send(('best', order, result)),
             on_error=errors.append, budgets=budgets)
         if errors:
             result.warnings.append('后续搜索失败，已保留之前的最佳方案：' + errors[0])
@@ -101,13 +104,14 @@ def _worker(conn, order, scan, width, length, gap, single_roll, page_mode,
 
 
 def run_parallel_best(ctx, scan, width, length, gap, single_roll, page_mode,
-                      cpsat_cutting, stop_event, progress_queue):
+                      cpsat_cutting, stop_event, progress_queue, max_search_sec=600):
     """spawn 三个进程并行跑三种图序，返回较优的 LayoutResult。
 
     ctx 必须是 multiprocessing.get_context('spawn')，由调用方创建以便
     与进度队列 / 停止事件同源。stop_event 是主线程的 threading.Event，
     用守护线程同步到跨进程的 mp_stop。
     """
+    deadline = time.monotonic() + max_search_sec
     mp_stop = ctx.Event()
     parents, procs = [], []
     for order in ORDERS:
@@ -130,31 +134,47 @@ def run_parallel_best(ctx, scan, width, length, gap, single_roll, page_mode,
     syncer = threading.Thread(target=sync_stop, daemon=True)
     syncer.start()
 
-    results, errors = [], []
+    results, errors = {}, []
+    active = dict(zip(parents, procs))
+    timed_out = False
     try:
-        for parent, proc in zip(parents, procs):
-            try:
-                status = parent.recv()
-            except EOFError:
-                errors.append('%s 子进程异常退出' % proc.pid)
-                continue
-            if status[0] == 'ok':
-                results.append(status[2])
-            else:
-                errors.append(status[1] + ': ' + status[2])
-            parent.close()
-        for p in procs:
-            p.join()
+        while active:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+            for parent in wait(list(active), timeout=min(0.2, remaining)):
+                proc = active[parent]
+                try:
+                    status = parent.recv()
+                except (EOFError, OSError):
+                    errors.append('%s 子进程异常退出' % proc.pid)
+                    del active[parent]
+                    parent.close()
+                    continue
+                if status[0] in ('best', 'ok'):
+                    results[status[1]] = status[2]
+                else:
+                    errors.append(status[1] + ': ' + status[2])
+                if status[0] != 'best':
+                    del active[parent]
+                    parent.close()
     finally:
         mp_stop.set()
         for p in procs:
             if p.is_alive():
                 p.terminate()
+        for p in procs:
+            p.join(timeout=0.2)
+        for parent in active:
+            parent.close()
         syncer.join(0.5)
 
     if not results:
-        raise RuntimeError('所有图序均失败：' + ' | '.join(errors)[:500])
-    best = min(results, key=lambda r: quality_key(r, False if page_mode else single_roll))
+        raise RuntimeError(('搜索达到时间上限且未获得可用结果' if timed_out else '所有图序均失败') + '：' + ' | '.join(errors)[:500])
+    best = min(results.values(), key=lambda r: quality_key(r, False if page_mode else single_roll))
+    if timed_out:
+        best.warnings.append('达到搜索时间上限，采用已完成的最佳方案')
     best.warnings.append('已并行比较 %d 种图序（%s），采用较优方案'
-                         % (len(ORDERS), ' / '.join(ORDERS)))
+                         % (len(results), ' / '.join(results)))
     return best

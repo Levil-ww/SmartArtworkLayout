@@ -10,27 +10,12 @@ from .packer import build_layout
 
 def search_until_stopped(scan, width, length, gap, single_roll, stop_event,
                          build=build_layout, on_best=None, on_progress=None,
-                         on_error=None, stagnant_rounds=4, max_search_sec=300,
+                         on_error=None, stagnant_rounds=2, max_search_sec=600,
                          clock=time.monotonic,
-                         budgets=(130.0, 15.0), max_rounds=2):
-    """自动多轮试排：首轮用大预算把原始顺序排深，再用 1 轮小预算扰动，
-    取最佳完整方案。
+                         budgets=(130.0, 15.0), max_rounds=0):
+    """深搜后扰动图序，达到目标或停滞时自适应停止并保留最佳方案。
 
-    首轮 130s：让卷内多起点重启 / LNS / CP-SAT 有足够时间发现并压缩出好结构。多起点重启是确定性的（每个 seed 跑完整），但
-    一轮内能跑完多少个重启取决于 CPU 速度，首轮越深、越可能跑完发现好结构所
-    需的重启数——实测首轮预算低于 ~125s 时，32 张这类批次会稳定卡在更松的
-    布局（~907cm / 94.3%），≥130s 才常能压到 ~895cm（95.6%）。剩余给
-    1 轮短扰动（打乱图序），跨轮保留最优；短扰动只接受更短用布，不会退化。
-    对 >60 张（CP-SAT 被跳过）的批次，单轮深挖也比拆成多轮浅搜更不劣（实测
-    多轮浅搜会让大批次利用率回退），故统一用深首轮。
-
-    首轮行为完全不变；从第 2 轮起给 build 传 strict_budget=True，让各阶段
-    严格收口在本轮 deadline 内。原先 15/20 秒的扰动轮会因独立预算池实际跑到
-    85~110 秒（实测 66 张 300s 上限反而耗时 352.7s 且结果与 150s 上限一致），
-    这些超支不产生更优结果，故只保留 1 轮并按预算硬收口。
-
-    max_rounds 限制总轮数（默认 2：深首轮 + 1 轮扰动）；每轮取剩余时间的
-    0.9 封顶，留 10% 余量防止 build 阶段越过 deadline。
+    预算在轮次之间检查；单次 build 不可中断，因此不是严格墙钟上限。
     """
     started = clock()
     best = None
@@ -103,8 +88,10 @@ def search_until_stopped(scan, width, length, gap, single_roll, stop_event,
             if on_progress:
                 on_progress('自动结束：达到搜索时间上限，采用已找到的最佳方案')
             break
-        if stagnant >= stagnant_rounds and best.overall_utilization >= UTIL_TARGET:
+        limit = stagnant_rounds if best.overall_utilization >= UTIL_TARGET else stagnant_rounds * 2
+        if stagnant_rounds and stagnant >= limit and not best.unplaced:
             if on_progress:
-                on_progress('自动结束：连续 %d 轮未改进且已达到 95%%，采用最佳方案' % stagnant)
+                on_progress('自动结束：连续 %d 轮未改进，利用率 %.1f%%，采用最佳方案'
+                            % (stagnant, best.overall_utilization * 100))
             break
     return replace(best, elapsed_sec=clock() - started)
