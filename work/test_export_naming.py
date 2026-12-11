@@ -43,3 +43,18 @@ def test_cancel_keeps_existing_output(tmp_path):
         export_layout(layout_for(tmp_path), tmp_path / 'result', compression='none', cancel=lambda: True)
     assert original.read_bytes() == b'old'
     assert not (tmp_path / 'result-2.tif').exists()
+
+
+def test_missing_source_file_reports_readable_error(tmp_path):
+    """源文件在排版后被移动/删除或网络共享断开时，应给出可读原因而不是抛 FileNotFoundError。"""
+    from app.scanner import file_sha256
+    layout = layout_for(tmp_path)
+    item = layout.items[0]
+    item.content_sha256 = file_sha256(item.path)
+    item.path.unlink()
+    with pytest.raises(ValueError) as excinfo:
+        export_layout(layout, tmp_path / 'result', compression='none')
+    message = str(excinfo.value)
+    assert '无法读取' in message
+    assert item.filename in message
+    assert not (tmp_path / 'result-1.tif').exists()

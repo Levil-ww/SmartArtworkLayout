@@ -332,10 +332,25 @@ def export_layout(layout: LayoutResult, out_base: Path,
     if not plans:
         raise ValueError("没有可导出的图稿。")
 
+    missing: List[str] = []
     for roll, _ in plans:
         for p in roll.placements:
-            if p.item.content_sha256 and file_sha256(p.item.path) != p.item.content_sha256:
+            if not p.item.content_sha256:
+                continue
+            try:
+                actual = file_sha256(p.item.path)
+            except OSError:
+                if str(p.item.path) not in missing:
+                    missing.append(str(p.item.path))
+                continue
+            if actual != p.item.content_sha256:
                 raise ValueError("图稿已变化，请重新选择并排版：%s" % p.item.path)
+
+    if missing:
+        raise ValueError(
+            "以下 %d 张图稿的源文件无法读取（可能已被移动、删除，或网络共享/外接盘断开），"
+            "导出已停止：\n%s\n\n请恢复文件后重试，或重新扫描批次再排版导出。"
+            % (len(missing), "\n".join(missing)))
 
     cache = _ImageCache(expected={str(p.item.path): p.item.content_sha256
                                   for roll, _ in plans for p in roll.placements})

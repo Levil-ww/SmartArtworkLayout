@@ -317,6 +317,9 @@ class ExportWorker(QThread):
             )
         except ExportCancelled:
             self.cancelled.emit()
+        except (ValueError, OSError) as exc:
+            # 源文件缺失、图稿变化等可通过用户操作恢复的问题，直接给出原因
+            self.failed.emit(str(exc) or exc.__class__.__name__)
         except Exception:  # noqa: BLE001
             self.failed.emit(traceback.format_exc())
         else:
