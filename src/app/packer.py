@@ -3288,6 +3288,75 @@ def _improve_fill(roll: _PackResult, W: int, L: int, gap: int,
     return best
 
 
+def _placement_legal(p: _Packed, others: List[_Packed], W: int, L: int, gap: int) -> bool:
+    """单张图在给定已放图集合下是否合法（不越界、间距达标、不重叠）。"""
+    if p.x < 0 or p.y < 0 or p.x + p.w > W or p.y + p.h > L:
+        return False
+    for q in others:
+        if not (p.x + p.w + gap <= q.x or q.x + q.w + gap <= p.x or
+                p.y + p.h + gap <= q.y or q.y + q.h + gap <= p.y):
+            return False
+    return True
+
+
+def _improve_orientation(roll: _PackResult, W: int, L: int, gap: int,
+                         budget_sec: float) -> _PackResult:
+    """逐张尝试把图稿翻转 90°（横放↔竖放）并重新落位，自动判断哪种朝向更合适。
+
+    对每张非正方形图稿：先尝试在原位置翻转（不打扰邻居）；若与邻居冲突，
+    则把它撤出后按「原朝向 / 翻转朝向」重新落进最佳空档（MaxRects + 穷举兜底）。
+    落位后做重力压实，只有用布严格变短且布局合法的改动才被接受。
+    因此只是在现有结果上做单调改良，绝不会让用布变长；也不使用随机数，
+    相同输入得到相同结果。
+
+    这张图稿的去向完全由「放进去之后整卷能不能更短」决定，而不是默认保持
+    原朝向——正是对「自动判断横放还是竖放」的直接实现。
+    """
+    if budget_sec <= 0 or len(roll.placements) < 2:
+        return roll
+    deadline = time.monotonic() + budget_sec
+    best = roll
+    best_h = max((p.y + p.h for p in roll.placements), default=0)
+    # 面积大者优先：翻大图对整卷高度影响最大，先试收益最高的
+    order = sorted(roll.placements, key=lambda q: -(q.w * q.h))
+    for p0 in order:
+        if time.monotonic() >= deadline:
+            break
+        cur = next((q for q in best.placements if q.item is p0.item), None)
+        if cur is None or cur.w == cur.h:
+            continue  # 正方形翻转后朝向相同，无收益
+        others = [q for q in best.placements if q is not cur]
+        ir = _ItemRect(cur.item, cm_to_units(cur.item.actual_w_cm),
+                       cm_to_units(cur.item.actual_h_cm))
+        trial: Optional[List[_Packed]] = None
+        # 1) 优先在原位置翻转（w/h 互换），邻居不受影响
+        flipped = _Packed(cur.item, cur.x, cur.y, cur.h, cur.w, not cur.rotated)
+        if _placement_legal(flipped, others, W, L, gap):
+            trial = others + [flipped]
+        else:
+            # 2) 否则撤出后按两种朝向重新落位：先 MaxRects，失败再穷举兜底
+            free = _free_from_placed(others, W, L, gap)
+            ok, proposed, _ = _insert_into(others, free, ir, W, L, gap)
+            placed = proposed[-1] if ok else None
+            if placed is not None and not _placement_legal(placed, others, W, L, gap):
+                placed = None
+            if placed is None:
+                placed = _exhaustive_insert(others, ir, W, L, gap)
+            if placed is not None:
+                trial = others + [placed]
+        if trial is None:
+            continue
+        trial = _compact(trial, W, L, gap)
+        if not _layout_is_valid(_PackResult(trial, [], [], best_h), W, L, gap):
+            continue
+        h_new = max((q.y + q.h for q in trial), default=0)
+        if h_new < best_h:
+            best_h = h_new
+            best = _PackResult(trial, _free_from_placed(trial, W, L, gap),
+                               list(best.unplaced), h_new)
+    return best
+
+
 def _improve_cpsat(roll: _PackResult, W: int, L: int, gap: int,
                    budget_sec: float, allow_rotation: bool = True,
                    workers: int = 4,
@@ -4549,6 +4618,14 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
             packed = _improve_combine_long_gap(
                 packed, W, L, gap,
                 _pre(min(1.5, max(0.15, budget_sec * 0.2))))
+            # 朝向优化：逐张尝试横放↔竖放并重新落位，只接受用布严格变短。
+            # CP-SAT 适用（≤60 张）时它已能自由选择每张图的朝向，这里不再
+            # 重复占用其预算；>60 张批次 CP-SAT 被跳过，本阶段就是唯一的
+            # 逐张朝向决策入口（正好覆盖大批次「横放还是竖放」的需求）。
+            if not cpsat_eligible:
+                packed = _improve_orientation(
+                    packed, W, L, gap,
+                    _pre(min(5.0, max(0.8, budget_sec * 0.12))))
             # 长条右侧空档回填已并入 CP-SAT 整体重排，独立阶段会挤占其预算。
             if cpsat_eligible and _left() > 1.0:
                 try:
@@ -4877,7 +4954,7 @@ def plan_fillers(layout: LayoutResult, target: Optional[float] = None,
     每给出一个尺寸都先用 add_fillers 实际插入验证，保证按建议尺寸补图放得进去。
     """
     W = layout.roll_width_cm
-    H = layout.total_used_length_cm
+    H = layout.material_length_cm
     if not layout.rolls or W <= 0 or H <= 0:
         return None
     if target is not None and target <= 0:

@@ -917,6 +917,38 @@ def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec
                     progress('采用列骨架模板：%d 页' % len(pages))
         except Exception:
             pass
+    # 末页专项重排：多页模式下中间页按整页长计料，只有末页的实际用布决定真实
+    # 耗料，因此末页最值得投入预算。逐页流程里末页只分到很少的预算（约 15 秒，
+    # 低于 CP-SAT 的 20 秒门槛），20 张左右的末页往往没被充分优化——实测同一批
+    # 末页单独重排 30 秒可从 1146.18cm 压到 1123.01cm。这里给末页一个独立预算，
+    # 只接受「全部排入且用布严格更短」的结果，绝不会让物料变差。
+    if len(pages) > 1 and not pending and pages[-1].placements:
+        tail = pages[-1]
+        tail_items = [p.item for p in tail.placements]
+        if 2 <= len(tail_items) <= 60:
+            tail_cap = min(30.0, max(0.0, budget_sec) * 0.22)
+            if strict_budget:
+                tail_budget = min(tail_cap, remaining())
+            else:
+                tail_budget = tail_cap
+            if tail_budget >= 1.0:
+                if progress:
+                    progress('正在单独重排末页 %d 张（末页决定真实耗料）…' % len(tail_items))
+                try:
+                    tail_scan = replace(scan, items=tail_items)
+                    tail_layout = build_layout(tail_scan, width_cm, page_cm, gap_cm,
+                                               budget_sec=tail_budget, single_roll=True,
+                                               use_patterns=False, deep_lns=False,
+                                               strict_budget=strict_budget)
+                    if (tail_layout.rolls and not tail_layout.unplaced
+                            and len(tail_layout.rolls[0].placements) == len(tail_items)
+                            and tail_layout.rolls[0].used_length_cm < tail.used_length_cm - 0.001):
+                        if progress:
+                            progress('末页重排: %.1fcm → %.1fcm' % (
+                                tail.used_length_cm, tail_layout.rolls[0].used_length_cm))
+                        pages[-1] = replace(tail_layout.rolls[0], index=tail.index)
+                except Exception:
+                    pass  # 末页重排异常不影响已有多页结果
     if pages:
         pages[-1] = replace(pages[-1], max_length_cm=pages[-1].used_length_cm)
     unplaced = [i for i in scan.items if not i.excluded and (id(i) in oversized_ids or i in pending)]
