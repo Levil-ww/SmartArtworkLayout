@@ -41,6 +41,7 @@ def _load_item(path: Path, index: int, warnings: List[str]) -> Optional[ImageIte
             orientation = im.getexif().get(274)
             w, h = _swap_for_orientation(im.size, orientation)
             dx, dy, dpi_ok = _read_dpi(im)
+            dx, dy = _swap_for_orientation((dx, dy), orientation)
             mode = im.mode
     except Exception as exc:  # noqa: BLE001
         warnings.append("无法读取图片，已跳过：%s（%s）" % (path.name, exc))
