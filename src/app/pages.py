@@ -508,7 +508,11 @@ def _insert_tail_neighborhood(pages, width_cm, page_cm, gap_cm, budget_sec):
             tail_items = [p.item for p in tail.placements if p is not incoming]
             tail_items += [p.item for p in conflicts if id(p.item) not in kept]
             if not tail_items:
-                continue
+                first_used = max(p.bottom_cm for p in first_placements)
+                result[-2:] = [RollLayout(first.index, width_cm, page_cm, first_placements,
+                                          _free_regions_cm(first_placements, width_cm, page_cm),
+                                          first_used)]
+                return result
             rects = [_ItemRect(i, cm_to_units(i.actual_w_cm), cm_to_units(i.actual_h_cm)) for i in tail_items]
             packed_tail = _pack_roll_fast(rects, W, L, gap)
             if packed_tail.unplaced:
