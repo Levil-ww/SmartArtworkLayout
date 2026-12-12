@@ -3924,6 +3924,89 @@ def _improve_long_small(roll: _PackResult, W: int, L: int, gap: int,
     return best
 
 
+def _compact_locked_groups(roll: _PackResult, W: int, gap: int) -> List[List[int]]:
+    """从试排结果中识别已经咬合紧密的图组，供整体重排时锁定。
+
+    图组必须实际贴边，且成员面积占组外接矩形至少 90%；每组最多 8 张，
+    至少保留三分之一图稿不锁定，让松散部分仍可自由换位和旋转。
+    """
+    placements = list(roll.placements)
+    n = len(placements)
+    if n < 4:
+        return []
+    lock_cap = n - max(2, (n + 2) // 3)
+    if lock_cap < 2:
+        return []
+
+    def touching(a: _Packed, b: _Packed) -> bool:
+        overlap_x = min(a.x + a.w, b.x + b.w) - max(a.x, b.x)
+        overlap_y = min(a.y + a.h, b.y + b.h) - max(a.y, b.y)
+        sep_x = max(a.x - (b.x + b.w), b.x - (a.x + a.w), 0)
+        sep_y = max(a.y - (b.y + b.h), b.y - (a.y + a.h), 0)
+        return ((sep_x <= gap + 1 and overlap_y > 0) or
+                (sep_y <= gap + 1 and overlap_x > 0))
+
+    def measure(members: List[_Packed]):
+        x0 = min(p.x for p in members)
+        y0 = min(p.y for p in members)
+        x1 = max(p.x + p.w for p in members)
+        y1 = max(p.y + p.h for p in members)
+        area = sum(p.w * p.h for p in members)
+        box_area = max(1, (x1 - x0) * (y1 - y0))
+        return area / float(box_area), x1 - x0, area
+
+    candidates = []
+    seen = set()
+    for seed in placements:
+        group = [seed]
+        while len(group) < min(8, lock_cap):
+            best_next = None
+            for q in placements:
+                if q in group or not any(touching(p, q) for p in group):
+                    continue
+                density, group_w, area = measure(group + [q])
+                score = (density, group_w / float(W), area, -q.item.index)
+                if best_next is None or score > best_next[0]:
+                    best_next = (score, q)
+            if best_next is None:
+                break
+            group.append(best_next[1])
+            density, group_w, area = measure(group)
+            if density < 0.90:
+                continue
+            ids = tuple(sorted(p.item.index for p in group))
+            if ids in seen:
+                continue
+            seen.add(ids)
+            score = (density + 0.015 * min(len(group), 6),
+                     group_w / float(W), area, len(group))
+            candidates.append((score, ids))
+
+    candidates.sort(key=lambda entry: (entry[0], tuple(-i for i in entry[1])),
+                    reverse=True)
+    claimed = set()
+    groups: List[List[int]] = []
+    for _score, ids in candidates:
+        if claimed.intersection(ids) or len(claimed) + len(ids) > lock_cap:
+            continue
+        groups.append(list(ids))
+        claimed.update(ids)
+    return groups
+
+
+def _improve_compact_groups(roll: _PackResult, W: int, L: int, gap: int,
+                            budget_sec: float) -> _PackResult:
+    """锁定已紧凑的局部组合，只重排剩余松散图稿并允许其重新选择朝向。"""
+    if budget_sec <= 0 or len(roll.placements) < 4:
+        return roll
+    groups = _compact_locked_groups(roll, W, gap)
+    if not groups:
+        return roll
+    return _improve_cpsat(roll, W, L, gap, budget_sec,
+                          allow_rotation=True, workers=8,
+                          locked_groups=groups)
+
+
 def _improve_group_exchange(roll: _PackResult, W: int, L: int, gap: int,
                             budget_sec: float) -> _PackResult:
     """把窄长条及一侧贴合的 1~3 张图锁成组，整组换位并全局回填。
@@ -4696,6 +4779,15 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
                         packed, W, L, gap, neigh_budget, max_active=24)
                 except Exception:
                     pass
+        # 人工排布式收尾：保留试排中已经咬合紧密的图组，只把剩余松散图稿
+        # 重新组合并联合决定朝向。使用独立小预算，不影响既有阶段；底层
+        # _improve_cpsat 只接受完整、合法且用布严格缩短的结果。
+        if (single_roll and not strict_budget and cpsat_eligible
+                and packed.used_height > 0):
+            compact_budget = min(8.0, max(1.5, budget_sec * 0.05))
+            if progress:
+                progress("紧凑组合定稿：保留已咬合图组，重排剩余图稿…")
+            packed = _improve_compact_groups(packed, W, L, gap, compact_budget)
         placements = [
             Placement(
                 item=p.item,
@@ -4831,14 +4923,68 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
     return result
 
 
+def _polish_compact_chain(packed: _PackResult, W: int, L: int, gap: int,
+                          budget_sec: float) -> _PackResult:
+    """收尾局部压实链：整列右移、长条配对、空档重排、回填，逐段只接受更短。
+
+    build_layout 内部这些阶段的预算是按比例摊薄的（≤60 张时整列右移只有约
+    2 秒、长条配对约 4 秒），在最终布局上往往一个都撞不到；收尾单独给一段
+    预算重跑，能继续把整列右移 + 上方回压、长条与小图重新配对这类改动找出来。
+    实测 26121136(37 张/144cm) 收尾 CP-SAT 后 1960.59cm，本链 40 秒 → 1952.90cm。
+    每段都只接受张数不变、合法且用布严格变短的结果，因此不会让结果退化。
+    """
+    if budget_sec <= 0 or len(packed.placements) < 3:
+        return packed
+    deadline = time.monotonic() + budget_sec
+    count = len(packed.placements)
+    best = packed
+
+    def _left() -> float:
+        return max(0.0, deadline - time.monotonic())
+
+    stages = (
+        (_improve_shift_right, 0.30),
+        (_improve_long_small, 0.30),
+        (_improve_interior, 0.25),
+        (_improve_fill, 0.10),
+    )
+    for fn, share in stages:
+        budget = min(_left(), budget_sec * share)
+        if budget <= 0.05:
+            break
+        try:
+            out = fn(best, W, L, gap, budget)
+        except Exception:
+            continue
+        if (out.used_height < best.used_height
+                and len(out.placements) == count
+                and _layout_is_valid(out, W, L, gap)):
+            best = out
+    if _left() > 0.1:
+        try:
+            out = _improve_combine_long_gap(best, W, L, gap,
+                                            min(_left(), 1.5), long_only=False)
+            if (out.used_height < best.used_height
+                    and len(out.placements) == count
+                    and _layout_is_valid(out, W, L, gap)):
+                best = out
+        except Exception:
+            pass
+    return best
+
+
 def polish_single_roll(result: LayoutResult, gap_cm: float, budget_sec: float,
-                       progress: Optional[Callable[[str], None]] = None) -> LayoutResult:
-    """自动搜索收尾抛光：对单页/单卷的最终布局再跑一次整卷 CP-SAT。
+                       progress: Optional[Callable[[str], None]] = None,
+                       chain_budget: float = 0.0) -> LayoutResult:
+    """自动搜索收尾抛光：对单页/单卷的最终布局先做局部压实，再跑整卷 CP-SAT。
 
     build_layout 内部的整卷 CP-SAT 在起排与前置局部改良之后执行，起点还不是
     最终方案；这里改用「空档压实 / LNS / 整组交换都跑完」的最终布局作为提示，
-    在剩余预算内（实测 60 秒即可收敛）再求一次最短用布。只接受图稿集合不变、
-    合法且严格更短的结果，异常或没有变短时原样返回，因此不会让结果退化。
+    在剩余预算内（实测 60 秒即可收敛）再求一次最短用布。chain_budget>0 时先用
+    这段预算跑一轮局部压实链（整列右移 / 长条配对 / 空档重排），把 CP-SAT 之前
+    还没榨干的整列错位与条带短余量吃掉，再让 CP-SAT 在更紧凑的布局上求解。
+    只接受图稿集合不变、合法且严格更短的结果，异常或没有变短时原样返回，
+    因此不会让结果退化。
     多页结果（rolls 多于 1 页）直接跳过：非末页按页长落盘，缩短没有物料收益。
     """
     if budget_sec <= 0 or not result.rolls or len(result.rolls) != 1:
@@ -4854,12 +5000,21 @@ def polish_single_roll(result: LayoutResult, gap_cm: float, budget_sec: float,
         [_Packed(p.item, cm_to_units(p.x_cm), cm_to_units(p.y_cm),
                  cm_to_units(p.w_cm), cm_to_units(p.h_cm), p.rotated)
          for p in roll.placements], [], [], cm_to_units(roll.used_length_cm))
+    original = packed
+    if chain_budget > 0 and progress:
+        progress('收尾压实：整列右移 / 长条配对 / 空档重排…')
+    packed = _polish_compact_chain(packed, W, L, gap, chain_budget)
     try:
         out = _improve_cpsat(packed, W, L, gap, budget_sec)
     except Exception:
-        return result
-    if (not out.placements or out.used_height >= packed.used_height
-            or len(out.placements) != count or not _layout_is_valid(out, W, L, gap)):
+        out = packed
+    if (not out.placements or len(out.placements) != count
+            or not _layout_is_valid(out, W, L, gap)
+            or out.used_height >= packed.used_height):
+        out = packed
+    # 最终只和「进入收尾前的原始布局」比：局部压实链已经变短、CP-SAT 没再改进时
+    # 也要保留链的结果，不能退回原布局。
+    if not out.placements or out.used_height >= original.used_height:
         return result
     placements = [
         Placement(item=p.item, x_cm=round(units_to_cm(p.x), 2),
@@ -4887,7 +5042,7 @@ def polish_single_roll(result: LayoutResult, gap_cm: float, budget_sec: float,
             suggestions = []
     suggestions.sort(key=lambda s: -s.area_cm2)
     warnings = list(result.warnings)
-    warnings.append("收尾 CP-SAT 抛光：用布 %.2fcm → %.2fcm，利用率 %.2f%% → %.2f%%"
+    warnings.append("收尾抛光（局部压实 + CP-SAT）：用布 %.2fcm → %.2fcm，利用率 %.2f%% → %.2f%%"
                     % (roll.used_length_cm, used_cm,
                        roll.utilization_used * 100, new_roll.utilization_used * 100))
     if progress:
@@ -5027,7 +5182,7 @@ def plan_fillers(layout: LayoutResult, target: Optional[float] = None,
     每给出一个尺寸都先用 add_fillers 实际插入验证，保证按建议尺寸补图放得进去。
     """
     W = layout.roll_width_cm
-    H = layout.material_length_cm
+    H = layout.total_used_length_cm
     if not layout.rolls or W <= 0 or H <= 0:
         return None
     if target is not None and target <= 0:

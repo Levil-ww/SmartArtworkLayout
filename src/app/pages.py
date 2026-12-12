@@ -409,6 +409,97 @@ def _stuff_tail_into_holes(pages, width_cm, page_cm, gap_cm):
     return result
 
 
+def _fill_band_from_tail(pages, width_cm, page_cm, gap_cm):
+    """把尾页图稿放进非末页「用布末端到页长」的空带。
+
+    多页导出时非末页按整页长落盘，页尾这段空带即使不排图也已被消耗，所以
+    往这里放图不增加物料，只会缩短尾页。单卷语义下「延长用布」必须拒绝，
+    因此该阶段只在多页流程中使用，且以真实物料（(页数-1)×页长 + 末页用布）
+    严格变短为唯一接受条件。
+    """
+    if len(pages) < 2 or not pages[-1].placements:
+        return pages
+    from .packer import _pack_roll_fast
+    W, L = cm_to_units(width_cm), cm_to_units(page_cm)
+    gap = max(0, cm_to_units(gap_cm))
+    result = list(pages)
+    idx = len(result) - 2
+    while idx >= 0 and len(result) > 1:
+        target = result[idx]
+        tail = result[-1]
+        used0 = target.used_length_cm
+        if not tail.placements or used0 >= page_cm - 0.01:
+            idx -= 1
+            continue
+        # 只取延伸到用布之外的自由矩形：用布以内的空档由 _stuff_tail_into_holes 处理。
+        band = [fr for fr in _free_regions_cm(target.placements, width_cm, page_cm)
+                if fr[1] + fr[3] > used0 + 0.01]
+        if not band:
+            idx -= 1
+            continue
+        remaining = [p.item for p in tail.placements]
+        current = list(target.placements)
+        moved = []
+        for item in sorted(remaining, key=lambda i: -i.area_cm2):
+            iw, ih = item.actual_w_cm, item.actual_h_cm
+            fit = None
+            for fx, fy, fw, fh in sorted(band, key=lambda r: -(r[2] * r[3])):
+                for w, h, rot in ((iw, ih, False), (ih, iw, True)):
+                    if w > fw - 2 * gap_cm or h > fh - 2 * gap_cm:
+                        continue
+                    if fy + gap_cm + h > page_cm + 1e-9:
+                        continue
+                    fit = (fx + gap_cm, fy + gap_cm, w, h, rot)
+                    break
+                if fit:
+                    break
+            if fit is None:
+                continue
+            x, y, w, h, rot = fit
+            current.append(Placement(item, x, y, w, h, rot))
+            moved.append(item)
+            remaining.remove(item)
+            band = [fr for fr in _free_regions_cm(current, width_cm, page_cm)
+                    if fr[1] >= used0 - 0.01]
+        if not moved:
+            idx -= 1
+            continue
+        new_used = max((p.bottom_cm for p in current), default=0.0)
+        if new_used > page_cm + 1e-6:
+            idx -= 1
+            continue
+        new_target = RollLayout(target.index, width_cm, page_cm, current,
+                                _free_regions_cm(current, width_cm, page_cm), new_used)
+        if remaining:
+            rects = [_ItemRect(i, cm_to_units(i.actual_w_cm), cm_to_units(i.actual_h_cm))
+                     for i in remaining]
+            packed = _pack_roll_fast(rects, W, L, gap)
+            if packed.unplaced:
+                idx -= 1
+                continue
+            tail_placements = [Placement(p.item, units_to_cm(p.x), units_to_cm(p.y),
+                                         units_to_cm(p.w), units_to_cm(p.h), p.rotated)
+                               for p in packed.placements]
+            new_tail = RollLayout(tail.index, width_cm, page_cm, tail_placements,
+                                  _free_regions_cm(tail_placements, width_cm, page_cm),
+                                  units_to_cm(packed.used_height))
+        else:
+            new_tail = None
+        trial = list(result)
+        trial[idx] = new_target
+        if new_tail is None:
+            trial.pop()
+        else:
+            trial[-1] = new_tail
+        old_material = (len(result) - 1) * page_cm + result[-1].used_length_cm
+        new_material = ((len(trial) - 1) * page_cm
+                        + (trial[-1].used_length_cm if trial else 0.0))
+        if new_material < old_material - 0.001:
+            result = trial
+            idx = len(result) - 2
+    return result
+
+
 def _polish_tail_page(tail, width_cm, page_cm, gap_cm, budget_sec):
     """Reposition and rotate a tail page; retain it only when shorter and valid."""
     from dataclasses import replace
@@ -567,7 +658,13 @@ def _insert_tail_neighborhood(pages, width_cm, page_cm, gap_cm, budget_sec):
 
 
 def _optimize_page_exchanges(pages, width_cm, page_cm, gap_cm, budget_sec):
-    """Search adjacent pages together; keep only complete, shorter layouts."""
+    """在「倒数第二页 + 末页」之间换图，按真实物料取更省的一组。
+
+    多页导出时中间页都按整页长计料，只有末页的实际用布决定物料，因此只有
+    最后一对页面之间换图能省料；旧实现按两页 used 相加比较，会把预算耗在
+    不改变物料的中间页换图上。这里只搜最后一对，并直接以
+    「页长 + 末页用布」严格变短作为接受条件。
+    """
     from .packer import _pack_roll_fast
     if len(pages) < 2 or budget_sec <= 0:
         return pages
@@ -587,47 +684,46 @@ def _optimize_page_exchanges(pages, width_cm, page_cm, gap_cm, budget_sec):
                           _free_regions_cm(placements, width_cm, page_cm),
                           units_to_cm(packed.used_height))
 
-    for page_index in range(len(result) - 2, -1, -1):
+    first, tail = result[-2], result[-1]
+    a = [p.item for p in first.placements]
+    b = [p.item for p in tail.placements]
+    # 末页剩余图的打包结果决定真实物料；首屏无论排多满都按页长计料。
+    baseline = page_cm + tail.used_length_cm
+    best = None
+    # 只挑最长的几张尾页图做换入候选：它们进入首屏最能压低末页高度。
+    incoming_items = sorted(b, key=lambda i: max(i.actual_w_cm, i.actual_h_cm),
+                            reverse=True)[:4]
+    for incoming in incoming_items:
         if time.monotonic() >= deadline:
             break
-        first, tail = result[page_index:page_index + 2]
-        a = [p.item for p in first.placements]
-        b = [p.item for p in tail.placements]
-        baseline = first.used_length_cm + tail.used_length_cm
-        best = None
-        # Start with the longest tail pieces, whose removal can shorten the tail.
-        for incoming in sorted(b, key=lambda i: max(i.actual_w_cm, i.actual_h_cm), reverse=True):
-            rest = [i for i in b if i is not incoming]
-            incoming_area = incoming.area_cm2
-            # Comparable-area exchanges are most likely to fit the earlier page.
-            groups = [(x,) for x in a]
-            groups += list(combinations(a, 2))
-            groups.sort(key=lambda g: abs(sum(x.area_cm2 for x in g) - incoming_area))
-            for group in groups:
-                if time.monotonic() >= deadline:
-                    break
-                next_tail = pack(rest + list(group))
-                if next_tail.unplaced:
-                    continue
-                # Even an optimally packed first page cannot beat the current best.
-                next_first = [x for x in a if all(x is not y for y in group)] + [incoming]
-                lower_bound = sum(x.area_cm2 for x in next_first) / width_cm
-                current_best = baseline if best is None else best[0]
-                if lower_bound + units_to_cm(next_tail.used_height) >= current_best - 0.001:
-                    continue
-                packed_first = pack(next_first)
-                if packed_first.unplaced:
-                    continue
-                total = units_to_cm(packed_first.used_height + next_tail.used_height)
-                if total < current_best - 0.001:
-                    trial_pages = [convert(packed_first, first.index), convert(next_tail, tail.index)]
-                    if _page_quality_key(trial_pages) <= _page_quality_key([first, tail]):
-                        best = (total, packed_first, next_tail)
+        rest = [i for i in b if i is not incoming]
+        incoming_area = incoming.area_cm2
+        # 面积接近的换出组合更可能让首屏继续装得下，只取最接近的若干组。
+        groups = [(x,) for x in a]
+        groups += list(combinations(a, 2))
+        groups.sort(key=lambda g: abs(sum(x.area_cm2 for x in g) - incoming_area))
+        for group in groups[:48]:
             if time.monotonic() >= deadline:
                 break
-        if best is not None:
-            result[page_index] = convert(best[1], first.index)
-            result[page_index + 1] = convert(best[2], tail.index)
+            next_tail = pack(rest + list(group))
+            if next_tail.unplaced:
+                continue
+            new_material = page_cm + units_to_cm(next_tail.used_height)
+            current_best = baseline if best is None else best[0]
+            if new_material >= current_best - 0.001:
+                continue
+            next_first = [x for x in a if all(x is not y for y in group)] + [incoming]
+            if sum(x.area_cm2 for x in next_first) > width_cm * page_cm + 1e-6:
+                continue
+            packed_first = pack(next_first)
+            if packed_first.unplaced:
+                continue
+            trial_pages = [convert(packed_first, first.index), convert(next_tail, tail.index)]
+            if _page_quality_key(trial_pages) <= _page_quality_key([first, tail]):
+                best = (new_material, packed_first, next_tail)
+    if best is not None:
+        result[-2] = convert(best[1], first.index)
+        result[-1] = convert(best[2], tail.index)
     return result
 
 
@@ -671,10 +767,10 @@ def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec
         return max(0.0, deadline - time.monotonic()) if deadline is not None else 0.0
     pages = []
     global_pages = None
-    # 可选：多页「先全局排再切页」。
-    # 勾选切割树优化时，先把全部图稿按一条卷整体排，再按页长切成页；
-    # 同时保留原有逐页流程，最后两者取总用布更短者，保证不会比关闭更差。
-    if cpsat_cutting and len(pending) > 1:
+    # 多页「先全局排再切页」候选：默认启用（不再要求勾选切割树），
+    # 先把整批图稿按一条长卷整体排，再按页长切成页；逐页流程照常执行，
+    # 最后按真实物料取更短者，保证不会比逐页结果差。
+    if len(pending) > 1:
         from .packer import _PackResult, _Packed, _fast_used
         area_all = sum(i.area_cm2 for i in pending)
         n_est = max(1, math.ceil(area_all / (width_cm * page_cm)))
@@ -686,26 +782,26 @@ def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec
             [_ItemRect(i, cm_to_units(i.actual_w_cm), cm_to_units(i.actual_h_cm))
              for i in pending],
             cm_to_units(width_cm), cm_to_units(page_cm), cm_to_units(gap_cm)) is not None
-        # 新增核验只在预算足够时启用：自动搜索的短扰动轮（<60s）继续走原
-        # 逐页流程，避免全局候选把短轮次的时间耗光；深层首轮（130s）与
-        # 60 秒档仍能获得全局整体排布候选。
-        if need_h > page_cm or (not fast_fits and budget_sec >= 60):
+        need_global = need_h > page_cm or not fast_fits
+        # 默认启用时只取一小段预算（10%，上限 4s），把大部分时间留给逐页深度
+        # 排布；手动勾选切割树时沿用原来的 55% 深挖预算。
+        if need_global and (cpsat_cutting or budget_sec >= 25):
             mult = min(n_est + 1, 8)
             L_global = page_cm * mult
             # 全局切页候选内部会触发多次 build_layout（各自又含基线与 CP-SAT
             # 候选），小预算档若给它接近整轮预算，逐页阶段就没时间了。
-            # 这里压缩到外层预算的 55%，把余量留给逐页；自动搜索档
-            # （≥130s）仍拿到 ≥71s，比原来的上限更充裕，不会退化。
-            # 注：曾试验多页首轮加深到 300s（全局占 95%），实测该批次
-            # 70s/120s/208s/300s 物料分别为 3081/3030/3030/3035cm，
-            # 更深并没有稳定收益，反而挤占逐页预算，故维持 55%。
-            global_budget = (min(budget_sec * 0.55, max(1.0, budget_sec * 0.8))
-                             if budget_sec > 0 else 60.0)
+            # 手动勾选切割树时沿用原来测试过的 55%；默认启用时只取 10%（上限
+            # 4s），把大部分时间留给逐页深度排布。
+            if cpsat_cutting:
+                global_budget = (min(budget_sec * 0.55, max(1.0, budget_sec * 0.8))
+                                 if budget_sec > 0 else 60.0)
+            else:
+                global_budget = min(4.0, budget_sec * 0.10) if budget_sec > 0 else 3.0
             if progress:
                 progress('正在整体排版后切页（全局卷长 %.0f mm）…' % (L_global * 10))
             gl = build_layout(replace(scan, items=pending), width_cm, L_global, gap_cm,
                               budget_sec=global_budget, single_roll=True,
-                              cpsat_cutting=True, progress=progress,
+                              cpsat_cutting=cpsat_cutting, progress=progress,
                               use_patterns=False, deep_lns=False,
                               strict_budget=strict_budget)
             placed = [p for r in gl.rolls for p in r.placements]
@@ -870,6 +966,13 @@ def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec
         # 最终收尾：把尾页图稿塞进前页已有的纯空隙（零冲突），放在所有候选
         # 生成之后，避免提前改页面数而屏蔽全局/跨页候选。
         pages = _stuff_tail_into_holes(pages, width_cm, page_cm, gap_cm)
+        # 再把尾页图放进非末页「用布末端到页长」的空带：这段空带本来就随整页
+        # 落盘，已被消耗；填上不增加物料，只缩短尾页。
+        before = pages[-1].used_length_cm
+        pages = _fill_band_from_tail(pages, width_cm, page_cm, gap_cm)
+        if progress and pages and pages[-1].used_length_cm < before - 0.001:
+            progress('页尾空带回填：末页 %.1fcm → %.1fcm' % (
+                before, pages[-1].used_length_cm))
 
     # 独立候选放在原有优化之后，不挤占任何既有阶段的时间预算。
     # 多页直接优化真实物料；单页只试少量确定性构造，避免无效随机搜索开销。

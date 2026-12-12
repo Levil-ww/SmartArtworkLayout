@@ -104,25 +104,32 @@ from .pages import build_fixed_pages
 # 自动搜索收尾抛光的预算（秒）。实测整卷 CP-SAT 从最终布局出发约 60 秒收敛，
 # 再延长没有收益；只在自动搜索且结果为单页时启用。
 _POLISH_BUDGET_SEC = 60.0
+# 收尾局部压实的预算（秒）：build_layout 内部整列右移/长条配对只分到 2~4 秒，
+# 最终布局上重跑一轮还能再咬合。实测 26121136(37 张/144cm) 40 秒可再从
+# 1960.59cm 压到 1952.90cm；只接受用布严格变短的结果，不会让结果变差。
+_POLISH_CHAIN_BUDGET_SEC = 40.0
 
 
 def _polish_final(scan: ScanResult, result: LayoutResult, gap_cm: float, stop_event,
                   emit, history_key: Optional[str]) -> LayoutResult:
-    """自动搜索收尾：对最终采用的布局（含历史最优）再做一次整卷 CP-SAT。
+    """自动搜索收尾：对最终采用的布局（含历史最优）先局部压实、再做整卷 CP-SAT。
 
     多轮搜索收敛后往往还剩大段时间，而 build_layout 内部那次 CP-SAT 的起点
-    早于空档压实 / LNS / 整组交换，提示不够好。这里用最终布局作为提示再解一次，
-    只接受图稿集合不变、合法且严格更短的结果；异常或没有变短时原样返回，
-    因此不会让任何批次结果变差。多页结果跳过（非末页按页长落盘没有物料收益）。
+    早于空档压实 / LNS / 整组交换，提示不够好；内部局部改良的预算又被摊薄
+    （整列右移约 2 秒、长条配对约 4 秒），最终布局上往往一个都撞不到。这里先
+    用一段预算重跑局部压实链，再用整卷 CP-SAT 精修，只接受图稿集合不变、合法
+    且严格更短的结果；异常或没有变短时原样返回，因此不会让任何批次结果变差。
+    多页结果跳过（非末页按页长落盘没有物料收益）。
     """
     if result is None or not result.rolls or len(result.rolls) != 1:
         return result
     if stop_event.is_set():
         return result
     try:
-        emit('收尾抛光：用 %.0f 秒做整卷 CP-SAT（只接受更短的方案）…'
-             % _POLISH_BUDGET_SEC)
-        polished = polish_single_roll(result, gap_cm, _POLISH_BUDGET_SEC, emit)
+        emit('收尾抛光：局部压实 %.0f 秒 + 整卷 CP-SAT %.0f 秒（只接受更短的方案）…'
+             % (_POLISH_CHAIN_BUDGET_SEC, _POLISH_BUDGET_SEC))
+        polished = polish_single_roll(result, gap_cm, _POLISH_BUDGET_SEC, emit,
+                                      chain_budget=_POLISH_CHAIN_BUDGET_SEC)
         if polished.total_used_length_cm >= result.total_used_length_cm:
             return result
         if history_key is not None:
