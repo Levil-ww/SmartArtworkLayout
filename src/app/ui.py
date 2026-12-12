@@ -245,6 +245,7 @@ class ParallelLayoutWorker(QThread):
     """自动搜索模式下并行跑多种图序，取较优者（墙钟≈单次排版）。"""
 
     progress = pyqtSignal(str)
+    preview = pyqtSignal(object)
     done = pyqtSignal(object)
     failed = pyqtSignal(str)
 
@@ -287,7 +288,7 @@ class ParallelLayoutWorker(QThread):
             result = run_parallel_best(
                 self._ctx, self.scan, self.width_cm, self.length_cm, self.gap_cm,
                 self.single_roll, self.page_mode, self.cpsat_cutting,
-                self.stop_event, self._progress_q)
+                self.stop_event, self._progress_q, on_best=self.preview.emit)
 
             if history_key is not None:
                 try:
@@ -2284,9 +2285,17 @@ class MainWindow(QMainWindow):
         self.btn_stop_layout.setVisible(True)
         self.btn_stop_layout.setEnabled(True)
         self.layout_worker.progress.connect(self.lbl_status.setText)
+        if continuous:
+            self.layout_worker.preview.connect(self._show_layout_preview)
         self.layout_worker.done.connect(self._on_layout_worker_done)
         self.layout_worker.failed.connect(self._layout_failed)
         self.layout_worker.start()
+
+    def _show_layout_preview(self, layout: LayoutResult):
+        """搜索期间仅更新预览，导出仍等待最终结果。"""
+        self.canvas.set_layout(layout)
+        self.lbl_report_summary.setText(
+            '当前可用方案：%d 页/卷，%d 张；正在继续优化' % (len(layout.rolls), layout.packed_count))
 
     def stop_layout(self):
         if self.layout_worker is not None and self.layout_worker.isRunning():

@@ -13,6 +13,7 @@ anytime.py 相同的 quality key 比较结果，只回传更优的那个。
 from __future__ import annotations
 
 import threading
+import math
 import time
 import traceback
 from multiprocessing.connection import wait
@@ -22,6 +23,30 @@ from .anytime import search_until_stopped
 
 # 并行搜索使用的图序；文件名为原始顺序，其余为确定性排序。
 ORDERS = ('文件名序', '长边降序', '短边降序')
+
+
+def _preview_is_valid(scan, result, width, length, gap):
+    """只向界面展示完整且经过独立几何检查的中间方案。"""
+    expected = {i.index: i for i in scan.items if not i.excluded}
+    seen = set()
+    if result.unplaced or not result.rolls:
+        return False
+    for roll in result.rolls:
+        for n, p in enumerate(roll.placements):
+            item = expected.get(p.item.index)
+            if item is None or p.item.index in seen:
+                return False
+            seen.add(p.item.index)
+            if not all(math.isfinite(v) for v in (p.x_cm, p.y_cm, p.w_cm, p.h_cm)):
+                return False
+            if p.x_cm < -1e-6 or p.y_cm < -1e-6 or p.right_cm > width + 1e-6 or p.bottom_cm > length + 1e-6:
+                return False
+            if any(abs(a - b) > 0.011 for a, b in zip(sorted((p.w_cm, p.h_cm)), sorted((item.actual_w_cm, item.actual_h_cm)))):
+                return False
+            for q in roll.placements[n + 1:]:
+                if not (p.right_cm + gap <= q.x_cm + 1e-6 or q.right_cm + gap <= p.x_cm + 1e-6 or p.bottom_cm + gap <= q.y_cm + 1e-6 or q.bottom_cm + gap <= p.y_cm + 1e-6):
+                    return False
+    return seen == set(expected)
 
 
 def _ordered_scan(scan, order: str):
@@ -84,6 +109,16 @@ def _worker(conn, order, scan, width, length, gap, single_roll, page_mode,
     """子进程入口：跑一种图序的完整搜索，把结果 pickle 回主进程。"""
     try:
         trial_scan = _ordered_scan(scan, order)
+        if order == ORDERS[0] and not mp_stop.is_set():
+            try:
+                quick_build = _make_build_fn(page_mode, False)
+                quick = quick_build(trial_scan, width, length, gap, budget_sec=3.0,
+                                    single_roll=False if page_mode else single_roll,
+                                    strict_budget=True)
+                if _preview_is_valid(scan, quick, width, length, gap):
+                    conn.send(('best', order, quick))
+            except Exception:
+                pass  # 快速方案失败时仍继续正常搜索
         build_fn = _make_build_fn(page_mode, cpsat_cutting)
         budgets = _page_budgets(scan, width, length, cpsat_cutting) if page_mode else (130.0, 15.0)
         errors = []
@@ -104,7 +139,8 @@ def _worker(conn, order, scan, width, length, gap, single_roll, page_mode,
 
 
 def run_parallel_best(ctx, scan, width, length, gap, single_roll, page_mode,
-                      cpsat_cutting, stop_event, progress_queue, max_search_sec=600):
+                      cpsat_cutting, stop_event, progress_queue, max_search_sec=600,
+                      on_best=None):
     """spawn 三个进程并行跑三种图序，返回较优的 LayoutResult。
 
     ctx 必须是 multiprocessing.get_context('spawn')，由调用方创建以便
@@ -134,11 +170,14 @@ def run_parallel_best(ctx, scan, width, length, gap, single_roll, page_mode,
     syncer = threading.Thread(target=sync_stop, daemon=True)
     syncer.start()
 
-    results, errors = {}, []
+    results, errors, valid_results = {}, [], {}
+    preview_key = None
     active = dict(zip(parents, procs))
     timed_out = False
     try:
         while active:
+            if stop_event.is_set() and results:
+                break
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 timed_out = True
@@ -153,7 +192,18 @@ def run_parallel_best(ctx, scan, width, length, gap, single_roll, page_mode,
                     parent.close()
                     continue
                 if status[0] in ('best', 'ok'):
-                    results[status[1]] = status[2]
+                    candidate = status[2]
+                    old = results.get(status[1])
+                    if old is None or quality_key(candidate, False if page_mode else single_roll) < quality_key(old, False if page_mode else single_roll):
+                        results[status[1]] = candidate
+                    if on_best is not None and _preview_is_valid(scan, candidate, width, length, gap):
+                        key = quality_key(candidate, False if page_mode else single_roll)
+                        previous_valid = valid_results.get(status[1])
+                        if previous_valid is None or key < quality_key(previous_valid, False if page_mode else single_roll):
+                            valid_results[status[1]] = candidate
+                        if preview_key is None or key < preview_key:
+                            preview_key = key
+                            on_best(candidate)
                 else:
                     errors.append(status[1] + ': ' + status[2])
                 if status[0] != 'best':
@@ -172,7 +222,8 @@ def run_parallel_best(ctx, scan, width, length, gap, single_roll, page_mode,
 
     if not results:
         raise RuntimeError(('搜索达到时间上限且未获得可用结果' if timed_out else '所有图序均失败') + '：' + ' | '.join(errors)[:500])
-    best = min(results.values(), key=lambda r: quality_key(r, False if page_mode else single_roll))
+    pool = valid_results if valid_results else results
+    best = min(pool.values(), key=lambda r: quality_key(r, False if page_mode else single_roll))
     if timed_out:
         best.warnings.append('达到搜索时间上限，采用已完成的最佳方案')
     best.warnings.append('已并行比较 %d 种图序（%s），采用较优方案'
