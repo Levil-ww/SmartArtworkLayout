@@ -233,15 +233,20 @@ def _iter_tiles(roll: RollLayout, start_row: int, end_row: int, Wpx: int,
 
 
 def _estimate_bytes_per_row(roll: RollLayout, used_rows: int, width_px: int,
-                            cache: _ImageCache, comp: str) -> float:
+                            cache: _ImageCache, comp: str,
+                            start_row: int = 0,
+                            end_row: Optional[int] = None) -> float:
     """抽样压缩若干横带，估算压缩后每行字节数（取最差样本并留安全余量）。"""
     placements = _band_placements(roll, width_px)
+    lo = max(0, start_row)
+    hi = used_rows if end_row is None else min(used_rows, end_row)
+    span = max(1, hi - lo)
     samples = 6
     worst = 0.0
     for k in range(samples):
-        center = int(used_rows * (k + 0.5) / samples)
-        b0 = max(0, min(used_rows - TILE, center - TILE // 2))
-        b1 = min(used_rows, b0 + TILE)
+        center = lo + int(span * (k + 0.5) / samples)
+        b0 = max(lo, min(hi - TILE, center - TILE // 2))
+        b1 = min(hi, b0 + TILE)
         if b1 <= b0:
             continue
         band = _render_band(placements, b0, b1, width_px, cache)
@@ -292,6 +297,145 @@ def _write_tiff(path: Path, roll: RollLayout, s0: int, s1: int, width_px: int,
             except OSError:
                 pass
     return path, number
+
+
+def _plan_range_segments(roll: RollLayout, s0: int, s1: int,
+                         max_rows: int) -> List[Tuple[int, int, bool]]:
+    """把已指定的 [s0, s1) 区间按单文件上限继续分段。
+
+    区间两端由用户按组合切缝选定，本身不压图稿；中间因文件过大追加的
+    切点优先落在空档上，找不到空档才允许穿过图稿并给出提示。
+    """
+    segs: List[Tuple[int, int, bool]] = []
+    start = s0
+    while start < s1:
+        if s1 - start <= max_rows:
+            segs.append((start, s1, False))
+            break
+        limit = start + max_rows
+        slack = int(min(GAP_SEARCH_SLACK_CM * PX_PER_CM, max_rows * 0.15))
+        min_len = max(1, int(max_rows * 0.5))
+        cut = _find_gap_cut(roll, max(start + min_len, limit - slack), limit)
+        if cut is not None and cut > start:
+            segs.append((start, cut, False))
+            start = cut
+        else:
+            segs.append((start, limit, True))
+            start = limit
+    return segs
+
+
+def export_roll_slice(layout: LayoutResult, roll_index: int,
+                      start_cm: float, end_cm: float, out_base: Path,
+                      compression: str = "lzw",
+                      max_file_bytes: int = MAX_FILE_BYTES,
+                      progress: Optional[Callable[[float, str], None]] = None,
+                      cancel: Optional[Callable[[], bool]] = None) -> ExportResult:
+    """只导出某一卷 [start_cm, end_cm) 这一段（尾料节选打印）。
+
+    两个端点必须是整幅横切缝，保证不剪断任何图稿；因此这一段可以独立
+    打印到等长的余料上。横向仍按整卷宽输出。
+    """
+    roll = next((r for r in layout.rolls if r.index == roll_index), None)
+    if roll is None:
+        raise ValueError("找不到第 %d 卷，无法节选导出。" % roll_index)
+    if not roll.placements:
+        raise ValueError("第 %d 卷没有可导出的图稿。" % roll_index)
+
+    width_px = int(round(roll.width_cm * PX_PER_CM))
+    used_rows = _roll_used_rows(roll)
+    s0 = max(0, int(round(start_cm * PX_PER_CM)))
+    s1 = min(used_rows, int(round(end_cm * PX_PER_CM)))
+    if s1 - s0 < 1:
+        raise ValueError("节选长度过短，无法导出。")
+    # 用原始厘米坐标校验切缝：像素行换算会带来 <0.01mm 的往返误差，
+    # 不能拿换算后的 y 去和 1e-6 cm 的容差比较。
+    for cut_cm in (start_cm, end_cm):
+        for p in roll.placements:
+            if p.y_cm + 1e-4 < cut_cm < p.bottom_cm - 1e-4:
+                raise ValueError(
+                    "节选边界 %.1f mm 处有图稿跨越，不能裁切，请重新选择组合。"
+                    % (cut_cm * 10.0))
+
+    row_bytes = width_px * 3
+    max_rows = max(1, int((max_file_bytes - 2_000_000) // row_bytes))
+    comp = None
+    if compression in ("lzw", "LZW"):
+        comp = "lzw"
+    elif compression in ("deflate", "zip", "zlib", "ZIP"):
+        comp = "zlib"
+
+    out_base = Path(out_base)
+    if out_base.suffix.lower() in (".tif", ".tiff"):
+        out_base = out_base.with_suffix("")
+    out_base.parent.mkdir(parents=True, exist_ok=True)
+
+    slice_placements = [p for p in roll.placements
+                        if p.bottom_cm > start_cm + 1e-6 and p.y_cm < end_cm - 1e-6]
+    missing: List[str] = []
+    for p in slice_placements:
+        if not p.item.content_sha256:
+            continue
+        try:
+            actual = file_sha256(p.item.path)
+        except OSError:
+            if str(p.item.path) not in missing:
+                missing.append(str(p.item.path))
+            continue
+        if actual != p.item.content_sha256:
+            raise ValueError("图稿已变化，请重新选择并排版：%s" % p.item.path)
+    if missing:
+        raise ValueError(
+            "以下 %d 张图稿的源文件无法读取，导出已停止：\n%s\n\n"
+            "请恢复文件后重试。" % (len(missing), "\n".join(missing)))
+
+    cache = _ImageCache(expected={str(p.item.path): p.item.content_sha256
+                                  for p in slice_placements})
+    fit_rows = max_rows
+    if comp is not None and s1 - s0 > max_rows:
+        bytes_per_row = _estimate_bytes_per_row(
+            roll, used_rows, width_px, cache, comp, start_row=s0, end_row=s1)
+        fit_rows = max(1, int(max_file_bytes * 0.95 / bytes_per_row))
+    segs = _plan_range_segments(roll, s0, s1, fit_rows)
+
+    files: List[ExportedFile] = []
+    segments: List[SegmentInfo] = []
+    warnings: List[str] = []
+    total_rows = s1 - s0
+    done_rows = 0
+
+    def on_rows(rows):
+        nonlocal done_rows
+        done_rows += rows
+        if progress:
+            progress(min(done_rows / total_rows if total_rows else 1.0, 1.0),
+                     "正在写入节选（%d 行 / 共 %d 行）" % (done_rows, total_rows))
+
+    next_number = 1
+    for si, (a0, a1, cut_through) in enumerate(segs, start=1):
+        path, number = _write_tiff(
+            out_base, roll, a0, a1, width_px, cache, comp,
+            "AutoLayoutTool roll %d combination slice %d/%d 150dpi"
+            % (roll.index, si, len(segs)),
+            on_rows, cancel, next_number)
+        next_number = number + 1
+        files.append(ExportedFile(
+            path=path, roll_index=roll.index, segment_index=si,
+            segment_count=len(segs), width_px=width_px, height_px=a1 - a0,
+            size_bytes=path.stat().st_size, cut_through_image=cut_through,
+        ))
+        segments.append(SegmentInfo(
+            roll_index=roll.index, segment_index=si, segment_count=len(segs),
+            start_row=a0, end_row=a1, cut_through_image=cut_through,
+        ))
+        if cut_through:
+            warnings.append(
+                "节选因单文件大小上限在 %.1f mm 处切开，该处图稿会被分成两段打印。"
+                % (a1 / PX_PER_CM * 10.0))
+        if progress:
+            progress(min(done_rows / total_rows if total_rows else 1.0, 1.0),
+                     "已完成节选第 %d 段" % si)
+    return ExportResult(files=files, segments=segments, warnings=warnings)
 
 
 def export_layout(layout: LayoutResult, out_base: Path,

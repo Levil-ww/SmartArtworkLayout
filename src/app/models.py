@@ -110,6 +110,28 @@ class Placement:
 
 
 @dataclass
+class Combination:
+    """一整幅可横切的排版组合：上下边界都是不压住任何图稿的整幅横切线。
+
+    多个组合首尾相接组成整版；任一组合（或连续几个组合）都能单独裁下来
+    打印，用于消耗卷尾余料。
+    """
+
+    index: int                 # 从 1 开始
+    start_cm: float
+    end_cm: float
+    count: int                 # 组合内图稿张数
+
+    @property
+    def length_cm(self) -> float:
+        return round(self.end_cm - self.start_cm, 2)
+
+    @property
+    def length_mm(self) -> float:
+        return round(self.length_cm * 10.0, 1)
+
+
+@dataclass
 class RollLayout:
     index: int
     width_cm: float
@@ -179,6 +201,52 @@ class RollLayout:
 
     def placements_sorted(self) -> List[Placement]:
         return sorted(self.placements, key=lambda p: (p.y_cm, p.x_cm, p.item.index))
+
+    def seam_positions_cm(self) -> List[float]:
+        """返回可整幅横切的位置（cm），含卷头 0 与用布末尾。
+
+        某个 y 只有完全不压住任何图稿（没有任何图稿跨越它）时才是合法切缝；
+        这样切下来的一段可以直接拿去单独打印，不会把图稿剪断。
+        """
+        if not self.placements:
+            return [0.0]
+        cand = {0.0, round(self.used_length_cm, 2)}
+        for p in self.placements:
+            cand.add(round(p.y_cm, 2))
+            cand.add(round(p.bottom_cm, 2))
+        seams: List[float] = []
+        for y in sorted(cand):
+            if y < -1e-6 or y > self.used_length_cm + 1e-6:
+                continue
+            if any(p.y_cm + 1e-6 < y < p.bottom_cm - 1e-6 for p in self.placements):
+                continue
+            if not seams or y - seams[-1] > 1e-6:
+                seams.append(y)
+        return seams
+
+    def combinations(self, min_length_cm: float = 5.0) -> List[Combination]:
+        """按整幅切缝把本卷拆成首尾相接的组合列表。
+
+        min_length_cm 只用于合并切缝间过短的碎片（例如两个紧邻切缝之间的
+        一条 3mm 间距带），不会移动任何切缝位置，因此合并后的组合仍然可切。
+        """
+        seams = self.seam_positions_cm()
+        if len(seams) < 2:
+            return []
+        raw = [(a, b) for a, b in zip(seams, seams[1:]) if b - a > 1e-6]
+        merged: List[List[float]] = []
+        for a, b in raw:
+            if merged and (b - a < min_length_cm or merged[-1][1] - merged[-1][0] < min_length_cm):
+                merged[-1][1] = b
+            else:
+                merged.append([a, b])
+        out: List[Combination] = []
+        for i, (a, b) in enumerate(merged, start=1):
+            count = sum(1 for p in self.placements
+                        if a - 1e-6 <= (p.y_cm + p.bottom_cm) / 2.0 < b + 1e-6)
+            out.append(Combination(index=i, start_cm=round(a, 2),
+                                   end_cm=round(b, 2), count=count))
+        return out
 
 
 @dataclass
