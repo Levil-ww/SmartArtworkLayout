@@ -474,33 +474,9 @@ class LayoutResult:
 
     @property
     def overall_utilization(self) -> float:
-        """按真实耗料长度计算的综合利用率。
-
-        多页模式：中间页导出时按整页长落盘，排不满的部分也已消耗，所以分母
-        用各页 max_length_cm（末页已在出卷时截为实际用布）。若仍按各页排入
-        长度相加，会出现「新一次把中间页排得更满、相加数字反而变大」的错觉。
-        多卷模式：各卷独立消耗，按各卷实际用布长度计。
-        """
-        if self.page_mode:
-            used = sum(r.width_cm * r.max_length_cm for r in self.rolls)
-        else:
-            used = sum(r.width_cm * r.used_length_cm for r in self.rolls)
+        """按实际用布长度计算的综合利用率。"""
+        used = sum(r.width_cm * r.used_length_cm for r in self.rolls)
         return (self.packed_area_cm2 / used) if used > 0 else 0.0
-
-    @property
-    def material_length_cm(self) -> float:
-        """真实耗料长度：多页模式中间页按整页长计、末页按实际用布；多卷为各卷之和。"""
-        if self.page_mode:
-            return sum(r.max_length_cm for r in self.rolls)
-        return sum(r.used_length_cm for r in self.rolls)
-
-    def roll_utilization(self, roll: "RollLayout") -> float:
-        """用于展示的单页/单卷利用率。
-
-        多页模式按该页真实耗料算（中间页=整页长，末页=实际用布），与实际用料
-        一致；多卷模式按该卷实际用布长度算。
-        """
-        return roll.utilization_full if self.page_mode else roll.utilization_used
 
     @property
     def total_used_length_cm(self) -> float:
