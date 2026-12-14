@@ -1815,12 +1815,6 @@ class MainWindow(QMainWindow):
         self.btn_cancel.setVisible(False)
         self.btn_cancel.clicked.connect(self._cancel_export)
         bottom.addWidget(self.btn_cancel)
-        # 放在底部状态栏：只占一行且不挤压顶部工具条；仅排版进行中显示。
-        self.btn_stop_layout = QPushButton("停止并采用最优")
-        self.btn_stop_layout.setToolTip("结束当前自动搜索，立即采用已找到的最佳方案")
-        self.btn_stop_layout.setVisible(False)
-        self.btn_stop_layout.clicked.connect(self.stop_layout)
-        bottom.addWidget(self.btn_stop_layout)
         bottom.addWidget(self.progress)
         root.addLayout(bottom)
 
@@ -2281,9 +2275,6 @@ class MainWindow(QMainWindow):
                                               single_roll=not page_mode, continuous=continuous,
                                               page_mode=page_mode,
                                               cpsat_cutting=self.chk_cpsat.isChecked())
-        # 排版结束后自行收敛；中途可点「停止并采用最优」提前采用最佳方案。
-        self.btn_stop_layout.setVisible(True)
-        self.btn_stop_layout.setEnabled(True)
         self.layout_worker.progress.connect(self.lbl_status.setText)
         if continuous:
             self.layout_worker.preview.connect(self._show_layout_preview)
@@ -2296,12 +2287,6 @@ class MainWindow(QMainWindow):
         self.canvas.set_layout(layout)
         self.lbl_report_summary.setText(
             '当前可用方案：%d 页/卷，%d 张；正在继续优化' % (len(layout.rolls), layout.packed_count))
-
-    def stop_layout(self):
-        if self.layout_worker is not None and self.layout_worker.isRunning():
-            self.layout_worker.stop_event.set()
-            self.btn_stop_layout.setEnabled(False)
-            self.lbl_status.setText('正在完成当前轮，随后采用最佳方案…')
 
     def _on_layout_worker_done(self, layout: LayoutResult):
         """排版线程完成后，把之前上传的补图重新填回卷内空档。"""
@@ -2320,7 +2305,6 @@ class MainWindow(QMainWindow):
             % (result.filler_packed_count, len(fillers)))
 
     def _layout_done(self, layout: LayoutResult, post_checks: bool = True):
-        self.btn_stop_layout.setVisible(False)
         self._set_busy(False)
         self.progress.setVisible(False)
         self.progress.setRange(0, 100)
@@ -2412,7 +2396,6 @@ class MainWindow(QMainWindow):
 
     def _layout_failed(self, msg: str):
         self._pending_fillers = []
-        self.btn_stop_layout.setVisible(False)
         self._set_busy(False)
         self.progress.setVisible(False)
         self.progress.setRange(0, 100)
