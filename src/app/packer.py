@@ -4930,7 +4930,8 @@ def _polish_compact_chain(packed: _PackResult, W: int, L: int, gap: int,
     build_layout 内部这些阶段的预算是按比例摊薄的（≤60 张时整列右移只有约
     2 秒、长条配对约 4 秒），在最终布局上往往一个都撞不到；收尾单独给一段
     预算重跑，能继续把整列右移 + 上方回压、长条与小图重新配对这类改动找出来。
-    实测 26121136(37 张/144cm) 收尾 CP-SAT 后 1960.59cm，本链 40 秒 → 1952.90cm。
+    实测 26121136(37 张/144cm)：截图那版 1968.68cm 可再省 3~7cm（端到端
+    约 1963cm），收益随 CP-SAT 求解的逐次随机性浮动。
     每段都只接受张数不变、合法且用布严格变短的结果，因此不会让结果退化。
     """
     if budget_sec <= 0 or len(packed.placements) < 3:
@@ -4944,7 +4945,7 @@ def _polish_compact_chain(packed: _PackResult, W: int, L: int, gap: int,
 
     stages = (
         (_improve_shift_right, 0.30),
-        (_improve_long_small, 0.30),
+        (_improve_long_small, 0.35),
         (_improve_interior, 0.25),
         (_improve_fill, 0.10),
     )

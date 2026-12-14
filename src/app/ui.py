@@ -105,9 +105,9 @@ from .pages import build_fixed_pages
 # 再延长没有收益；只在自动搜索且结果为单页时启用。
 _POLISH_BUDGET_SEC = 60.0
 # 收尾局部压实的预算（秒）：build_layout 内部整列右移/长条配对只分到 2~4 秒，
-# 最终布局上重跑一轮还能再咬合。实测 26121136(37 张/144cm) 40 秒可再从
-# 1960.59cm 压到 1952.90cm；只接受用布严格变短的结果，不会让结果变差。
-_POLISH_CHAIN_BUDGET_SEC = 40.0
+# 最终布局上重跑一轮还能再咬合。实测 26121136(37 张/144cm) 可再省 5~8cm
+# （截图那版布局 1968.68cm → 1961.46cm）；只接受用布严格变短的结果，不会变差。
+_POLISH_CHAIN_BUDGET_SEC = 50.0
 
 
 def _polish_final(scan: ScanResult, result: LayoutResult, gap_cm: float, stop_event,
