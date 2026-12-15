@@ -1544,7 +1544,7 @@ class MainWindow(QMainWindow):
         row2.setSpacing(6)
         row2.addWidget(QLabel("卷宽"))
         self.combo_width = QComboBox()
-        self.combo_width.addItems(["1440 mm", "1620 mm"])
+        self.combo_width.addItems(["1440 mm", "1441 mm", "1620 mm", "1625 mm"])
         self.combo_width.setEditable(True)
         self.combo_width.setFixedWidth(100)
         saved_width = QSettings("AutoLayoutTool", "图稿自动智能排版").value("roll_width", "1440 mm", type=str)
