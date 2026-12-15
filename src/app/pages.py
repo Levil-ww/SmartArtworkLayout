@@ -1165,7 +1165,13 @@ def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec
         pages = refine_blocks(pages, width_cm, page_cm, gap_cm,
                               deadline if strict_budget and not ENABLE_DETERMINISTIC else None,
                               rounds=4 if budget_sec >= 20 else 1)
-        if budget_sec >= 20 and len(dynamic_items) >= 6:
+        # wide 轮只在预算富余时执行：strict_budget 下若剩余时间不足以支撑
+        # 至少一轮 wide 重组（约 5 秒），跳过以守住本轮 deadline；非 strict 的
+        # 深挖首轮（deadline 为 None）不受此限制。wide 轮只接受严格更短的结果，
+        # 跳过它不会让结果变差，只是放弃可能的额外收益。
+        use_deadline = strict_budget and not ENABLE_DETERMINISTIC and deadline is not None
+        wide_ok = (not use_deadline) or (deadline - time.monotonic() >= 5.0)
+        if budget_sec >= 20 and len(dynamic_items) >= 6 and wide_ok:
             if progress:
                 progress("正在扩大重排范围并比较实际用布…")
             pages = refine_blocks(pages, width_cm, page_cm, gap_cm,
