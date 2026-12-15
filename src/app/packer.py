@@ -54,6 +54,47 @@ ENABLE_SPINE_WRAP = os.environ.get("AUTOLAYOUT_SPINE_WRAP", "").strip() == "1"
 # 不挤占主流程预算，因此开启不会让原有结果变差。
 _CPSAT_CUTTING_BUDGET = 10.0
 
+# 归档/复现模式（默认关闭，仅用于验收与问题复现）：
+#   set AUTOLAYOUT_DETERMINISTIC=1
+# 开启后：
+#   - 所有「按墙钟截止」的优化阶段改为按名义预算换算的固定迭代数；
+#   - CP-SAT 固定 random_seed、num_search_workers=1，时限改用
+#     max_deterministic_time（max_time_in_seconds 仅作安全阀）；
+#   - 「剩余预算」按名义值计算，不让真实耗时参与控制流。
+# 同一输入多次运行结果逐 placement 一致；代价是耗时可能高于交互模式。
+ENABLE_DETERMINISTIC = os.environ.get("AUTOLAYOUT_DETERMINISTIC", "").strip() == "1"
+# 归档模式的 CP-SAT 固定种子（沿用排查实验的取值）
+_DET_CPSAT_SEED = 20261214
+# 归档模式的 CP-SAT 确定性时限：每 1 秒名义预算折合 0.15，夹在 [1, 6] 之间
+# （上限沿用 D2 实验值，避免单 worker 在大模型上耗时失控）
+_DET_TIME_MIN = 1.0
+_DET_TIME_MAX = 6.0
+
+
+def _det_iters(budget_sec: float, count: int, per_sec: float, cap: int) -> int:
+    """归档模式：把名义预算换算成固定迭代次数。
+
+    预算按 0.5 秒量化（消除浮点尾差），再按图稿数折减（图越多单轮越慢），
+    因此同一预算 + 同一输入必然得到同一个迭代数，不受机器负载影响。
+    """
+    q = math.floor(max(0.0, budget_sec) * 2.0 + 0.5) / 2.0
+    scale = 20.0 / max(20.0, float(count)) if count > 0 else 1.0
+    return max(1, min(cap, int(q * per_sec * scale)))
+
+
+def _det_time(budget_sec: float) -> float:
+    """归档模式：把名义预算换算成 CP-SAT 的确定性时限（按 0.5 秒量化）。"""
+    q = math.floor(max(0.0, budget_sec) * 2.0 + 0.5) / 2.0
+    return min(_DET_TIME_MAX, max(_DET_TIME_MIN, q * 0.15))
+
+
+def _det_stop(it: int, cap: Optional[int], deadline: float,
+              clock: Callable[[], float] = time.monotonic) -> bool:
+    """优化循环停止判定：归档模式看固定迭代数，普通模式看墙钟截止。"""
+    if cap is not None:
+        return it >= cap
+    return clock() >= deadline
+
 
 def _bump_trials(n: int = 1) -> None:
     _tls.trials = getattr(_tls, "trials", 0) + n
@@ -1752,11 +1793,15 @@ def _exchange_remaining(roll: _PackResult, remaining: List[_ItemRect],
                         W: int, L: int, gap: int, budget_sec: float) -> _PackResult:
     """移除一张已排图后，把剩余图和移除图重新放入空档，保留面积更大的方案。"""
     deadline = time.monotonic() + max(0.0, budget_sec)
+    det_cap = (_det_iters(budget_sec, len(roll.placements), 4.0, 200)
+               if ENABLE_DETERMINISTIC else None)
     best = roll
-    while time.monotonic() < deadline:
+    it = 0
+    while not _det_stop(it, det_cap, deadline):
+        it += 1
         improved = False
         for old in sorted(best.placements, key=lambda p: p.w * p.h):
-            if time.monotonic() >= deadline:
+            if not ENABLE_DETERMINISTIC and time.monotonic() >= deadline:
                 break
             fixed = [p for p in best.placements if p is not old]
             pool = list(remaining) + [_ItemRect(old.item, cm_to_units(old.item.actual_w_cm),
@@ -1775,8 +1820,12 @@ def _exchange_neighborhood(roll: _PackResult, remaining: List[_ItemRect],
                            W: int, L: int, gap: int, budget_sec: float) -> _PackResult:
     """拆出相邻图稿，与未排图一起试排；只接受面积或张数的提升。"""
     deadline = time.monotonic() + max(0.0, budget_sec)
+    det_cap = (_det_iters(budget_sec, len(roll.placements), 2.0, 100)
+               if ENABLE_DETERMINISTIC else None)
     best = roll
-    while time.monotonic() < deadline:
+    it = 0
+    while not _det_stop(it, det_cap, deadline):
+        it += 1
         placed_ids = {id(p.item) for p in best.placements}
         missing = [r for r in remaining if id(r.item) not in placed_ids]
         if not missing:
@@ -1786,7 +1835,9 @@ def _exchange_neighborhood(roll: _PackResult, remaining: List[_ItemRect],
             neighbors = sorted((p for p in best.placements if p is not anchor),
                                key=lambda p: abs((p.y + p.h / 2) - (anchor.y + anchor.h / 2)))
             for count in (2, 3, 4):
-                if time.monotonic() >= deadline or len(neighbors) < count - 1:
+                if len(neighbors) < count - 1:
+                    break
+                if not ENABLE_DETERMINISTIC and time.monotonic() >= deadline:
                     break
                 removed = [anchor] + neighbors[:count - 1]
                 ids = {id(p) for p in removed}
@@ -1802,7 +1853,7 @@ def _exchange_neighborhood(roll: _PackResult, remaining: List[_ItemRect],
                     best = trial
                     improved = True
                     break
-            if improved or time.monotonic() >= deadline:
+            if improved or (not ENABLE_DETERMINISTIC and time.monotonic() >= deadline):
                 break
         if not improved:
             break
@@ -2217,7 +2268,11 @@ def _lns_improve(packed_rolls: List[_PackResult], rect_by_id: dict,
     stale = 0
     patience = 60
 
-    while stale < patience and time.time() < deadline:
+    det_cap = (_det_iters(budget_sec, sum(len(s) for s in sets), 10.0, 3000)
+               if ENABLE_DETERMINISTIC else None)
+    _det_it = 0
+    while stale < patience and not _det_stop(_det_it, det_cap, deadline, time.time):
+        _det_it += 1
         trials += 1
         ss = [list(s) for s in best_sets]
         r = rng.randrange(len(ss))
@@ -2301,7 +2356,8 @@ def _lns_improve(packed_rolls: List[_PackResult], rect_by_id: dict,
 
 
 def _lns_roll(roll: _PackResult, rect_by_id: dict, W: int, L: int, gap: int,
-              deadline: float, seed: int = 20261125) -> Optional[_PackResult]:
+              deadline: float, seed: int = 20261125,
+              budget_sec: Optional[float] = None) -> Optional[_PackResult]:
     """卷内拆解重排：撤出少量图再用最优落点放回，接受更短的用布长度。
 
     单卷批次没有跨卷可搬，靠这一步做「卷内腾挪」：把压在下方的图撤出来，
@@ -2314,7 +2370,12 @@ def _lns_roll(roll: _PackResult, rect_by_id: dict, W: int, L: int, gap: int,
     cur = roll
     best_used = roll.used_height
     stale = 0
-    while time.time() < deadline and stale < 240:
+    # 归档模式：按名义预算换算固定轮数（budget_sec 由调用方传入）
+    det_cap = (_det_iters(budget_sec or 0.0, n, 8.0, 1000)
+               if ENABLE_DETERMINISTIC else None)
+    it = 0
+    while stale < 240 and not _det_stop(it, det_cap, deadline, time.time):
+        it += 1
         ps = cur.placements
         k = rng.randint(2, min(6, max(2, n // 3)))
         if rng.random() < 0.65:
@@ -2386,7 +2447,11 @@ def _improve_lns_deep(roll: _PackResult, rects: List[_ItemRect], W: int, L: int,
     rng = random.Random(seed)
     deadline = time.time() + budget_sec
     stale = 0
-    while time.time() < deadline:
+    det_cap = (_det_iters(budget_sec, len(start_placements), 5.0, 1000)
+               if ENABLE_DETERMINISTIC else None)
+    it = 0
+    while not _det_stop(it, det_cap, deadline, time.time):
+        it += 1
         kind = rng.random()
         if kind < 0.45:
             # 顶部横带：撤掉压在最高处的一段，直接针对决定用布长度的结构
@@ -2531,7 +2596,8 @@ def _layout_sig_seed(sig) -> int:
 
 def _lns_best_roll(bases: List[_PackResult], rect_by_id: dict,
                    W: int, L: int, gap: int, deadline: float,
-                   top: int = 3) -> Optional[_PackResult]:
+                   top: int = 3,
+                   budget_sec: Optional[float] = None) -> Optional[_PackResult]:
     """对若干个候选首卷分别做卷内拆解重排，取用布最短者。
 
     只看一个起点时，卷内局部搜索容易停在不同终点：起点稍短不代表结果更短，
@@ -2563,7 +2629,9 @@ def _lns_best_roll(bases: List[_PackResult], rect_by_id: dict,
                key=lambda r: (-r.packed_area, -len(r.placements),
                               r.used_height))
     for bi, (sig, base) in enumerate(uniq):
-        left = deadline - time.time()
+        # 归档模式：剩余预算按名义值（不扣已耗时），各起点分到的轮数固定
+        left = (max(0.0, budget_sec or 0.0) if ENABLE_DETERMINISTIC
+                else deadline - time.time())
         if left <= 0.05:
             break
         # 每个起点限时重排；按剩余预算均分给还没轮到的起点，预算越大每个起点
@@ -2572,7 +2640,8 @@ def _lns_best_roll(bases: List[_PackResult], rect_by_id: dict,
         slot = max(2.5, left / max(1, len(uniq) - bi))
         slice_end = min(deadline, time.time() + slot)
         better = _lns_roll(base, rect_by_id, W, L, gap, slice_end,
-                           seed=20261125 + _layout_sig_seed(sig) % 100000)
+                           seed=20261125 + _layout_sig_seed(sig) % 100000,
+                           budget_sec=slot)
         if better is None:
             continue
         if (-better.packed_area, -len(better.placements), better.used_height) < \
@@ -2836,7 +2905,9 @@ def _pack_single_roll(rects: List[_ItemRect], W: int, L: int, gap: int,
             best = res
 
     # 多卷搜索的首卷 + 结构各试一次（车道装满优先；全装下时车道口径相同，不必重复）
-    lane_deadline = seed_deadline if budget_sec > 0 else None
+    # 归档模式不传墙钟截止：这些构造候选都完整跑完，次数由集合本身决定
+    lane_deadline = (None if ENABLE_DETERMINISTIC
+                     else (seed_deadline if budget_sec > 0 else None))
     consider(seed_roll)
     consider(_pack_roll_lanes(rects, W, L, gap, 1, prefer_count=True,
                               deadline=lane_deadline))
@@ -2943,7 +3014,18 @@ def _pack_single_roll(rects: List[_ItemRect], W: int, L: int, gap: int,
     # - _search_first_roll：fill_only 口径，偏重装满
     all_fit = best is not None and not best.unplaced
     seed_off = 5
-    while budget_sec > 0 and time.time() < seed_deadline and not _out_of_time():
+    # 归档模式：随机起点组数按名义预算换算成固定值，不用墙钟判断还能跑几组
+    det_groups = (_det_iters(budget_sec, len(rects), 2.0, 120)
+                  if ENABLE_DETERMINISTIC else None)
+    group_i = 0
+    while True:
+        if det_groups is not None:
+            if group_i >= det_groups:
+                break
+        elif not (budget_sec > 0 and time.time() < seed_deadline
+                  and not _out_of_time()):
+            break
+        group_i += 1
         if progress:
             progress("单卷试排：第 %d 组随机起点…" % (seed_off))
         # 交替试两种策略：_pack_roll 侧重结构质量，_search_first_roll 侧重装满。
@@ -2961,13 +3043,14 @@ def _pack_single_roll(rects: List[_ItemRect], W: int, L: int, gap: int,
     # 卷内拆解重排：张数已定，继续压低用布长度（与多卷模式同一收尾步骤，
     # 避免单卷路径比多卷路径排得更松）。保留几个不同起点分别重排后取最短，
     # 防止「预算越大、起点的局部终点反而更差」。
-    if len(best.placements) >= 6 and deadline > time.time():
+    if len(best.placements) >= 6 and (ENABLE_DETERMINISTIC or deadline > time.time()):
         if progress:
             progress("单卷卷内优化：拆解重排，剩余 %.1f 秒…"
                      % max(0.0, deadline - time.time()))
         rect_by_id = {id(r.item): r for r in rects}
         before = best.used_height
-        better = _lns_best_roll(core, rect_by_id, W, L, gap, deadline)
+        better = _lns_best_roll(core, rect_by_id, W, L, gap, deadline,
+                                budget_sec=budget_sec)
         if better is not None and _layout_is_valid(better, W, L, gap) and \
                 (-better.packed_area, -len(better.placements), better.used_height) < \
                 (-best.packed_area, -len(best.placements), best.used_height):
@@ -3018,12 +3101,14 @@ def _choose_multi_rolls(candidates: List[ImageItem], W: int, L: int, gap: int,
     # 也不会把预算浪费在多卷试排上。
     # 探测阶段只占预算的一小部分：即使排不下全部图稿，后面的多策略试排仍要跑。
     probe_deadline = None
-    if budget_sec > 0:
+    if budget_sec > 0 and not ENABLE_DETERMINISTIC:
         probe_deadline = min(deadline, time.time() + max(0.5, budget_sec * 0.2))
     quick = _pack_roll_lanes(rects_all, W, L, gap, 1, prefer_count=True,
                              deadline=probe_deadline)
     if quick.placements and not quick.unplaced:
-        left = max(1.0, deadline - time.time())
+        # 归档模式：剩余预算按名义值传入，避免真实耗时影响单卷收尾
+        left = (max(1.0, budget_sec) if ENABLE_DETERMINISTIC
+                else max(1.0, deadline - time.time()))
         return [_pack_single_roll(rects_all, W, L, gap, left,
                                   progress, seed_roll=quick)], None
 
@@ -3032,7 +3117,7 @@ def _choose_multi_rolls(candidates: List[ImageItem], W: int, L: int, gap: int,
         out = []
         for i, strategy in enumerate(strategies):
             sub_deadline = None
-            if budget_sec > 0:
+            if budget_sec > 0 and not ENABLE_DETERMINISTIC:
                 # 各策略平分剩余预算，避免第一个策略把时间用完、其余策略直接跳过。
                 left = max(0.0, deadline - time.time())
                 sub_deadline = time.time() + max(0.5, left / (len(strategies) - i))
@@ -3052,7 +3137,8 @@ def _choose_multi_rolls(candidates: List[ImageItem], W: int, L: int, gap: int,
     one_roll_plans = [p for p in plans if len(p[4]) == 1]
     if (one_roll_plans
             and max(len(p[4][0].placements) for p in one_roll_plans) == len(candidates)):
-        left = max(1.0, deadline - time.time())
+        left = (max(1.0, budget_sec) if ENABLE_DETERMINISTIC
+                else max(1.0, deadline - time.time()))
         best_seed = min((p[4][0] for p in one_roll_plans),
                         key=lambda r: (-len(r.placements), r.used_height))
         merged = _pack_single_roll(rects_all, W, L, gap, left,
@@ -3073,7 +3159,11 @@ def _choose_multi_rolls(candidates: List[ImageItem], W: int, L: int, gap: int,
     phase1 = max(t0, deadline - reserve)
     limit = phase1 if single else min(phase1, t0 + budget_sec * 0.7)
     seed_off = 1
-    while budget_sec > 0 and time.time() + est_extra <= limit:
+    # 归档模式：多起点组数按名义预算换算成固定值
+    det_groups = (_det_iters(budget_sec, len(rects_all), 2.0, 120)
+                  if ENABLE_DETERMINISTIC else None)
+    while (seed_off <= det_groups if det_groups is not None
+           else (budget_sec > 0 and time.time() + est_extra <= limit)):
         if progress:
             progress("多起点试排：第 %d 组随机起点…" % (seed_off + 1))
         plans.extend(collect(seed_off, 0.5, ("maxrects",)))
@@ -3087,7 +3177,8 @@ def _choose_multi_rolls(candidates: List[ImageItem], W: int, L: int, gap: int,
         progress("已选定 %s 策略，共 %d 卷" % (names.get(strategy, strategy), len(packed_rolls)))
 
     # 回溯式拆解重排：在已选方案上继续做局部交换，时间预算内取更短者
-    remain = max(0.0, deadline - time.time()) if budget_sec > 0 else 0.0
+    remain = (max(0.0, budget_sec) if ENABLE_DETERMINISTIC
+              else max(0.0, deadline - time.time()) if budget_sec > 0 else 0.0)
     if packed_rolls and len(packed_rolls) >= 2 and remain > 0:
         if progress:
             progress("回溯搜索：拆解重排，剩余 %.1f 秒…" % remain)
@@ -3103,13 +3194,16 @@ def _choose_multi_rolls(candidates: List[ImageItem], W: int, L: int, gap: int,
 
     # 卷内 LNS：撤出少量图再重放，逐卷压低最长列（多卷批次的主要提升手段）
     for idx in range(len(packed_rolls)):
-        left = deadline - time.time()
+        # 归档模式：按名义预算均分给各卷，轮数固定
+        left = (max(0.0, budget_sec) if ENABLE_DETERMINISTIC
+                else deadline - time.time())
         if left <= 0.05:
             break
         slice_end = time.time() + left / (len(packed_rolls) - idx)
         before = packed_rolls[idx].used_height
         better = _lns_roll(packed_rolls[idx], rect_by_id, W, L, gap, slice_end,
-                           seed=20261125 + idx)
+                           seed=20261125 + idx,
+                           budget_sec=left / (len(packed_rolls) - idx))
         if better is not None:
             packed_rolls[idx] = better
             if progress:
@@ -3152,7 +3246,11 @@ def _improve_interior(roll: _PackResult, W: int, L: int, gap: int,
                            list(roll.unplaced), height)
 
     accept(_compact(current, W, L, gap))
-    while time.monotonic() < deadline:
+    det_cap = (_det_iters(budget_sec, len(roll.placements), 20.0, 2000)
+               if ENABLE_DETERMINISTIC else None)
+    it = 0
+    while not _det_stop(it, det_cap, deadline):
+        it += 1
         placements = [Placement(p.item, units_to_cm(p.x), units_to_cm(p.y),
                                 units_to_cm(p.w), units_to_cm(p.h), p.rotated)
                       for p in current]
@@ -3229,7 +3327,11 @@ def _improve_fill(roll: _PackResult, W: int, L: int, gap: int,
 
     stale = 0
     no_fit = 0
-    while time.monotonic() < deadline and stale < 120:
+    det_cap = (_det_iters(budget_sec, len(roll.placements), 10.0, 1000)
+               if ENABLE_DETERMINISTIC else None)
+    it = 0
+    while stale < 120 and not _det_stop(it, det_cap, deadline):
+        it += 1
         h_cur = max((p.y + p.h for p in current), default=0)
         if h_cur <= 0:
             break
@@ -3327,8 +3429,11 @@ def _improve_orientation(roll: _PackResult, W: int, L: int, gap: int,
     best_h = max((p.y + p.h for p in roll.placements), default=0)
     # 面积大者优先：翻大图对整卷高度影响最大，先试收益最高的
     order = sorted(roll.placements, key=lambda q: -(q.w * q.h))
-    for p0 in order:
-        if time.monotonic() >= deadline:
+    det_cap = (_det_iters(budget_sec, len(roll.placements), 10.0, 500)
+               if ENABLE_DETERMINISTIC else None)
+    for idx, p0 in enumerate(order):
+        if (idx >= det_cap if det_cap is not None
+                else time.monotonic() >= deadline):
             break
         cur = next((q for q in best.placements if q.item is p0.item), None)
         if cur is None or cur.w == cur.h:
@@ -3438,8 +3543,16 @@ def _improve_cpsat(roll: _PackResult, W: int, L: int, gap: int,
     model.Minimize(height)
     model.AddHint(height, limit)
     solver = cp_model.CpSolver()
-    solver.parameters.max_time_in_seconds = budget_sec
-    solver.parameters.num_search_workers = workers
+    if ENABLE_DETERMINISTIC:
+        # 归档模式：固定种子 + 单 worker + 确定性时限（墙钟只作安全阀），
+        # 使同一模型的搜索轨迹与机器负载无关。
+        solver.parameters.random_seed = _DET_CPSAT_SEED
+        solver.parameters.num_search_workers = 1
+        solver.parameters.max_time_in_seconds = 600.0
+        solver.parameters.max_deterministic_time = _det_time(budget_sec)
+    else:
+        solver.parameters.max_time_in_seconds = budget_sec
+        solver.parameters.num_search_workers = workers
     status = solver.Solve(model)
     if status not in (cp_model.FEASIBLE, cp_model.OPTIMAL):
         return roll
@@ -3602,8 +3715,13 @@ def _improve_cpsat_neighborhood(roll: _PackResult, W: int, L: int, gap: int,
     solve_seq = 0
     active_cap = max(4, min(28, int(max_active)))
 
-    while time.monotonic() < deadline:
-        remaining = deadline - time.monotonic()
+    det_cap = (_det_iters(budget_sec, len(roll.placements), 1.5, 8)
+               if ENABLE_DETERMINISTIC else None)
+    it = 0
+    while not _det_stop(it, det_cap, deadline):
+        it += 1
+        # 归档模式：每次子问题的时限按名义预算固定，不用墙钟剩余
+        remaining = budget_sec if ENABLE_DETERMINISTIC else deadline - time.monotonic()
         if remaining <= 0.05:
             break
         placements = list(current.placements)
@@ -3677,8 +3795,14 @@ def _improve_cpsat_neighborhood(roll: _PackResult, W: int, L: int, gap: int,
             model.Minimize(height)
             model.AddHint(height, limit)
             solver = cp_model.CpSolver()
-            solver.parameters.max_time_in_seconds = max(0.4, min(3.0, remaining * 0.7))
-            solver.parameters.num_search_workers = 4
+            if ENABLE_DETERMINISTIC:
+                # 归档模式：子问题用固定确定性时限 + 单 worker
+                solver.parameters.max_time_in_seconds = 600.0
+                solver.parameters.max_deterministic_time = _det_time(remaining)
+                solver.parameters.num_search_workers = 1
+            else:
+                solver.parameters.max_time_in_seconds = max(0.4, min(3.0, remaining * 0.7))
+                solver.parameters.num_search_workers = 4
             solver.parameters.random_seed = (seed + solve_seq * 7919) % 100000
             try:
                 status = solver.Solve(model)
@@ -3838,8 +3962,15 @@ def _improve_cpsat_divide_from_rects(rects: List[_ItemRect], W: int, L: int, gap
         model.AddNoOverlap2D(xs, ys)
         model.Minimize(h_var)
         solver = cp_model.CpSolver()
-        solver.parameters.max_time_in_seconds = group_budget
-        solver.parameters.num_search_workers = 8
+        if ENABLE_DETERMINISTIC:
+            # 归档模式：分组子问题同样用固定种子、单 worker、确定性时限
+            solver.parameters.random_seed = _DET_CPSAT_SEED
+            solver.parameters.num_search_workers = 1
+            solver.parameters.max_time_in_seconds = 600.0
+            solver.parameters.max_deterministic_time = _det_time(group_budget)
+        else:
+            solver.parameters.max_time_in_seconds = group_budget
+            solver.parameters.num_search_workers = 8
         status = solver.Solve(model)
         cur_pls = None
         cur_h = None
@@ -3879,7 +4010,11 @@ def _improve_long_small(roll: _PackResult, W: int, L: int, gap: int,
     rng = random.Random(603)
     best = roll
     current = list(roll.placements)
-    while time.monotonic() < deadline:
+    det_cap = (_det_iters(budget_sec, len(roll.placements), 5.0, 1000)
+               if ENABLE_DETERMINISTIC else None)
+    it = 0
+    while not _det_stop(it, det_cap, deadline):
+        it += 1
         longs = [p for p in current if max(p.w, p.h) >= 2 * min(p.w, p.h)
                  and max(p.w, p.h) >= W * 0.65]
         smalls = sorted((p for p in current if p not in longs), key=lambda p: -p.y)
@@ -4104,7 +4239,11 @@ def _improve_combine_long_gap(roll: _PackResult, W: int, L: int, gap: int,
                 and units_to_cm(fw) < 6)
 
     stale = 0
-    while time.monotonic() < deadline and stale < 10:
+    det_cap = (_det_iters(budget_sec, len(roll.placements), 10.0, 500)
+               if ENABLE_DETERMINISTIC else None)
+    it = 0
+    while stale < 10 and not _det_stop(it, det_cap, deadline):
+        it += 1
         h_cur = max((q.y + q.h for q in current), default=0)
         if h_cur <= 0:
             break
@@ -4118,7 +4257,7 @@ def _improve_combine_long_gap(roll: _PackResult, W: int, L: int, gap: int,
             break
         improved = False
         for gx, gy, gw, gh in gaps[:12]:
-            if time.monotonic() >= deadline:
+            if not ENABLE_DETERMINISTIC and time.monotonic() >= deadline:
                 break
             cands = []
             for q in current:
@@ -4257,7 +4396,7 @@ def _improve_shift_right(roll: _PackResult, W: int, L: int, gap: int,
         best_trial_height = None
         for seq in trials:
             for mode in ("bssf", "bl", "baf"):
-                if time.monotonic() >= deadline:
+                if not ENABLE_DETERMINISTIC and time.monotonic() >= deadline:
                     return None
                 trial = list(keep)
                 free = _free_from_placed(trial, W, L, gap)
@@ -4288,7 +4427,11 @@ def _improve_shift_right(roll: _PackResult, W: int, L: int, gap: int,
 
     stale = 0
     current = list(best.placements)
-    while time.monotonic() < deadline and stale < 12:
+    det_cap = (_det_iters(budget_sec, len(roll.placements), 4.0, 200)
+               if ENABLE_DETERMINISTIC else None)
+    it = 0
+    while stale < 12 and not _det_stop(it, det_cap, deadline):
+        it += 1
         # 从当前布局中选择 blocker：优先选「挡路型」
         # 候选不再限于最高的 8 张：矮图右移贴边后同样能给下方图腾出上移空间。
         # 实测（66 张批次）放宽到全部候选可多缩短约 15cm 用布。
@@ -4303,7 +4446,7 @@ def _improve_shift_right(roll: _PackResult, W: int, L: int, gap: int,
 
         improved = False
         for blocker in candidates:
-            if time.monotonic() >= deadline:
+            if not ENABLE_DETERMINISTIC and time.monotonic() >= deadline:
                 break
             new_x = _safe_shift_right(blocker, current)
             if new_x is None:
@@ -4427,9 +4570,15 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
     deadline_time = t0 + budget_sec if budget_sec > 0 else None
 
     def _left() -> float:
-        """本轮剩余预算；预算关闭时返回 0（各阶段按 0 跳过时间限制）。"""
+        """本轮剩余预算；预算关闭时返回 0（各阶段按 0 跳过时间限制）。
+
+        归档模式下返回名义预算（不扣已耗时），使各阶段分到的预算只由配置决定，
+        同一输入每次运行完全一致。
+        """
         if deadline_time is None:
             return 0.0
+        if ENABLE_DETERMINISTIC:
+            return budget_sec
         return max(0.0, deadline_time - time.time())
 
     baseline_result = None
@@ -4643,7 +4792,8 @@ def build_layout(scan: ScanResult, roll_width_cm: float, roll_length_cm: float,
                                     cm_to_units(p.item.actual_h_cm))
                           for p in packed.placements]
             slice_deadline = (time.time() + min(20.0, max(6.0, budget_sec * 0.3))
-                              if budget_sec > 0 else None)
+                              if budget_sec > 0 and not ENABLE_DETERMINISTIC
+                              else None)
             base_used = packed.used_height
             for seed_off in range(8):
                 if (seed_off > 0 and slice_deadline is not None

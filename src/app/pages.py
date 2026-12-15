@@ -6,8 +6,8 @@ import random
 import time
 
 from .models import LayoutResult, Placement, RollLayout, cm_to_units, units_to_cm
-from .packer import (_ItemRect, _free_regions_cm, _pack_dynamic_pages,
-                     _pack_roll, _pack_roll_lanes)
+from .packer import (ENABLE_DETERMINISTIC, _ItemRect, _free_regions_cm,
+                     _pack_dynamic_pages, _pack_roll, _pack_roll_lanes)
 
 # 多页模式下「切割树优化」整轮候选中使用的独立预算上限（秒）。
 # 每页候选最多 10 秒，整轮合计不超过该值，避免页数多时耗时过度增长。
@@ -764,7 +764,13 @@ def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec
                   (_CPSAT_PAGE_POOL if cpsat_cutting else 0.0))
 
     def remaining():
-        return max(0.0, deadline - time.monotonic()) if deadline is not None else 0.0
+        # 归档模式：剩余预算按名义值（总预算减已分配页预算），不扣真实耗时，
+        # 保证逐页预算只由配置决定，同一输入每次得到同样的页划分。
+        if deadline is None:
+            return 0.0
+        if ENABLE_DETERMINISTIC:
+            return max(0.0, budget_sec - allocated)
+        return max(0.0, deadline - time.monotonic())
     pages = []
     global_pages = None
     # 多页「先全局排再切页」候选：默认启用（不再要求勾选切割树），
