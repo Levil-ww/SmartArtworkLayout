@@ -7,7 +7,7 @@ import math
 import os
 from collections import OrderedDict
 from pathlib import Path
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, List, Optional, Set, Tuple
 
 import numpy as np
 import tifffile
@@ -303,8 +303,8 @@ def _plan_range_segments(roll: RollLayout, s0: int, s1: int,
                          max_rows: int) -> List[Tuple[int, int, bool]]:
     """把已指定的 [s0, s1) 区间按单文件上限继续分段。
 
-    区间两端由用户按组合切缝选定，本身不压图稿；中间因文件过大追加的
-    切点优先落在空档上，找不到空档才允许穿过图稿并给出提示。
+    区间两端由用户选定，本身不压图稿；中间因文件过大追加的切点也只能
+    落在空档上。找不到合法切点时停止并提示缩短范围，绝不截断图稿。
     """
     segs: List[Tuple[int, int, bool]] = []
     start = s0
@@ -315,13 +315,18 @@ def _plan_range_segments(roll: RollLayout, s0: int, s1: int,
         limit = start + max_rows
         slack = int(min(GAP_SEARCH_SLACK_CM * PX_PER_CM, max_rows * 0.15))
         min_len = max(1, int(max_rows * 0.5))
-        cut = _find_gap_cut(roll, max(start + min_len, limit - slack), limit)
+        near_lo = max(start + min_len, limit - slack)
+        cut = _find_gap_cut(roll, near_lo, limit)
+        if cut is None:
+            # 靠近上限没有空档时，允许向前找更早的合法切点，避免不必要的失败。
+            cut = _find_gap_cut(roll, start, near_lo)
         if cut is not None and cut > start:
             segs.append((start, cut, False))
             start = cut
         else:
-            segs.append((start, limit, True))
-            start = limit
+            raise ValueError(
+                "节选范围超过单文件大小上限，且找不到不截断图稿的分段位置；"
+                "请缩短节选范围后重试。")
     return segs
 
 
@@ -330,22 +335,30 @@ def export_roll_slice(layout: LayoutResult, roll_index: int,
                       compression: str = "lzw",
                       max_file_bytes: int = MAX_FILE_BYTES,
                       progress: Optional[Callable[[float, str], None]] = None,
-                      cancel: Optional[Callable[[], bool]] = None) -> ExportResult:
+                      cancel: Optional[Callable[[], bool]] = None,
+                      selected_indices: Optional[Set[int]] = None) -> ExportResult:
     """只导出某一卷 [start_cm, end_cm) 这一段（尾料节选打印）。
 
-    两个端点必须是整幅横切缝，保证不剪断任何图稿；因此这一段可以独立
-    打印到等长的余料上。横向仍按整卷宽输出。
+    selected_indices 指定时仅渲染这些图稿，未选图稿一律留白；图稿保持原
+    横向位置与相对纵向位置。文件过大需要分段时同样只允许在空档处切开。
+    横向仍按整卷宽输出。
     """
     roll = next((r for r in layout.rolls if r.index == roll_index), None)
     if roll is None:
         raise ValueError("找不到第 %d 卷，无法节选导出。" % roll_index)
+    if selected_indices is not None:
+        roll = RollLayout(
+            roll.index, roll.width_cm, roll.max_length_cm,
+            [p for p in roll.placements if p.item.index in selected_indices],
+            used_length_cm=roll.used_length_cm)
     if not roll.placements:
         raise ValueError("第 %d 卷没有可导出的图稿。" % roll_index)
 
     width_px = int(round(roll.width_cm * PX_PER_CM))
     used_rows = _roll_used_rows(roll)
     s0 = max(0, int(round(start_cm * PX_PER_CM)))
-    s1 = min(used_rows, int(round(end_cm * PX_PER_CM)))
+    # 终点向上取整，避免分别换算图稿宽高时的舍入误差裁掉最后一行。
+    s1 = min(used_rows, int(math.ceil(end_cm * PX_PER_CM)))
     if s1 - s0 < 1:
         raise ValueError("节选长度过短，无法导出。")
     # 用原始厘米坐标校验切缝：像素行换算会带来 <0.01mm 的往返误差，
@@ -354,7 +367,7 @@ def export_roll_slice(layout: LayoutResult, roll_index: int,
         for p in roll.placements:
             if p.y_cm + 1e-4 < cut_cm < p.bottom_cm - 1e-4:
                 raise ValueError(
-                    "节选边界 %.1f mm 处有图稿跨越，不能裁切，请重新选择组合。"
+                    "节选边界 %.1f mm 处有图稿跨越，不能截断图稿，请重新选择导出范围。"
                     % (cut_cm * 10.0))
 
     row_bytes = width_px * 3

@@ -382,7 +382,7 @@ class ExportSliceWorker(QThread):
 
     def __init__(self, layout: LayoutResult, roll_index: int,
                  start_cm: float, end_cm: float, out_base: Path,
-                 compression: str):
+                 compression: str, selected_indices=None):
         super().__init__()
         self.layout = layout
         self.roll_index = roll_index
@@ -390,6 +390,8 @@ class ExportSliceWorker(QThread):
         self.end_cm = end_cm
         self.out_base = out_base
         self.compression = compression
+        self.selected_indices = (set(selected_indices)
+                                 if selected_indices is not None else None)
         self.cancel_event = threading.Event()
 
     def run(self):
@@ -399,6 +401,7 @@ class ExportSliceWorker(QThread):
                 self.out_base, compression=self.compression,
                 progress=lambda f, m: self.progress.emit(int(f * 100), m),
                 cancel=self.cancel_event.is_set,
+                selected_indices=self.selected_indices,
             )
         except ExportCancelled:
             self.cancelled.emit()
@@ -1721,8 +1724,8 @@ class MainWindow(QMainWindow):
         zoom_row.addWidget(self.btn_remove_printed)
         self.btn_export_sel = QPushButton('导出选中图稿…')
         self.btn_export_sel.setToolTip(
-            '把框选的这组图稿按实际用布长度整幅导出为 TIFF；'
-            '导出范围的两端不会剪断图稿，可直接打印到余料上')
+            '只把框选的图稿导出为 TIFF，未选图稿不会写入；'
+            '保留原横向位置和相对纵向位置，每张选中图稿均完整导出')
         self.btn_export_sel.setEnabled(False)
         self.btn_export_sel.clicked.connect(self.export_selected_group)
         zoom_row.addWidget(self.btn_export_sel)
@@ -2737,18 +2740,17 @@ class MainWindow(QMainWindow):
                 % len(self.canvas.selected_printed))
         info = self._selection_group_info()
         if info and info[0] != "multi":
-            _, y0, y1, _n, _inner, crossing = info
-            text += '　用布 %.0f mm' % ((y1 - y0) * 10.0)
-            if crossing:
-                text += '（边界有图稿跨越，需一并选中）'
+            _, y0, y1, _n = info
+            text += '　导出长 %.0f mm（仅含选中图稿）' % ((y1 - y0) * 10.0)
         elif info:
             text += '　（跨卷/多页，无法整段导出）'
         self.select_hint.setText(text)
         self.select_hint.adjustSize()
 
     def _selection_group_info(self):
-        """按当前框选计算导出段：卷号、起止、张数、范围内未选张数、边界跨越图稿。
+        """按选中图稿计算导出段：卷号、最上缘、最下缘、选中张数。
 
+        未选图稿不影响导出范围，也不会写入 TIFF。
         返回 ("multi",) 表示选中图稿分布在不同卷/页，无法整段导出。
         """
         sel = self.canvas.selected_printed
@@ -2766,26 +2768,13 @@ class MainWindow(QMainWindow):
         roll, hits = groups[0]
         y0 = min(p.y_cm for p in hits)
         y1 = max(p.bottom_cm for p in hits)
-        inner = 0
-        crossing = []
-        for p in roll.placements:
-            if p.item.index in sel:
-                continue
-            if p.bottom_cm <= y0 + 1e-6 or p.y_cm >= y1 - 1e-6:
-                continue
-            crosses = ((p.y_cm < y0 - 1e-6 < p.bottom_cm - 1e-6) or
-                       (p.y_cm + 1e-6 < y1 < p.bottom_cm - 1e-6))
-            if crosses:
-                crossing.append(p)
-            else:
-                inner += 1
-        return roll.index, y0, y1, len(hits), inner, crossing
+        return roll.index, y0, y1, len(hits)
 
     def _printed_selection_changed(self, count: int):
         self.btn_remove_printed.setText('删除图稿（%d）' % count)
         self.btn_remove_printed.setEnabled(bool(count) and self.canvas.select_printed_mode)
         info = self._selection_group_info()
-        span_ok = bool(info) and info[0] != "multi" and not info[5]
+        span_ok = bool(info) and info[0] != "multi"
         self._sel_export_span = (info[0], info[1], info[2]) if span_ok else None
         if span_ok:
             length_mm = (info[2] - info[1]) * 10.0
@@ -2798,18 +2787,13 @@ class MainWindow(QMainWindow):
         if count and self.canvas.select_printed_mode:
             if span_ok:
                 self.lbl_status.setText(
-                    '已选 %d 张，这组图实际用布 %.0f mm（%.0f～%.0f mm）；'
-                    '可点「导出选中」打印这一段。'
+                    '已选 %d 张，实际导出长 %.0f mm（%.0f～%.0f mm）；'
+                    '仅导出选中图稿，未选图稿不会包含。'
                     % (info[3], (info[2] - info[1]) * 10.0,
                        info[1] * 10.0, info[2] * 10.0))
             elif info and info[0] == "multi":
                 self.lbl_status.setText(
                     '选中图稿分布在多卷/多页，无法整段导出；请只选同一卷内的一组图。')
-            else:
-                self.lbl_status.setText(
-                    '已选择 %d 张图稿；选区上下边界有未选中的图稿跨越，'
-                    '请把这些图稿一起选中后再导出。' % count)
-
 
     def export_selected_group(self):
         """把框选的一组图稿按实际用布长度整幅导出，用于尾料打印。"""
@@ -2820,23 +2804,8 @@ class MainWindow(QMainWindow):
         info = self._selection_group_info()
         if not info or info[0] == "multi":
             return
-        roll_index, y0, y1, _count, inner, crossing = info
-        if crossing:
-            names = "、".join(p.item.filename for p in crossing[:6])
-            QMessageBox.warning(
-                self, "无法整段导出",
-                "选区上下边界有 %d 张未选中的图稿跨越（%s），"
-                "直接裁切会把图稿剪断。\n\n"
-                "请把这些图稿一起选中，或改用「尾料节选」按整幅切缝选择。"
-                % (len(crossing), names))
-            return
-        if inner:
-            if QMessageBox.question(
-                    self, "确认导出范围",
-                    "导出范围内另有 %d 张未选中的图稿，会随这一段一起打印。\n\n继续导出？"
-                    % inner, QMessageBox.Yes | QMessageBox.No,
-                    QMessageBox.Yes) != QMessageBox.Yes:
-                return
+        roll_index, y0, y1, _count = info
+        selected_indices = self.canvas.selected_printed.copy()
         batch_name = export_batch_name(self.scan_result.folder.name)
         default_path = self._default_output_dir() / (
             "%s-节选-%.0f~%.0fmm.tif" % (batch_name, y0 * 10.0, y1 * 10.0))
@@ -2854,8 +2823,9 @@ class MainWindow(QMainWindow):
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
         self.btn_cancel.setVisible(True)
-        self.export_worker = ExportSliceWorker(self.layout_result, roll_index,
-                                               y0, y1, out_base, compression)
+        self.export_worker = ExportSliceWorker(
+            self.layout_result, roll_index, y0, y1, out_base, compression,
+            selected_indices=selected_indices)
         self.export_worker.progress.connect(self._export_progress)
         self.export_worker.done.connect(self._export_slice_done)
         self.export_worker.failed.connect(self._export_failed)
@@ -2873,7 +2843,7 @@ class MainWindow(QMainWindow):
                          % (f.path.name, f.width_px, f.height_px,
                             f.height_px / 5.90551))
         lines.append("")
-        lines.append("这一段两端都不会剪断图稿，可直接打印到等长余料上。")
+        lines.append("文件仅包含选中的图稿；未选图稿未写入，所有选中图稿均完整保留。")
         lines.extend(result.warnings)
         self.lbl_status.setText("节选导出完成：%d 个文件" % len(result.files))
         box = QMessageBox(self)

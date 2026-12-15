@@ -1,9 +1,19 @@
+import math
 from pathlib import Path
 import sys
+from types import SimpleNamespace
+
 import pytest
+import tifffile
 from PIL import Image
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
-from app.exporter import export_layout, ExportCancelled
+from app.exporter import (
+    ExportCancelled,
+    PX_PER_CM,
+    _plan_range_segments,
+    export_layout,
+    export_roll_slice,
+)
 from app.models import ImageItem, Placement, RollLayout, LayoutResult
 from app.naming import export_batch_name
 
@@ -58,3 +68,97 @@ def test_missing_source_file_reports_readable_error(tmp_path):
     assert '无法读取' in message
     assert item.filename in message
     assert not (tmp_path / 'result-1.tif').exists()
+
+
+def manual_layout(tmp_path):
+    colors = [
+        (255, 0, 0), (0, 255, 0), (0, 0, 255),
+        (255, 255, 0), (255, 0, 255), (0, 255, 255),
+    ]
+    items = []
+    for i, color in enumerate(colors, start=1):
+        source = tmp_path / ('manual-%d.png' % i)
+        Image.new('RGB', (20, 20), color).save(source)
+        items.append(
+            ImageItem(i, source, source.name, 20, 20, 150, 150, 'RGB', 1, 1))
+    spans = [(8, 4), (5, 4), (10, 10), (18, 8), (24, 8), (40, 5)]
+    placements = [
+        Placement(item, 0 if item.index == 3 else 1, y, 1, h, False)
+        for item, (y, h) in zip(items, spans)
+    ]
+    roll = RollLayout(1, 2, 50, placements, used_length_cm=45)
+    layout = LayoutResult(
+        tmp_path, items, [roll], [], [], [], None, roll_width_cm=2)
+    return layout
+
+
+def test_manual_selection_exports_only_selected_images_and_full_length(tmp_path):
+    from app.ui import MainWindow
+
+    layout = manual_layout(tmp_path)
+    window = SimpleNamespace(
+        canvas=SimpleNamespace(selected_printed={3}), layout_result=layout)
+    info = MainWindow._selection_group_info(window)
+
+    # 未选图稿即使跨越上下边界，也不扩大选中图 3 的 10～20cm 范围。
+    assert info == (1, 10, 20, 1)
+
+    class Control:
+        def setText(self, text):
+            self.text = text
+
+        def setEnabled(self, enabled):
+            self.enabled = enabled
+
+    window.btn_remove_printed = Control()
+    window.btn_export_sel = Control()
+    window.lbl_status = Control()
+    window.canvas.select_printed_mode = True
+    window._selection_group_info = lambda: info
+    window._update_select_hint = lambda: None
+    MainWindow._printed_selection_changed(window, 1)
+    assert window.btn_export_sel.enabled
+    assert '100 mm' in window.btn_export_sel.text
+    assert '仅导出选中图稿' in window.lbl_status.text
+
+    result = export_roll_slice(
+        layout, info[0], info[1], info[2], tmp_path / 'manual',
+        compression='none', selected_indices={3})
+
+    assert len(result.files) == 1
+    exported = result.files[0]
+    assert exported.height_px == math.ceil(20 * PX_PER_CM) - round(10 * PX_PER_CM)
+    assert not exported.cut_through_image
+    pixels = tifffile.imread(exported.path)
+    assert pixels[0, 0].tolist() == [0, 0, 255]
+    assert pixels[-1, 0].tolist() == [0, 0, 255]
+    # 右半卷原本有其他图稿，选中导出后必须全部留白。
+    assert (pixels[:, -1] == 255).all()
+
+
+def test_manual_slice_size_split_never_cuts_an_image(tmp_path):
+    layout = manual_layout(tmp_path)
+    source = layout.items[0].path
+    item = ImageItem(1, source, source.name, 20, 20, 150, 150, 'RGB', 1, 100)
+    roll = RollLayout(1, 2, 100, [Placement(item, 0, 0, 1, 100, False)])
+
+    with pytest.raises(ValueError, match='不截断图稿'):
+        _plan_range_segments(roll, 0, round(100 * PX_PER_CM), 100)
+
+
+def test_manual_slice_size_split_can_use_an_earlier_gap(tmp_path):
+    layout = manual_layout(tmp_path)
+    items = layout.items[:2]
+    placements = [
+        Placement(items[0], 0, 0, 1, 1, False),
+        Placement(items[1], 0, 1.5, 1, 2.5, False),
+    ]
+    roll = RollLayout(1, 2, 8, placements)
+    end = round(8 * PX_PER_CM)
+
+    segments = _plan_range_segments(roll, 0, end, 300)
+
+    assert segments[0][0] == 0
+    assert segments[-1][1] == end
+    assert all(not cut_through for _, _, cut_through in segments)
+    assert all(b[0] == a[1] for a, b in zip(segments, segments[1:]))
