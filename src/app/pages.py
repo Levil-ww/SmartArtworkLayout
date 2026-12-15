@@ -147,6 +147,11 @@ def _page_quality_key(pages):
     return penalty, sum(r.used_length_cm for r in pages)
 
 
+def _fixed_page_key(pages, page_cm):
+    """Before export, charge every non-final page at full length."""
+    return (_material_cost_cm(pages, page_cm), *_page_quality_key(pages))
+
+
 def _page_material_cm(pages):
     """多页最终结果的实际物料长度：中间页按满页长计，末页已截为实际用布。
 
@@ -396,10 +401,7 @@ def _stuff_tail_into_holes(pages, width_cm, page_cm, gap_cm):
         else:
             new_tail = None
             trial = [new_target]
-        baseline = target.used_length_cm + tail.used_length_cm
-        new_total = new_target.used_length_cm + (new_tail.used_length_cm if new_tail else 0.0)
-        if (new_total < baseline - 0.001
-                and _page_quality_key(trial) <= _page_quality_key([target, tail])):
+        if _fixed_page_key(trial, page_cm) < _fixed_page_key([target, tail], page_cm):
             result[target_idx] = new_target
             if new_tail is not None:
                 result[-1] = new_tail
@@ -497,6 +499,8 @@ def _fill_band_from_tail(pages, width_cm, page_cm, gap_cm):
         if new_material < old_material - 0.001:
             result = trial
             idx = len(result) - 2
+        else:
+            idx -= 1
     return result
 
 
@@ -544,7 +548,7 @@ def _insert_tail_neighborhood(pages, width_cm, page_cm, gap_cm, budget_sec):
     first, tail = result[-2:]
     fixed_all = [(p, cm_to_units(p.x_cm), cm_to_units(p.y_cm),
                   cm_to_units(p.w_cm), cm_to_units(p.h_cm)) for p in first.placements]
-    baseline = first.used_length_cm + tail.used_length_cm
+    baseline = _fixed_page_key([first, tail], page_cm)
     best = None
 
     def sample(values, limit):
@@ -646,10 +650,9 @@ def _insert_tail_neighborhood(pages, width_cm, page_cm, gap_cm, budget_sec):
             p2 = RollLayout(tail.index, width_cm, page_cm, tail_placements,
                             _free_regions_cm(tail_placements, width_cm, page_cm),
                             units_to_cm(packed_tail.used_height))
-            total = p1.used_length_cm + p2.used_length_cm
-            if (total < (best[0] if best else baseline) - 0.001
-                    and _page_quality_key([p1, p2]) <= _page_quality_key([first, tail])):
-                best = (total, p1, p2)
+            key = _fixed_page_key([p1, p2], page_cm)
+            if key < (best[0] if best else baseline):
+                best = (key, p1, p2)
         if time.monotonic() >= deadline:
             break
     if best:
@@ -718,9 +721,7 @@ def _optimize_page_exchanges(pages, width_cm, page_cm, gap_cm, budget_sec):
             packed_first = pack(next_first)
             if packed_first.unplaced:
                 continue
-            trial_pages = [convert(packed_first, first.index), convert(next_tail, tail.index)]
-            if _page_quality_key(trial_pages) <= _page_quality_key([first, tail]):
-                best = (new_material, packed_first, next_tail)
+            best = (new_material, packed_first, next_tail)
     if best is not None:
         result[-2] = convert(best[1], first.index)
         result[-1] = convert(best[2], tail.index)
@@ -929,15 +930,13 @@ def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec
             if (can_refine and global_pages is not None and len(global_pages) <= len(pages)
                     and sorted(p.item.index for r in global_pages for p in r.placements)
                     == sorted(i.index for i in candidates)):
-                candidate_key = (len(global_pages), *_page_quality_key(global_pages))
+                candidate_key = _fixed_page_key(global_pages, page_cm)
                 if best_refine is None or candidate_key < best_refine[0]:
                     best_refine = (candidate_key, packed)
             if (global_pages is not None and len(global_pages) <= len(pages)
                     and sorted(p.item.index for r in global_pages for p in r.placements)
                     == sorted(i.index for i in candidates)
-                    and _material_cost_cm(global_pages, page_cm) <
-                    _material_cost_cm(pages, page_cm) - 0.001
-                    and _page_quality_key(global_pages) <= _page_quality_key(pages)):
+                    and _fixed_page_key(global_pages, page_cm) < _fixed_page_key(pages, page_cm)):
                 pages = global_pages
 
         fast_budget = min(4.0, global_budget * 0.1)
