@@ -230,8 +230,10 @@ class LayoutWorker(QThread):
                                               self.page_mode, self.cpsat_cutting)
                     if current_key == history_key:
                         result = choose_and_save(self.scan, result, history_key)
+                    else:
+                        history_key = None
                 except OSError:
-                    pass
+                    history_key = None
             if self.continuous:
                 result = _polish_final(self.scan, result, self.gap_cm,
                                        self.stop_event, self.progress.emit, history_key)
@@ -297,8 +299,10 @@ class ParallelLayoutWorker(QThread):
                                               self.page_mode, self.cpsat_cutting)
                     if current_key == history_key:
                         result = choose_and_save(self.scan, result, history_key)
+                    else:
+                        history_key = None
                 except OSError:
-                    pass
+                    history_key = None
             result = _polish_final(self.scan, result, self.gap_cm,
                                    self.stop_event, self.progress.emit, history_key)
         except Exception:  # noqa: BLE001
