@@ -1558,7 +1558,13 @@ class MainWindow(QMainWindow):
         self.spin_length.setRange(100.0, 200000.0)
         self.spin_length.setDecimals(0)
         self.spin_length.setSingleStep(1000.0)
-        self.spin_length.setValue(30000.0)
+        saved_length = QSettings("AutoLayoutTool", "图稿自动智能排版").value(
+            "roll_length", 30000.0, type=float)
+        if self.spin_length.minimum() <= saved_length <= self.spin_length.maximum():
+            self.spin_length.setValue(saved_length)
+        else:
+            self.spin_length.setValue(30000.0)
+        self.spin_length.valueChanged.connect(self._save_roll_length)
         self.spin_length.setSuffix(" mm")
         self.spin_length.setFixedWidth(114)
         self.spin_length.setToolTip("卷长可自由填写（单位 mm，支持 10000、28500 等整值）。"
@@ -2958,8 +2964,14 @@ class MainWindow(QMainWindow):
             settings.setValue("roll_width", text)
             settings.sync()
 
+    def _save_roll_length(self):
+        settings = QSettings("AutoLayoutTool", "图稿自动智能排版")
+        settings.setValue("roll_length", self.spin_length.value())
+        settings.sync()
+
     def open_new_window(self):
         self._save_roll_width()
+        self._save_roll_length()
         win = MainWindow()
         win.move(self.x() + 40, self.y() + 40)
         win.show()
