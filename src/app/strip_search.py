@@ -1,5 +1,6 @@
 """Multi-page strip search using only the current automatic placements."""
 import math
+from operator import itemgetter
 import random
 import time
 
@@ -230,20 +231,33 @@ def _insert_column(seq, piece, width, limit):
     if _drop(seq, width, profiles=floors)[0] > limit:
         return None
     _drop(seq[::-1], width, profiles=ceilings)
+    height_key = itemgetter(2)
+    shortest = min(w, h)
     best = None
     for j, (low, high) in enumerate(zip(floors, reversed(ceilings))):
         # Moving left until an edge is reached cannot worsen either clearance.
+        # Even the lowest floor plus the shallowest ceiling must fit.
+        lower = min(low, key=height_key)[2] + min(high, key=height_key)[2]
+        if lower + shortest > limit:
+            continue
         edges = {a for a, _, _ in low + high}
         for u, v, rot in ((w, h, rotated), (h, w, not rotated)):
-            if u > width or v > limit:
+            if u > width or v + lower > limit:
                 continue
             for x in edges:
                 if x + u > width:
                     continue
-                y = max(t for a, b, t in low if a < x + u and b > x)
+                end = x + u
+                y = 0
+                for a, b, t in low:
+                    if a < end and b > x and t > y:
+                        y = t
                 if y + v > limit:
                     continue
-                z = max(t for a, b, t in high if a < x + u and b > x)
+                z = 0
+                for a, b, t in high:
+                    if a < end and b > x and t > z:
+                        z = t
                 if y + v + z <= limit:
                     limit = y + v + z - 1
                     best = j, (item, u, v, x, rot)
