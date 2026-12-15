@@ -1009,6 +1009,29 @@ def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec
                         len(dynamic_pages), _material_cost_cm(dynamic_pages, page_cm) * 10))
                 pages = dynamic_pages
                 pending = []
+    if not single_roll and pages and not pending and budget_sec >= 2:
+        from .strip_search import improve, refine_cut, reverse_refine, refine_columns
+        # Cap the work for large orders. Reuse only this run's automatic layout.
+        steps = min(100000, int(600000 * min(budget_sec, 20) / max(1, len(dynamic_items))))
+        if len(pages) == 1:
+            steps = min(steps, 20000)
+        if progress:
+            progress("正在联合调整图稿顺序、旋转与落位…")
+        stop_at = deadline if strict_budget and not ENABLE_DETERMINISTIC else None
+        pages = improve(pages, width_cm, page_cm, gap_cm, steps, stop_at)
+        if len(pages) > 1 and budget_sec >= 10:
+            pages = refine_cut(pages, width_cm, page_cm, gap_cm, steps * 4 // 5, stop_at)
+            if budget_sec >= 20:
+                pages = reverse_refine(pages, width_cm, page_cm, gap_cm,
+                                       steps * 2 // 5, stop_at)
+        if budget_sec >= 10:
+            if progress:
+                progress("正在匹配列间空隙并交换图稿…")
+            column_stop = time.monotonic() + min(8.0, budget_sec * .4)
+            if stop_at is not None:
+                column_stop = min(column_stop, stop_at)
+            pages = refine_columns(pages, width_cm, page_cm, gap_cm,
+                                   None if ENABLE_DETERMINISTIC else column_stop)
     source_note = ""
     if not single_roll and pages:
         # P1 列骨架模式：只复用 x/页骨架，y 用 CP-SAT 重解。

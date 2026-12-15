@@ -1,0 +1,355 @@
+"""Multi-page strip search using only the current automatic placements."""
+import math
+import random
+import time
+
+from .models import Placement, RollLayout, cm_to_units, units_to_cm
+from .packer import _Packed, _PackResult, _free_regions_cm, _layout_is_valid
+
+
+def _drop(order, width, limit=None, backfill=False, profiles=None):
+    """Drop at fixed horizontal positions. Optionally defer overflow to the next page."""
+    skyline = [(0, width, 0)]
+    if profiles is not None:
+        profiles.append(skyline.copy())
+    height = 0
+    placed, deferred = [], []
+    for index, (item, w, h, x, rotated) in enumerate(order):
+        right = x + w
+        start = 0
+        while skyline[start][1] <= x:
+            start += 1
+        stop, y = start, 0
+        while stop < len(skyline) and skyline[stop][0] < right:
+            y = max(y, skyline[stop][2])
+            stop += 1
+        if limit is not None:
+            if y + h > limit:
+                if not backfill:
+                    deferred = order[index:]
+                    break
+                deferred.append(order[index])
+                continue
+            placed.append((item, x, y, w, h, rotated))
+        left, _, low = skyline[start]
+        _, end, high = skyline[stop - 1]
+        skyline[start:stop] = ([(left, x, low)] if x > left else []) + [
+            (x, right, y + h)] + ([(right, end, high)] if end > right else [])
+        if profiles is not None:
+            profiles.append(skyline.copy())
+        height = max(height, y + h)
+    return height, placed, deferred
+
+
+def improve(pages, width_cm, page_cm, gap_cm, steps, deadline=None):
+    """Anneal the uncut strip, accepting only complete, shorter fixed-page layouts."""
+    width, length, gap = map(cm_to_units, (width_cm, page_cm, gap_cm))
+    W, L = width + gap, length + gap
+    order = [(p.item, cm_to_units(p.w_cm) + gap, cm_to_units(p.h_cm) + gap,
+              cm_to_units(p.x_cm), p.rotated)
+             for page in pages for p in sorted(page.placements, key=lambda p: p.y_cm)]
+    n = len(order)
+    if not n or any(x < 0 or x + w > W or h > L for _, w, h, x, _ in order):
+        return pages
+    record = (len(pages) - 1) * length + cm_to_units(pages[-1].used_length_cm)
+    best = None
+
+    def consider(sequence):
+        nonlocal record, best
+        for backfill in (False, True):
+            trial = []
+            pending = sequence
+            while pending and len(trial) * length < record:
+                height, rows, pending = _drop(pending, W, L, backfill)
+                if not rows:
+                    return
+                trial.append(rows)
+                material = (len(trial) - 1) * length + height - gap
+                if not pending and material < record:
+                    record, best = material, trial
+
+    rng = random.Random(42)
+    # A small final page needs a smooth overflow cost across the last cut.
+    eliminate = len(pages) == 3 and pages[-1].used_length_cm < page_cm * .25
+
+    def objective(sequence):
+        if not eliminate:
+            return _drop(sequence, W)[0]
+        _, _, rest = _drop(sequence, W, L)
+        return L + _drop(rest, W)[0]
+
+    cost = objective(order)
+    consider(order)
+    for step in range(steps):
+        if deadline is not None and step % 64 == 0 and time.monotonic() >= deadline:
+            break
+        trial = order.copy()
+        a = rng.randrange(n)
+        b = (a + rng.randint(-6, 6)) % n if rng.random() < .7 else rng.randrange(n)
+        move = rng.random()
+        if move < .2:
+            trial[a], trial[b] = trial[b], trial[a]
+        elif move < .4:
+            trial.insert(a, trial.pop(b))
+        else:
+            item, w, h, x, rotated = trial[a]
+            if h <= W and w <= L and rng.random() < .45:
+                w, h, rotated = h, w, not rotated
+            other_w, other_x = order[b][1], order[b][3]
+            x = rng.choice([0, W-w, other_w, W-w-other_w, x, W-w-x,
+                            other_x+other_w, other_x-w])
+            trial[a] = item, w, h, min(max(x, 0), W-w), rotated
+        value = objective(trial)
+        temperature = (550 * (.02 ** (step / steps)) if eliminate else
+                       W * .076 * (.025 ** (step / steps)))
+        if value <= cost or rng.random() < math.exp((cost - value) / temperature):
+            order, cost = trial, value
+            if step % 30 == 0 or (eliminate and value < record):
+                consider(order)
+    consider(order)
+    if not best:
+        return pages
+    return _validated_pages(best, pages, width_cm, page_cm, gap_cm)
+
+
+def _validated_pages(best, pages, width_cm, page_cm, gap_cm):
+    width, length, gap = map(cm_to_units, (width_cm, page_cm, gap_cm))
+    result = []
+    for index, rows in enumerate(best, pages[0].index):
+        packed = [_Packed(i, x, y, w-gap, h-gap, r) for i, x, y, w, h, r in rows]
+        used = max(p.y + p.h for p in packed)
+        if not _layout_is_valid(_PackResult(packed, [], [], used), width, length, gap):
+            return pages
+        ps = [Placement(p.item, units_to_cm(p.x), units_to_cm(p.y),
+                        units_to_cm(p.w), units_to_cm(p.h), p.rotated) for p in packed]
+        result.append(RollLayout(index, width_cm, page_cm, ps,
+                                 _free_regions_cm(ps, width_cm, page_cm), units_to_cm(used)))
+    return result
+
+
+def refine_cut(pages, width_cm, page_cm, gap_cm, steps, deadline=None):
+    """Move the last cut while exchanging pieces between adjacent columns."""
+    if len(pages) < 2 or steps <= 0:
+        return pages
+    width, length, gap = map(cm_to_units, (width_cm, page_cm, gap_cm))
+    W, L = width + gap, length + gap
+    pair = pages[-2:]
+    cut = len(pair[0].placements)
+    order = [(p.item, cm_to_units(p.w_cm) + gap, cm_to_units(p.h_cm) + gap,
+              cm_to_units(p.x_cm), p.rotated)
+             for page in pair for p in sorted(page.placements, key=lambda p: p.y_cm)]
+    n = len(order)
+    if not 0 < cut < n or any(x < 0 or x + w > W or h > L for _, w, h, x, _ in order):
+        return pages
+
+    def score(seq, boundary):
+        left = _drop(seq[:boundary], W)[0]
+        right = _drop(seq[boundary:], W)[0]
+        # Allow temporary overflow while exploring; unused first-page space
+        # is cheaper than overflow but cannot be recovered after printing.
+        return right + 1.3 * max(0, left-L) + .45 * max(0, L-left), left, right
+
+    record = cm_to_units(pair[-1].used_length_cm) + gap
+    short_tail = record < L / 4
+    rng = random.Random(0 if short_tail else 2)
+    initial = (100 if short_tail else 450) * W / 14430
+    cost = score(order, cut)[0]
+    best = None
+    for step in range(steps):
+        if deadline is not None and step % 64 == 0 and time.monotonic() >= deadline:
+            break
+        trial, boundary = order.copy(), cut
+        a = rng.randrange(n)
+        b = rng.randrange(n) if rng.random() < .35 else (a + rng.randint(-8, 8)) % n
+        move = rng.random()
+        if move < .05:
+            boundary = max(1, min(n-1, cut + rng.choice([-1, 1])))
+        elif move < .30:
+            # Swap the pieces, keeping the horizontal anchors of both slots.
+            i, w, h, x, r = trial[a]
+            k, v, z, y, s = trial[b]
+            trial[a] = k, v, z, min(W-v, x), s
+            trial[b] = i, w, h, min(W-w, y), r
+        elif move < .45:
+            trial.insert(a, trial.pop(b))
+        elif move < .55:
+            trial[a], trial[b] = trial[b], trial[a]
+        else:
+            item, w, h, x, rotated = trial[a]
+            if h <= W and w <= L and rng.random() < .4:
+                w, h, rotated = h, w, not rotated
+            other_w, other_x = trial[b][1], trial[b][3]
+            x = rng.choice([0, W-w, other_w, W-w-other_w, x, W-w-x,
+                            other_x+other_w, other_x-w])
+            trial[a] = item, w, h, min(max(x, 0), W-w), rotated
+        value, left, right = score(trial, boundary)
+        if left <= L and right < record:
+            record, best = right, (trial, boundary)
+        temperature = initial * .025 ** (step / steps)
+        if value <= cost or rng.random() < math.exp((cost-value) / temperature):
+            order, cut, cost = trial, boundary, value
+    if best is None:
+        return pages
+    seq, boundary = best
+    rows = [_drop(part, W, L)[1] for part in (seq[:boundary], seq[boundary:])]
+    if sum(map(len, rows)) != n:
+        return pages
+    return pages[:-2] + _validated_pages(rows, pair, width_cm, page_cm, gap_cm)
+
+
+def reverse_refine(pages, width_cm, page_cm, gap_cm, steps, deadline=None):
+    """Search from opposite ends without rotating the artwork itself."""
+    from dataclasses import replace
+
+    if len(pages) < 2:
+        return pages
+    pair = pages[-2:]
+    original = pair[-1].used_length_cm
+    for fraction in (.75, 1, 1.25):
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        mirrored = []
+        for page in pair:
+            ps = [replace(p, x_cm=round(width_cm - p.right_cm, 2),
+                          y_cm=round(page.used_length_cm - p.bottom_cm, 2))
+                  for p in page.placements]
+            mirrored.append(replace(page, placements=ps, free_rects_cm=[]))
+        pair = refine_cut(mirrored, width_cm, page_cm, gap_cm,
+                          int(steps * fraction), deadline)
+    if pair[-1].used_length_cm >= original - .001:
+        return pages
+    # The last pass may have mirrored the incumbent without improving it.
+    return pages[:-2] + [replace(page, free_rects_cm=_free_regions_cm(
+        page.placements, width_cm, page_cm)) for page in pair]
+
+
+def _insert_column(seq, piece, width, limit):
+    """Find an insertion by matching the floor and reversed ceiling at each cut."""
+    item, w, h, _, rotated = piece
+    floors, ceilings = [], []
+    if _drop(seq, width, profiles=floors)[0] > limit:
+        return None
+    _drop(seq[::-1], width, profiles=ceilings)
+    best = None
+    for j, (low, high) in enumerate(zip(floors, reversed(ceilings))):
+        # Moving left until an edge is reached cannot worsen either clearance.
+        edges = {a for a, _, _ in low + high}
+        for u, v, rot in ((w, h, rotated), (h, w, not rotated)):
+            if u > width or v > limit:
+                continue
+            for x in edges:
+                if x + u > width:
+                    continue
+                y = max(t for a, b, t in low if a < x + u and b > x)
+                if y + v > limit:
+                    continue
+                z = max(t for a, b, t in high if a < x + u and b > x)
+                if y + v + z <= limit:
+                    limit = y + v + z - 1
+                    best = j, (item, u, v, x, rot)
+    if best is None:
+        return None
+    j, placed = best
+    return seq[:j] + [placed] + seq[j:]
+
+
+def _column_exchange(seqs, width, length, expired):
+    """Remove a height-critical piece and try both orders of a two-piece repair."""
+    tail = seqs[-1]
+    height = best = _drop(tail, width)[0]
+    for j, piece in enumerate(tail):
+        rest = tail[:j] + tail[j+1:]
+        if expired() or _drop(rest, width)[0] >= best:
+            continue
+        if len(seqs) > 1:
+            front = seqs[-2]
+            for b, other in enumerate(front):
+                if expired():
+                    return
+                if min(other[1:3]) > min(piece[1:3]) + 500:
+                    continue
+                new_tail = _insert_column(rest, other, width, best-1)
+                if new_tail:
+                    new_front = _insert_column(front[:b]+front[b+1:], piece, width, length)
+                    if new_front:
+                        best = _drop(new_tail, width)[0]
+                        seqs[-2:] = [new_front, new_tail]
+            if best < height:
+                return
+        for b, other in enumerate(rest):
+            if expired():
+                return
+            base = rest[:b] + rest[b+1:]
+            for first, second in ((piece, other), (other, piece)):
+                trial = _insert_column(base, first, width, best-1)
+                if trial:
+                    trial = _insert_column(trial, second, width, best-1)
+                if trial:
+                    best = _drop(trial, width)[0]
+                    seqs[-1] = trial
+        if best < height:
+            return
+
+
+def refine_columns(pages, width_cm, page_cm, gap_cm, deadline=None, rounds=6):
+    """Rebuild complementary columns from automatic placements on the last two pages."""
+    def expired():
+        return deadline is not None and time.monotonic() >= deadline
+
+    if not pages or expired():
+        return pages
+    pair = pages[-2:]
+    gap = cm_to_units(gap_cm)
+    width, length = cm_to_units(width_cm)+gap, cm_to_units(page_cm)+gap
+    seqs = [[(p.item, cm_to_units(p.w_cm)+gap, cm_to_units(p.h_cm)+gap,
+              cm_to_units(p.x_cm), p.rotated)
+             for p in sorted(page.placements, key=lambda p: p.y_cm)] for page in pair]
+    if any(not seq or len(seq) > 180 for seq in seqs):
+        return pages
+    rng = random.Random(13)
+    for _ in range(rounds):
+        if expired():
+            break
+        for seq in seqs:
+            for _ in range(8):
+                if expired():
+                    break
+                j = rng.randrange(len(seq))
+                trial = _insert_column(seq[:j]+seq[j+1:], seq[j], width, _drop(seq, width)[0])
+                if trial:
+                    seq[:] = trial
+            seq.reverse()
+        if len(seqs) == 2:
+            front = seqs[:1]
+            _column_exchange(front, width, length, expired)
+            seqs[0] = front[0]
+        for k in reversed(range(len(seqs))):
+            seq = seqs[k]
+            for _ in range(4):
+                height = _drop(seq, width)[0]
+                for j in reversed(range(len(seq))):
+                    if expired():
+                        break
+                    rest = seq[:j]+seq[j+1:]
+                    if _drop(rest, width)[0] >= height:
+                        continue
+                    if k and rest:
+                        front = _insert_column(seqs[k-1], seq[j], width, length)
+                        if front:
+                            seqs[k-1], seq = front, rest
+                            break
+                    trial = _insert_column(rest, seq[j], width, height-1)
+                    if trial:
+                        seq = trial
+                        break
+                else:
+                    break
+            seqs[k] = seq
+        _column_exchange(seqs, width, length, expired)
+    packed = [_drop(seq, width, length) for seq in seqs]
+    if any(rest for _, _, rest in packed):
+        return pages
+    if packed[-1][0]-gap >= cm_to_units(pair[-1].used_length_cm):
+        return pages
+    rows = [row for _, row, _ in packed]
+    return pages[:-2] + _validated_pages(rows, pair, width_cm, page_cm, gap_cm)

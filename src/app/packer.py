@@ -1422,25 +1422,41 @@ def _pack_dynamic_once(rects: List[_ItemRect], W: int, L: int, gap: int,
                        top_k: int = 1) -> _PackResult:
     """每步联合选择剩余图稿、朝向和空档，而不是先固定图稿顺序。"""
     _bump_trials()
-    free: List[Rect] = [(0, 0, W, L)]
+    from bisect import bisect_right
+    # Pad right/bottom only so exact pairs share one gap.
+    pairing = mode == "pair"
+    pad = gap if pairing else 0
+    free: List[Rect] = [(0, 0, W + pad, L + pad)]
     placed: List[_Packed] = []
     pending = list(rects)
     used = 0
     top_k = max(1, top_k)
     while pending:
         choices = []
+        if pairing:
+            widths = sorted((a + gap, i) for i, r in enumerate(pending)
+                            for a, b in ((r.w, r.h), (r.h, r.w)) if a <= W and b <= L)
         for rect_index, ir in enumerate(pending):
             for w, h, rotated in ((ir.w, ir.h, False), (ir.h, ir.w, True)):
                 if w > W or h > L:
                     continue
-                zw, zh, xoff, yoff = _zone_for(w, h, W, L, gap)
+                if pairing:
+                    zw, zh, xoff, yoff = w + gap, h + gap, 0, 0
+                else:
+                    zw, zh, xoff, yoff = _zone_for(w, h, W, L, gap)
                 for fx, fy, fw, fh in free:
                     if zw > fw or zh > fh:
                         continue
                     dw, dh = fw - zw, fh - zh
                     new_used = max(used, int(round(fy + yoff + h)))
                     area = w * h
-                    if mode == "bssf":
+                    if pairing:
+                        k = bisect_right(widths, (dw, len(pending))) - 1
+                        while k >= 0 and widths[k][1] == rect_index:
+                            k -= 1
+                        slack = dw - widths[k][0] if k >= 0 else dw
+                        score = (new_used > used, fy, slack, dw, -area, fx)
+                    elif mode == "bssf":
                         score = (min(dw, dh), max(dw, dh), new_used, -area, fy, fx)
                     elif mode == "baf":
                         score = (dw * dh, min(dw, dh), new_used, -area, fy, fx)
@@ -1516,6 +1532,7 @@ def _pack_dynamic_pages(rects: List[_ItemRect], W: int, L: int, gap: int,
 
     for mode in ("bssf", "baf", "height", "fill", "fill_fit", "long", "long_fill"):
         run(mode, None, 1)
+    run("pair", None, 1)
 
     # 固定试验数而非按截止时间截断，保证同输入、同预算的结果可复现。
     # 大图批按 n² 缩减试验数，避免联合选点的计算量随批大小失控。
