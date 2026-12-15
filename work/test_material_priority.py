@@ -100,3 +100,93 @@ def test_column_search_shortens_single_page_without_mutating_input():
     result=refine_columns(rolls,100,200,1)
     assert result[0].used_length_cm==80 and rolls[0].used_length_cm==161
     assert sorted(p.item.index for p in result[0].placements)==[1,2]
+
+def test_width_sensitive_starts():
+    for mode in ("balance", "bridge", "bottom"):
+        rs = [packer._ItemRect(rect(i,0,0,w,180).item,w,18000)
+              for i,w in enumerate((7200,7180),1)]
+        for width in (14400,14410,16200,16250):
+            result = packer._pack_dynamic_once(rs,width,40000,30,mode)
+            assert not result.unplaced and packer._layout_is_valid(result,width,40000,30)
+            assert result.used_height == (36030 if width==14400 else 18000)
+
+def test_multi_start_retains_more_expensive_seed_until_polished():
+    def plan(h):
+        return [RollLayout(1,100,200,[rect(1,0,h-90,40,90)],[],h)]
+    def polish(seed):
+        return plan({100:98,105:91}[seed[0].used_length_cm])
+    assert pages._polish_starts([plan(100),plan(105)],200,polish,None)[0].used_length_cm==91
+
+def test_multi_start_skips_duplicates_and_respects_deadline():
+    seed=[RollLayout(1,100,200,[rect(1,0,0,40,100)],[],100)]
+    seen=[]
+    def polish(s):
+        seen.append(s)
+        return s
+    assert pages._polish_starts([seed,seed],200,polish,None)==seed
+    assert len(seen)==1
+    assert pages._polish_starts([seed],200,polish,0)==seed
+    assert len(seen)==1
+
+def test_multi_start_rejects_lost_or_resized_artwork():
+    seed=[RollLayout(1,100,200,[rect(1,0,0,40,100),rect(2,50,0,40,80)],[],100)]
+    for bad in ([],[rect(2,50,0,40,80)],[rect(1,0,0,40,50),rect(2,50,0,40,80)]):
+        def polish(s):
+            return [RollLayout(1,100,200,bad,[],80)]
+        assert pages._polish_starts([seed],200,polish,None) is seed
+
+def test_block_search_rebuilds_stack_and_keeps_all_items():
+    from app.strip_search import refine_blocks
+    original=[RollLayout(1,100,300,[rect(i,0,(i-1)*61,49,60) for i in range(1,5)],[],243)]
+    result=refine_blocks(original,100,300,1,rounds=1)
+    assert result[0].used_length_cm<243
+    assert sorted(p.item.index for p in result[0].placements)==[1,2,3,4]
+    assert original[0].used_length_cm==243
+    assert refine_blocks(original,100,300,1,deadline=0) is original
+
+def test_block_search_keeps_full_width_pages():
+    from app.strip_search import refine_blocks
+    original=[RollLayout(i,100,100,[rect(i,0,0,100,100)],[],100) for i in (1,2)]
+    assert refine_blocks(original,100,100,1,rounds=1) is original
+
+def test_wide_block_pass_preserves_incumbent_and_deadline():
+    from app.strip_search import refine_blocks
+    rolls = [RollLayout(1,100,500,[rect(i,0,(i-1)*61,49,60) for i in range(1,9)],[],487)]
+    assert refine_blocks(rolls,100,500,1,rounds=1,wide=True,deadline=0) is rolls
+    result = refine_blocks(rolls,100,500,1,rounds=1,wide=True)
+    assert result[0].used_length_cm < 487
+    assert sorted(p.item.index for p in result[0].placements) == list(range(1,9))
+    assert rolls[0].used_length_cm == 487
+
+def test_gap_weights_prioritize_sparse_band():
+    from app.strip_search import _gap_weights
+    seq=[(1,100,60,0,False),(2,30,60,0,False)]
+    assert _gap_weights(seq,100)==[0,4200]
+
+def test_history_multi_page_polish_saves_only_shorter(monkeypatch):
+    import threading
+    from app import ui
+    from app.models import LayoutResult, ScanResult
+    rolls=[RollLayout(1,100,100,[rect(1,0,0,49,80)],[],80),
+           RollLayout(2,100,80,[rect(2,0,0,49,80)],[],80)]
+    items=[r.placements[0].item for r in rolls]
+    scan=ScanResult(Path('.'),items,None,'')
+    result=LayoutResult(Path('.'),items,rolls,[],[],[],None,roll_width_cm=100,
+                        roll_length_cm=100,gap_cm=1,page_mode=True)
+    saved=[]
+    def save(scan, candidate, key):
+        saved.append(key)
+        return candidate
+    monkeypatch.setattr(ui,'choose_and_save',save)
+    event=threading.Event()
+    def run():
+        return ui._polish_final(scan,result,1,event,lambda _:None,'abc')
+    event.set()
+    assert run() is result and not saved
+    event.clear()
+    result.pattern_source='manual'
+    assert run() is result and not saved
+    result.pattern_source=''
+    out=run()
+    assert len(out.rolls)==1 and out.rolls[0].max_length_cm==out.rolls[0].used_length_cm<=100 and saved==['abc']
+    assert len(result.rolls)==2 and out.packed_count==2
