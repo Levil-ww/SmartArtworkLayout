@@ -728,6 +728,31 @@ def _optimize_page_exchanges(pages, width_cm, page_cm, gap_cm, budget_sec):
     return result
 
 
+def _polish_starts(starts, page_cm, polish, deadline):
+    """Compare complete layouts after refinement, retaining the original incumbent."""
+    def inventory(layout):
+        return sorted((p.item.index, *sorted((cm_to_units(p.w_cm), cm_to_units(p.h_cm))))
+                      for page in layout for p in page.placements)
+
+    best = starts[0]
+    expected = inventory(best)
+    seen = set()
+    for seed in starts:
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        signature = tuple(tuple(sorted((p.item.index, p.x_cm, p.y_cm, p.w_cm, p.h_cm)
+                                       for p in page.placements)) for page in seed)
+        if signature in seen:
+            continue
+        seen.add(signature)
+        candidate = polish(seed)
+        if inventory(candidate) != expected:
+            continue
+        if _fixed_page_key(candidate, page_cm) < _fixed_page_key(best, page_cm):
+            best = candidate
+    return best
+
+
 def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec=3.0,
                       single_roll=False, cpsat_cutting=False,
                       strict_budget=False):
@@ -983,16 +1008,21 @@ def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec
     # 多页直接优化真实物料；单页只试少量确定性构造，避免无效随机搜索开销。
     dynamic_items = [i for i in scan.items
                      if not i.excluded and id(i) not in oversized_ids]
+    multi = not single_roll and budget_sec >= 10
+    starts = [pages] if multi and pages and not pending else []
+    alternatives = [] if multi else None
     if dynamic_items:
         dynamic_rects = [_ItemRect(i, cm_to_units(i.actual_w_cm),
                                    cm_to_units(i.actual_h_cm)) for i in dynamic_items]
         dynamic_budget = budget_sec if len(pages) > 1 or pending else 0.0
         packed_dynamic = _pack_dynamic_pages(
             dynamic_rects, cm_to_units(width_cm), cm_to_units(page_cm),
-            max(0, cm_to_units(gap_cm)), dynamic_budget)
-        if packed_dynamic:
+            max(0, cm_to_units(gap_cm)), dynamic_budget, alternatives)
+        packed_starts = [packed_dynamic] if packed_dynamic else []
+        packed_starts.extend(alternatives or [])
+        for packed_seed in packed_starts:
             dynamic_pages = []
-            for page_index, packed_page in enumerate(packed_dynamic, 1):
+            for page_index, packed_page in enumerate(packed_seed, 1):
                 placements = [Placement(
                     item=p.item, x_cm=units_to_cm(p.x), y_cm=units_to_cm(p.y),
                     w_cm=units_to_cm(p.w), h_cm=units_to_cm(p.h), rotated=p.rotated)
@@ -1002,7 +1032,9 @@ def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec
                     placements=placements,
                     free_rects_cm=_free_regions_cm(placements, width_cm, page_cm),
                     used_length_cm=units_to_cm(packed_page.used_height)))
-            if (not pages or _material_cost_cm(dynamic_pages, page_cm) <
+            if multi:
+                starts.append(dynamic_pages)
+            if (pending or not pages or _material_cost_cm(dynamic_pages, page_cm) <
                     _material_cost_cm(pages, page_cm) - 0.001):
                 if progress:
                     progress('采用动态联合排布：%d 页，物料 %.0f mm' % (
@@ -1012,26 +1044,30 @@ def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec
     if not single_roll and pages and not pending and budget_sec >= 2:
         from .strip_search import improve, refine_cut, reverse_refine, refine_columns
         # Cap the work for large orders. Reuse only this run's automatic layout.
-        steps = min(100000, int(600000 * min(budget_sec, 20) / max(1, len(dynamic_items))))
-        if len(pages) == 1:
-            steps = min(steps, 20000)
-        if progress:
-            progress("正在联合调整图稿顺序、旋转与落位…")
+        base_steps = min(100000, int(600000 * min(budget_sec, 20) / max(1, len(dynamic_items))))
         stop_at = deadline if strict_budget and not ENABLE_DETERMINISTIC else None
-        pages = improve(pages, width_cm, page_cm, gap_cm, steps, stop_at)
-        if len(pages) > 1 and budget_sec >= 10:
-            pages = refine_cut(pages, width_cm, page_cm, gap_cm, steps * 4 // 5, stop_at)
-            if budget_sec >= 20:
-                pages = reverse_refine(pages, width_cm, page_cm, gap_cm,
-                                       steps * 2 // 5, stop_at)
-        if budget_sec >= 10:
+
+        def polish(pages):
+            steps = min(base_steps, 20000) if len(pages) == 1 else base_steps
             if progress:
-                progress("正在匹配列间空隙并交换图稿…")
-            column_stop = time.monotonic() + min(8.0, budget_sec * .4)
-            if stop_at is not None:
-                column_stop = min(column_stop, stop_at)
-            pages = refine_columns(pages, width_cm, page_cm, gap_cm,
-                                   None if ENABLE_DETERMINISTIC else column_stop)
+                progress("正在联合调整图稿顺序、旋转与落位…")
+            pages = improve(pages, width_cm, page_cm, gap_cm, steps, stop_at)
+            if len(pages) > 1 and budget_sec >= 10:
+                pages = refine_cut(pages, width_cm, page_cm, gap_cm, steps * 4 // 5, stop_at)
+                if budget_sec >= 20:
+                    pages = reverse_refine(pages, width_cm, page_cm, gap_cm,
+                                           steps * 2 // 5, stop_at)
+            if budget_sec >= 10:
+                if progress:
+                    progress("正在匹配列间空隙并交换图稿…")
+                column_stop = time.monotonic() + min(8.0, budget_sec * .4)
+                if stop_at is not None:
+                    column_stop = min(column_stop, stop_at)
+                pages = refine_columns(pages, width_cm, page_cm, gap_cm,
+                                       None if ENABLE_DETERMINISTIC else column_stop)
+            return pages
+
+        pages = _polish_starts([pages] + starts, page_cm, polish, stop_at)
     source_note = ""
     if not single_roll and pages:
         # P1 列骨架模式：只复用 x/页骨架，y 用 CP-SAT 重解。
@@ -1122,6 +1158,19 @@ def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec
                                                       gap_cm, polish_budget)
                     except Exception:
                         pass  # 保留此前已验证的结果
+    if multi and pages and not pending and not source_note:
+        from .strip_search import refine_blocks
+        if progress:
+            progress("正在重组相邻图稿并回填末页…")
+        pages = refine_blocks(pages, width_cm, page_cm, gap_cm,
+                              deadline if strict_budget and not ENABLE_DETERMINISTIC else None,
+                              rounds=4 if budget_sec >= 20 else 1)
+        if budget_sec >= 20 and len(dynamic_items) >= 6:
+            if progress:
+                progress("正在扩大重排范围并比较实际用布…")
+            pages = refine_blocks(pages, width_cm, page_cm, gap_cm,
+                                  deadline if strict_budget and not ENABLE_DETERMINISTIC else None,
+                                  rounds=2, wide=True)
     if pages:
         pages[-1] = replace(pages[-1], max_length_cm=pages[-1].used_length_cm)
     unplaced = [i for i in scan.items if not i.excluded and (id(i) in oversized_ids or i in pending)]

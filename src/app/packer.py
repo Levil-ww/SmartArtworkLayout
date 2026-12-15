@@ -1424,7 +1424,7 @@ def _pack_dynamic_once(rects: List[_ItemRect], W: int, L: int, gap: int,
     _bump_trials()
     from bisect import bisect_right
     # Pad right/bottom only so exact pairs share one gap.
-    pairing = mode == "pair"
+    pairing = mode in ("pair", "balance", "bridge", "bottom")
     pad = gap if pairing else 0
     free: List[Rect] = [(0, 0, W + pad, L + pad)]
     placed: List[_Packed] = []
@@ -1455,7 +1455,16 @@ def _pack_dynamic_once(rects: List[_ItemRect], W: int, L: int, gap: int,
                         while k >= 0 and widths[k][1] == rect_index:
                             k -= 1
                         slack = dw - widths[k][0] if k >= 0 else dw
-                        score = (new_used > used, fy, slack, dw, -area, fx)
+                        # Keep the original pair score alongside alternatives that
+                        # favor tight pockets, wider anchors or long vertical pieces.
+                        if mode == "balance":
+                            score = (new_used > used, fy, slack + min(dw, dh)//8, -area, fx)
+                        elif mode == "bridge":
+                            score = (fy, slack + dw//12, -area, fx)
+                        elif mode == "bottom":
+                            score = (fy, slack, -h, dw, fx)
+                        else:
+                            score = (new_used > used, fy, slack, dw, -area, fx)
                     elif mode == "bssf":
                         score = (min(dw, dh), max(dw, dh), new_used, -area, fy, fx)
                     elif mode == "baf":
@@ -1502,12 +1511,13 @@ def _pack_dynamic_once(rects: List[_ItemRect], W: int, L: int, gap: int,
 
 
 def _pack_dynamic_pages(rects: List[_ItemRect], W: int, L: int, gap: int,
-                        budget_sec: float) -> Optional[List[_PackResult]]:
+                        budget_sec: float, alternatives=None) -> Optional[List[_PackResult]]:
     """动态选图的多起点整批候选，按真实分页物料而非各页高度和选优。"""
     if not rects:
         return []
     best = None
     best_key = None
+    families = {}
 
     def run(mode: str, rng: Optional[random.Random], top_k: int):
         nonlocal best, best_key
@@ -1526,13 +1536,18 @@ def _pack_dynamic_pages(rects: List[_ItemRect], W: int, L: int, gap: int,
             return
         material = (len(pages) - 1) * L + pages[-1].used_height
         key = (material, sum(page.used_height for page in pages))
+        if alternatives is not None:
+            family = mode in ("balance", "bridge", "bottom")
+            if family not in families or key < families[family][0]:
+                families[family] = key, pages
         if best_key is None or key < best_key:
             best_key = key
             best = pages
 
     for mode in ("bssf", "baf", "height", "fill", "fill_fit", "long", "long_fill"):
         run(mode, None, 1)
-    run("pair", None, 1)
+    for mode in ("pair", "balance", "bridge", "bottom"):
+        run(mode, None, 1)
 
     # 固定试验数而非按截止时间截断，保证同输入、同预算的结果可复现。
     # 大图批按 n² 缩减试验数，避免联合选点的计算量随批大小失控。
@@ -1548,6 +1563,8 @@ def _pack_dynamic_pages(rects: List[_ItemRect], W: int, L: int, gap: int,
     for trial in range(long_fill_trials):
         rng = random.Random(921211 + trial * 7919)
         run("long_fill", rng, 2)
+    if alternatives is not None:
+        alternatives.extend(candidate for _, candidate in families.values() if candidate is not best)
     return best
 
 

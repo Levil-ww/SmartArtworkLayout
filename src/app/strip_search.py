@@ -367,3 +367,159 @@ def refine_columns(pages, width_cm, page_cm, gap_cm, deadline=None, rounds=6):
         return pages
     rows = [row for _, row, _ in packed]
     return pages[:-2] + _validated_pages(rows, pair, width_cm, page_cm, gap_cm)
+
+
+def _gap_weights(seq, width):
+    """Share the unused area of each horizontal band among its active pieces."""
+    _, rows, _ = _drop(seq, width, sum(p[2] for p in seq))
+    edges = sorted({y for _, _, y, _, _, _ in rows} |
+                   {y+h for _, _, y, _, h, _ in rows})
+    weights = [0.0] * len(rows)
+    for y, end in zip(edges, edges[1:]):
+        active = [i for i, (_, _, top, _, h, _) in enumerate(rows) if top <= y < top+h]
+        if active:
+            unused = width - sum(rows[i][3] for i in active)
+            share = unused * (end-y) / len(active)
+            for i in active:
+                weights[i] += share
+    return weights
+
+
+def _rebuild_blocks(seq, width, attempts, seed, expired, wide=False, targeted=False):
+    """Reinsert small groups across complementary floor and ceiling profiles."""
+    rng = random.Random(seed)
+    height = _drop(seq, width)[0]
+    weights = _gap_weights(seq, width) if targeted else []
+    for step in range(attempts):
+        if expired():
+            break
+        if step % 2:
+            seq = seq[::-1]
+            weights.reverse()
+        start = rng.randrange(len(seq))
+        size = rng.randint(6, 13) if wide else rng.randint(3, 7)
+        if step % 3:
+            if weights and sum(weights):
+                center = rng.choices(range(len(seq)), weights)[0]
+                start = max(0, center - rng.randrange(size))
+            group = seq[start:start+size]
+            base = seq[:start] + seq[start+size:]
+        else:
+            ids = set(rng.sample(range(len(seq)), min(size, len(seq))))
+            group = [p for k, p in enumerate(seq) if k in ids]
+            base = [p for k, p in enumerate(seq) if k not in ids]
+        if _drop(base, width)[0] >= height:
+            continue
+        if step % 4:
+            group.sort(key=lambda p: p[1]*p[2], reverse=True)
+        else:
+            rng.shuffle(group)
+        for piece in group:
+            base = _insert_column(base, piece, width, height-1)
+            if not base:
+                break
+        if base:
+            seq = base
+            if targeted:
+                weights = _gap_weights(seq, width)
+            height = _drop(seq, width)[0]
+    return seq
+
+
+def _exchange_blocks(front, tail, width, length, attempts, expired, wide=False):
+    """Fill first-page slack with a mixed group, retaining only shorter tails."""
+    rng = random.Random(17)
+    height = _drop(tail, width)[0]
+    for step in range(attempts):
+        if expired():
+            break
+        if step % 2:
+            front, tail = front[::-1], tail[::-1]
+        j, k = rng.randrange(len(tail)), rng.randrange(len(front))
+        if wide:
+            a, b = rng.randint(2, 6), rng.randint(3, 9)
+        else:
+            a, b = rng.randint(1, 3), rng.randint(1, 5)
+        right = tail[:j] + tail[j+a:]
+        if _drop(right, width)[0] >= height:
+            continue
+        left = front[:k] + front[k+b:]
+        group = front[k:k+b] + tail[j:j+a]
+        if step % 3:
+            group.sort(key=lambda p: p[1]*p[2], reverse=True)
+        else:
+            rng.shuffle(group)
+        for piece in group:
+            trial = _insert_column(left, piece, width, length)
+            if trial:
+                left = trial
+            else:
+                right = _insert_column(right, piece, width, height-1)
+                if not right:
+                    break
+        if right is not None and left:
+            front, tail = left, right
+            if not tail:
+                break
+            height = _drop(tail, width)[0]
+    return front, tail
+
+
+def refine_blocks(pages, width_cm, page_cm, gap_cm, deadline=None, rounds=4, *, wide=False, targeted=False, stop_event=None):
+    """Rebuild the winning layout once, after all starting plans compete."""
+    def expired():
+        return ((stop_event is not None and stop_event.is_set()) or
+                (deadline is not None and time.monotonic() >= deadline))
+
+    if not pages or expired():
+        return pages
+    pair = pages[-2:]
+    gap = cm_to_units(gap_cm)
+    width, length = cm_to_units(width_cm)+gap, cm_to_units(page_cm)+gap
+    seqs = [[(p.item, cm_to_units(p.w_cm)+gap, cm_to_units(p.h_cm)+gap,
+              cm_to_units(p.x_cm), p.rotated)
+             for p in sorted(page.placements, key=lambda p: p.y_cm)] for page in pair]
+    if any(not seq or len(seq) > 180 for seq in seqs):
+        return pages
+    for cycle in range(rounds):
+        if expired():
+            break
+        seqs = [_rebuild_blocks(s, width, 800, 31+cycle, expired, wide, targeted) for s in seqs]
+        if len(seqs) == 2:
+            left, right = _exchange_blocks(*seqs, width, length, 1000, expired, wide)
+            seqs = [left, right] if right else [left]
+    packed = [_drop(seq, width, length) for seq in seqs]
+    if any(rest for _, _, rest in packed):
+        return pages
+    if len(seqs) == len(pair) and packed[-1][0]-gap >= cm_to_units(pair[-1].used_length_cm):
+        return pages
+    rows = [row for _, row, _ in packed]
+    if sorted(id(p.item) for page in pair for p in page.placements) != sorted(
+            id(p[0]) for row in rows for p in row):
+        return pages
+    return pages[:-2] + _validated_pages(rows, pair, width_cm, page_cm, gap_cm)
+
+
+def polish_page_result(result, stop_event, seconds=20):
+    """Continue a complete automatic page layout without modifying its saved copy."""
+    from dataclasses import replace
+    from .pages import _material_cost_cm
+
+    if (not result.page_mode or result.single_roll or result.unplaced or
+            result.pattern_source or result.filler_indices or len(result.rolls) < 2):
+        return result
+    length = result.roll_length_cm
+    pages = result.rolls
+    deadline = time.monotonic() + seconds
+    for wide in (False, True, False):
+        if stop_event.is_set() or time.monotonic() >= deadline:
+            break
+        candidate = refine_blocks(pages, result.roll_width_cm, length, result.gap_cm,
+                                  deadline, rounds=1, wide=wide, targeted=True,
+                                  stop_event=stop_event)
+        if _material_cost_cm(candidate, length) < _material_cost_cm(pages, length) - .001:
+            pages = candidate
+    if pages is result.rolls:
+        return result
+    pages[-1] = replace(pages[-1], max_length_cm=pages[-1].used_length_cm)
+    return replace(result, rolls=pages, suggestions=[])

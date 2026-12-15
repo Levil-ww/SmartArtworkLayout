@@ -119,13 +119,20 @@ def _polish_final(scan: ScanResult, result: LayoutResult, gap_cm: float, stop_ev
     （整列右移约 2 秒、长条配对约 4 秒），最终布局上往往一个都撞不到。这里先
     用一段预算重跑局部压实链，再用整卷 CP-SAT 精修，只接受图稿集合不变、合法
     且严格更短的结果；异常或没有变短时原样返回，因此不会让任何批次结果变差。
-    多页结果跳过（非末页按页长落盘没有物料收益）。
+    多页自动布局按空隙面积重排末两页，以实际导出长度择优。
     """
-    if result is None or not result.rolls or len(result.rolls) != 1:
-        return result
-    if stop_event.is_set():
+    if result is None or not result.rolls or stop_event.is_set():
         return result
     try:
+        if len(result.rolls) > 1:
+            from .strip_search import polish_page_result
+            if result.pattern_source or not result.page_mode or result.unplaced:
+                return result
+            emit('正在从最佳自动布局继续优化末两页空隙…')
+            polished = polish_page_result(result, stop_event)
+            if polished is result or history_key is None:
+                return polished
+            return choose_and_save(scan, polished, history_key)
         emit('收尾抛光：局部压实 %.0f 秒 + 整卷 CP-SAT %.0f 秒（只接受更短的方案）…'
              % (_POLISH_CHAIN_BUDGET_SEC, _POLISH_BUDGET_SEC))
         polished = polish_single_roll(result, gap_cm, _POLISH_BUDGET_SEC, emit,
