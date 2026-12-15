@@ -1595,8 +1595,7 @@ class MainWindow(QMainWindow):
         self.combo_mode.setCurrentText("多页")
         self.combo_mode.setFixedWidth(76)
         self.combo_mode.setToolTip("多页：以卷长作为每页长度，自动逐页排完全部图稿\n"
-                                   "单页：只把当前这一页排满，排不下的图稿列入未排清单，"
-                                   "可点击「新窗口排剩余图稿」接着排")
+                                   "单页：只把当前这一页排满，排不下的图稿列入未排清单")
         row2.addWidget(self.combo_mode)
         row2.addWidget(QLabel("压缩"))
         self.combo_comp = QComboBox()
@@ -1621,17 +1620,11 @@ class MainWindow(QMainWindow):
         self.btn_export.setMinimumWidth(104)
         self.btn_export.setEnabled(False)
         self.btn_export.clicked.connect(self.export_tiff)
-        self.btn_open_rest = QPushButton("新窗口排剩余图稿")
-        self.btn_open_rest.setMinimumWidth(142)
-        self.btn_open_rest.setEnabled(False)
-        self.btn_open_rest.setToolTip("把本页未排入的图稿直接带入新窗口，继承当前参数并自动继续排版；原窗口保持不变")
-        self.btn_open_rest.clicked.connect(self.open_remaining_window)
         self.btn_new = QPushButton("新建窗口")
         self.btn_new.setMinimumWidth(82)
         self.btn_new.clicked.connect(self.open_new_window)
         row2.addWidget(self.btn_start)
         row2.addWidget(self.btn_export)
-        row2.addWidget(self.btn_open_rest)
         row2.addWidget(self.btn_new)
         root.addLayout(row2)
 
@@ -1934,7 +1927,6 @@ class MainWindow(QMainWindow):
         self.btn_select_printed.setChecked(False)
         self.btn_select_printed.setEnabled(False)
         self.btn_export.setEnabled(False)
-        self.btn_open_rest.setEnabled(False)
         self.btn_detail.setEnabled(False)
         self.chk_combos.setChecked(False)
         self.chk_combos.setEnabled(False)
@@ -2323,9 +2315,6 @@ class MainWindow(QMainWindow):
         self.btn_select_printed.setChecked(False)
         self.btn_select_printed.setEnabled(bool(layout.packed_count))
         self.btn_export.setEnabled(True)
-        self.btn_open_rest.setEnabled(
-            layout.single_roll and not layout.page_mode
-            and bool(layout.unplaced_originals))
         self.btn_detail.setEnabled(True)
         self.chk_combos.setEnabled(bool(layout.packed_count))
         self.btn_leftover.setEnabled(bool(layout.packed_count))
@@ -2582,40 +2571,6 @@ class MainWindow(QMainWindow):
         self.lbl_status.setText(
             "已删除 %d 张补图；原图位置与用布长度不变，剩余补图 %d 张"
             % (len(dlg.picked), result.filler_count))
-
-    # ---------------- 剩余图稿接续 ----------------
-    def open_remaining_window(self):
-        """把单页未排入图稿带入独立新窗口，继承参数并自动继续排版。"""
-        layout = self.layout_result
-        if (layout is None or layout.page_mode or not layout.single_roll
-                or not layout.unplaced_originals):
-            return None
-        if ((self.layout_worker is not None and self.layout_worker.isRunning())
-                or (self.export_worker is not None and self.export_worker.isRunning())):
-            return None
-
-        paths = [item.path for item in layout.unplaced_originals]
-        scan = scan_files(paths, label="剩余图稿", source="来自上一窗口的单页未排入图稿")
-        if not scan.items:
-            QMessageBox.warning(
-                self, "无法接续排版",
-                "未排入图稿都无法读取，请检查原图是否被移动、删除或损坏。")
-            return None
-
-        win = self.open_new_window()
-        win.combo_width.setCurrentText(self.combo_width.currentText())
-        win.spin_length.setValue(self.spin_length.value())
-        win.spin_gap.setValue(self.spin_gap.value())
-        win.combo_budget.setCurrentText(self.combo_budget.currentText())
-        win.combo_comp.setCurrentText(self.combo_comp.currentText())
-        win.combo_mode.setCurrentText("单页")
-        win.chk_cpsat.setChecked(self.chk_cpsat.isChecked())
-        win._last_dir = str(scan.items[0].path.parent)
-        win._load_scan(scan, "%s（上一窗口未排入 %d 张）" % (scan.folder, len(scan.items)))
-        if scan.warnings:
-            QMessageBox.warning(win, "部分图稿未载入", "\n".join(scan.warnings))
-        win.start_layout()
-        return win
 
     # ---------------- 导出 ----------------
     def export_tiff(self):
@@ -2909,10 +2864,6 @@ class MainWindow(QMainWindow):
         self.btn_export_sel.setEnabled(
             (not busy) and self._sel_export_span is not None
             and self.canvas.select_printed_mode)
-        self.btn_open_rest.setEnabled(
-            (not busy) and self.layout_result is not None
-            and self.layout_result.single_roll and not self.layout_result.page_mode
-            and bool(self.layout_result.unplaced_originals))
         self.btn_new.setEnabled(True)
         self.combo_width.setEnabled(not busy)
         self.spin_length.setEnabled(not busy)

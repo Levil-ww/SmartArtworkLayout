@@ -180,7 +180,7 @@ def unplaced_reason(it, layout: "LayoutResult") -> str:
     if short_ > layout.roll_width_cm or long_ > layout.roll_length_cm:
         return "单图超出卷面（超过卷宽或卷长）"
     if getattr(layout, "single_roll", False):
-        return "本卷已排满，留待下一卷（可点击「新窗口排剩余图稿」接着排）"
+        return "本卷已排满，留待下一卷"
     return "卷面已无合适空档（长宽组合排不进）"
 
 
@@ -320,7 +320,7 @@ def build_report_text(layout: LayoutResult, scan: Optional[ScanResult] = None,
 
     if layout.unplaced:
         if getattr(layout, "single_roll", False):
-            add("【未排入清单】本卷已排满，以下 %d 张留待下一卷（可点击「新窗口排剩余图稿」接着排）："
+            add("【未排入清单】本卷已排满，以下 %d 张留待下一卷："
                 % len(layout.unplaced))
         else:
             add("【未排入清单】")
