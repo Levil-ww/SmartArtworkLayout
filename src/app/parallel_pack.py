@@ -149,7 +149,7 @@ def _worker(conn, order, scan, width, length, gap, single_roll, page_mode,
 
 def run_parallel_best(ctx, scan, width, length, gap, single_roll, page_mode,
                       cpsat_cutting, stop_event, progress_queue, max_search_sec=600,
-                      on_best=None):
+                      on_best=None, *, try_width_order=False):
     """spawn 多个进程并行比较图序，返回较优的 LayoutResult。
 
     ctx 必须是 multiprocessing.get_context('spawn')，由调用方创建以便
@@ -160,7 +160,7 @@ def run_parallel_best(ctx, scan, width, length, gap, single_roll, page_mode,
     mp_stop = ctx.Event()
     parents, procs = [], []
     orders = ORDERS
-    if page_mode and 20 <= len(getattr(scan, 'items', ())) <= 180:
+    if try_width_order and page_mode and 20 <= len(getattr(scan, 'items', ())) <= 180:
         orders = ORDERS + ('拼宽组合',)
     for order in orders:
         parent, child = ctx.Pipe(duplex=False)
@@ -242,3 +242,63 @@ def run_parallel_best(ctx, scan, width, length, gap, single_roll, page_mode,
     best.warnings.append('已并行比较 %d 种图序（%s），采用%s'
                          % (len(results), ' / '.join(results), winner))
     return best
+
+
+def _edge_polish_worker(sender, result, deadline):
+    from .strip_search import polish_page_result
+    try:
+        candidate = polish_page_result(result, threading.Event(),
+                                       max(0, deadline-time.monotonic()), targeted="edge")
+        sender.send(candidate)
+    finally:
+        sender.close()
+
+
+def polish_competing(scan, result, stop_event, seconds=35):
+    """Compare the original polish with a right-edge search in the same time window."""
+    import multiprocessing
+    from .pages import _material_cost_cm
+    from .strip_search import polish_page_result
+
+    if stop_event.is_set() or seconds <= 0:
+        return result
+    if (not result.page_mode or result.single_roll or result.pattern_source or
+            result.unplaced or result.filler_indices or len(result.rolls) < 2 or
+            any(len(r.placements) > 180 for r in result.rolls[-2:])):
+        return polish_page_result(result, stop_event, seconds)
+
+    deadline = time.monotonic() + seconds
+    ctx = multiprocessing.get_context("spawn")
+    receiver, sender = ctx.Pipe(duplex=False)
+    worker = ctx.Process(target=_edge_polish_worker, args=(sender, result, deadline))
+    try:
+        try:
+            worker.start()
+        except (OSError, RuntimeError, TypeError, AttributeError):
+            return polish_page_result(result, stop_event, seconds)
+        finally:
+            sender.close()
+        best = polish_page_result(result, stop_event, seconds)
+        while not stop_event.is_set():
+            if receiver.poll(0.05):
+                try:
+                    candidate = receiver.recv()
+                except (EOFError, OSError):
+                    break
+                length = result.roll_length_cm
+                if (_material_cost_cm(candidate.rolls, length) <
+                        _material_cost_cm(best.rolls, length) - .001 and
+                        _preview_is_valid(scan, candidate, result.roll_width_cm,
+                                          length, result.gap_cm)):
+                    return candidate
+                break
+            if time.monotonic() >= deadline + .25:
+                break
+        return best
+    finally:
+        receiver.close()
+        if worker.pid is not None:
+            worker.join(.1)
+            if worker.is_alive():
+                worker.terminate()
+                worker.join(.5)

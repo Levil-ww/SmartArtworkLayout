@@ -586,39 +586,42 @@ def _insert_tail_neighborhood(pages, width_cm, page_cm, gap_cm, budget_sec):
             if left <= 0.05:
                 break
             removed = {id(p.item) for p in conflicts}
-            model = cp_model.CpModel()
-            x_intervals, y_intervals = [], []
-            for p, px, py, pw, ph in fixed_all:
-                if id(p.item) not in removed:
-                    x_intervals.append(model.NewFixedSizeIntervalVar(px, pw + gap, 'fixed_x'))
-                    y_intervals.append(model.NewFixedSizeIntervalVar(py, ph + gap, 'fixed_y'))
-            x_intervals.append(model.NewFixedSizeIntervalVar(x, w + gap, 'insert_x'))
-            y_intervals.append(model.NewFixedSizeIntervalVar(y, h + gap, 'insert_y'))
+            # The candidate scan already checked bounds and spacing. With no
+            # overlaps there are no placement decisions for CP-SAT to make.
             choices = []
-            objective = []
-            for i, p in enumerate(conflicts):
-                rw, rh = cm_to_units(p.item.actual_w_cm), cm_to_units(p.item.actual_h_cm)
-                options = []
-                for j, (cw, ch, cr) in enumerate(((rw, rh, False), (rh, rw, True))):
-                    if cw > W or ch > L or (j and rw == rh):
-                        continue
-                    use = model.NewBoolVar('use_%d_%d' % (i, j))
-                    vx = model.NewIntVar(0, W - cw, 'x_%d_%d' % (i, j))
-                    vy = model.NewIntVar(0, L - ch, 'y_%d_%d' % (i, j))
-                    x_intervals.append(model.NewOptionalFixedSizeIntervalVar(vx, cw + gap, use, 'x'))
-                    y_intervals.append(model.NewOptionalFixedSizeIntervalVar(vy, ch + gap, use, 'y'))
-                    options.append(use)
-                    choices.append((p.item, vx, vy, cw, ch, cr, use))
-                    objective.append(cw * ch * use)
-                model.AddAtMostOne(options)
-            model.AddNoOverlap2D(x_intervals, y_intervals)
-            model.Maximize(sum(objective))
-            solver = cp_model.CpSolver()
-            solver.parameters.num_search_workers = 2
-            solver.parameters.max_time_in_seconds = min(1.0, left)
-            status = solver.Solve(model)
-            if status not in (cp_model.FEASIBLE, cp_model.OPTIMAL):
-                continue
+            if conflicts:
+                model = cp_model.CpModel()
+                x_intervals, y_intervals = [], []
+                for p, px, py, pw, ph in fixed_all:
+                    if id(p.item) not in removed:
+                        x_intervals.append(model.NewFixedSizeIntervalVar(px, pw + gap, 'fixed_x'))
+                        y_intervals.append(model.NewFixedSizeIntervalVar(py, ph + gap, 'fixed_y'))
+                x_intervals.append(model.NewFixedSizeIntervalVar(x, w + gap, 'insert_x'))
+                y_intervals.append(model.NewFixedSizeIntervalVar(y, h + gap, 'insert_y'))
+                objective = []
+                for i, p in enumerate(conflicts):
+                    rw, rh = cm_to_units(p.item.actual_w_cm), cm_to_units(p.item.actual_h_cm)
+                    options = []
+                    for j, (cw, ch, cr) in enumerate(((rw, rh, False), (rh, rw, True))):
+                        if cw > W or ch > L or (j and rw == rh):
+                            continue
+                        use = model.NewBoolVar('use_%d_%d' % (i, j))
+                        vx = model.NewIntVar(0, W - cw, 'x_%d_%d' % (i, j))
+                        vy = model.NewIntVar(0, L - ch, 'y_%d_%d' % (i, j))
+                        x_intervals.append(model.NewOptionalFixedSizeIntervalVar(vx, cw + gap, use, 'x'))
+                        y_intervals.append(model.NewOptionalFixedSizeIntervalVar(vy, ch + gap, use, 'y'))
+                        options.append(use)
+                        choices.append((p.item, vx, vy, cw, ch, cr, use))
+                        objective.append(cw * ch * use)
+                    model.AddAtMostOne(options)
+                model.AddNoOverlap2D(x_intervals, y_intervals)
+                model.Maximize(sum(objective))
+                solver = cp_model.CpSolver()
+                solver.parameters.num_search_workers = 2
+                solver.parameters.max_time_in_seconds = min(1.0, left)
+                status = solver.Solve(model)
+                if status not in (cp_model.FEASIBLE, cp_model.OPTIMAL):
+                    continue
             first_placements = [p for p in first.placements if id(p.item) not in removed]
             first_placements.append(Placement(incoming.item, units_to_cm(x), units_to_cm(y),
                                               units_to_cm(w), units_to_cm(h), rotated))

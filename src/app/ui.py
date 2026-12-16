@@ -155,11 +155,11 @@ def _polish_final(scan: ScanResult, result: LayoutResult, gap_cm: float, stop_ev
         return result
     try:
         if len(result.rolls) > 1:
-            from .strip_search import polish_page_result
+            from .parallel_pack import polish_competing
             if result.pattern_source or not result.page_mode or result.unplaced:
                 return result
             emit('正在从最佳自动布局继续优化末两页空隙…')
-            polished = polish_page_result(result, stop_event)
+            polished = polish_competing(scan, result, stop_event)
             if polished is result or history_key is None:
                 return polished
             return choose_and_save(scan, polished, history_key)

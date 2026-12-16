@@ -404,6 +404,27 @@ def refine_columns(pages, width_cm, page_cm, gap_cm, deadline=None, rounds=6):
     return _accept_rebuild(pages, pair, seqs, width_cm, page_cm, gap_cm)
 
 
+def _edge_weights(seq, width):
+    """Charge each band of right-edge waste to its rightmost rectangle."""
+    _, rows, _ = _drop(seq, width, sum(p[2] for p in seq))
+    weights = [0] * len(rows)
+    events = []
+    for i, (_, x, y, w, h, _) in enumerate(rows):
+        events.extend(((y, 1, i), (y+h, 0, i)))
+    active = {}
+    prev = 0
+    for y, opening, i in sorted(events):
+        if active and y > prev:
+            owner = max(active, key=active.get)
+            weights[owner] += (width-active[owner]) * (y-prev)
+        if opening:
+            active[i] = rows[i][1] + rows[i][3]
+        else:
+            del active[i]
+        prev = y
+    return weights
+
+
 def _gap_weights(seq, width):
     """Share the unused area of each horizontal band among its active pieces."""
     _, rows, _ = _drop(seq, width, sum(p[2] for p in seq))
@@ -424,7 +445,8 @@ def _rebuild_blocks(seq, width, attempts, seed, expired, wide=False, targeted=Fa
     """Reinsert small groups across complementary floor and ceiling profiles."""
     rng = random.Random(seed)
     height = _drop(seq, width)[0]
-    weights = _gap_weights(seq, width) if targeted else []
+    measure = _edge_weights if targeted == "edge" else _gap_weights
+    weights = measure(seq, width) if targeted else []
     for step in range(attempts):
         if expired():
             break
@@ -456,7 +478,7 @@ def _rebuild_blocks(seq, width, attempts, seed, expired, wide=False, targeted=Fa
         if base:
             seq = base
             if targeted:
-                weights = _gap_weights(seq, width)
+                weights = measure(seq, width)
             height = _drop(seq, width)[0]
     return seq
 
@@ -705,7 +727,7 @@ def _accept_rebuild(pages, pair, seqs, width_cm, page_cm, gap_cm):
 
 
 def escape_plateau(pages, width_cm, page_cm, gap_cm, stop_event, deadline=None,
-                   cycles=20, seed=2, *, dense=False):
+                   cycles=20, seed=2, *, dense=False, targeted=True):
     """Keep equal-cost rearrangements private until a strictly shorter tail exists."""
     def expired():
         return stop_event.is_set() or (deadline is not None and time.monotonic() >= deadline)
@@ -742,7 +764,7 @@ def escape_plateau(pages, width_cm, page_cm, gap_cm, stop_event, deadline=None,
                     tail = trial
             if rng.random() < .4:
                 front.reverse()
-        front = _rebuild_blocks(front, width, 150, seed+cycle, expired, targeted=True)
+        front = _rebuild_blocks(front, width, 150, seed+cycle, expired, targeted=targeted)
         front, tail = _exchange_blocks(front, tail, width, length, 250, expired,
                                        seed_offset=seed+cycle, allow_ties=True, dense=dense)
         if not tail:
@@ -751,7 +773,7 @@ def escape_plateau(pages, width_cm, page_cm, gap_cm, stop_event, deadline=None,
     return _accept_rebuild(pages, pair, seqs, width_cm, page_cm, gap_cm)
 
 
-def polish_page_result(result, stop_event, seconds=35):
+def polish_page_result(result, stop_event, seconds=35, *, targeted=True):
     """Continue a complete automatic page layout without modifying its saved copy."""
     from dataclasses import replace
     from .pages import _material_cost_cm
@@ -776,18 +798,18 @@ def polish_page_result(result, stop_event, seconds=35):
         if stop_event.is_set() or time.monotonic() >= deadline:
             break
         candidate = refine_blocks(pages, result.roll_width_cm, length, result.gap_cm,
-                                  deadline, rounds=1, wide=wide, targeted=True,
+                                  deadline, rounds=1, wide=wide, targeted=targeted,
                                   stop_event=stop_event, seed_offset=offset)
         passes += 1
         if _material_cost_cm(candidate, length) < _material_cost_cm(pages, length) - .001:
             pages = candidate
     if len(pages) > 1 and len(pages[-1].placements) <= 180:
         pages = escape_plateau(pages, result.roll_width_cm, length, result.gap_cm,
-                               stop_event, deadline, seed=2 + result.polish_passes)
+                               stop_event, deadline, seed=2 + result.polish_passes, targeted=targeted)
     # Spend only the unused part of the original budget on a second trajectory.
     if len(pages) > 1 and len(pages[-1].placements) <= 180 and time.monotonic() < deadline:
         pages = escape_plateau(pages, result.roll_width_cm, length, result.gap_cm,
-                               stop_event, deadline, seed=passes + 1, dense=True)
+                               stop_event, deadline, seed=passes + 1, dense=True, targeted=targeted)
     if pages is result.rolls:
         if passes == result.polish_passes or stop_event.is_set():
             return result
