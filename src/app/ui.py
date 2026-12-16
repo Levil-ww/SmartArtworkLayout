@@ -2015,12 +2015,13 @@ class MainWindow(QMainWindow):
                        round(it.actual_h_cm, 2))
                 filler_groups.setdefault(key, []).append(it)
 
-        # 行数据：原图逐张一行；补图按文件聚合一行（label/indices/路径/尺寸/规格/数量）
+        # 行数据：原图逐张一行；补图按文件聚合一行（label/indices/路径/尺寸/规格/数量/尺寸异常）
         rows = []
         for it in originals:
             rows.append((str(it.index), [it.index], it.path, it.filename,
                          "%.1f×%.1f" % (it.actual_w_cm * 10, it.actual_h_cm * 10),
-                         it.named_text, 1, False, it.excluded))
+                         it.named_text, 1, False, it.excluded,
+                         it.mismatch, it.mismatch_detail))
         for group in filler_groups.values():
             first = group[0]
             indices = [i.index for i in group]
@@ -2028,13 +2029,14 @@ class MainWindow(QMainWindow):
             label = str(lo) if lo == hi else "%d~%d" % (lo, hi)
             rows.append((label, indices, first.path, first.filename,
                          "%.1f×%.1f" % (first.actual_w_cm * 10, first.actual_h_cm * 10),
-                         first.named_text, len(group), True, False))
+                         first.named_text, len(group), True, False,
+                         first.mismatch, first.mismatch_detail))
 
         table = self.art_table
         table.setRowCount(len(rows))
         packed_n = unplaced_n = excluded_n = filler_packed_n = filler_total_n = 0
         for row, (label, indices, path, filename, size_text, named_text,
-                  qty, is_filler, excluded) in enumerate(rows):
+                  qty, is_filler, excluded, mismatch, mismatch_detail) in enumerate(rows):
             if layout is None:
                 status, color = "未排", "#7a8595"
             elif is_filler:
@@ -2065,6 +2067,15 @@ class MainWindow(QMainWindow):
                     cell.setData(Qt.UserRole + 2, indices)
                 if col == 1:
                     cell.setToolTip(str(path))
+                if col == 2:
+                    cell.setToolTip("实际像素尺寸（150dpi）" +
+                                    ("　·　尺寸异常，已按实际尺寸排入" if mismatch else ""))
+                if col == 3:
+                    # 尺寸异常（命名规格与实际像素尺寸偏差超限）单独标红提示，仍按实际尺寸排入
+                    cell.setText(named_text + " ⚠" if mismatch else named_text)
+                    cell.setToolTip(mismatch_detail if mismatch else named_text)
+                    if mismatch:
+                        cell.setForeground(QColor("#c0392b"))
                 if col in (0, 2, 3, 4, 5):
                     cell.setTextAlignment(Qt.AlignCenter)
                 if col == 5:
