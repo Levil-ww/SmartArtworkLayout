@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""进程级并行三挖：文件名序 / 长边降序 / 短边降序各跑一次完整搜索，取较优者。
+"""并行比较文件名序、长边序、短边序，部分多页任务另试拼宽组合。
 
 Python 的 GIL 让同一进程内的多线程无法真正并行，故用 spawn 子进程。
 每个子进程跑一次 search_until_stopped（自带多轮深挖），主进程用与
@@ -8,7 +8,7 @@ anytime.py 相同的 quality key 比较结果，只回传更优的那个。
 短边降序对「大量等宽长条 + 窄条填缝」的批次更敏感：同一批次实测可达
 88.87%，而文件名序 / 长边序只能到 88.4% 左右，故加入该起点。
 
-墙钟时间 ≈ 单次排版（三个子进程并行）。
+实际耗时受可用 CPU 和各图序停止轮数影响。
 """
 from __future__ import annotations
 
@@ -108,7 +108,16 @@ def _worker(conn, order, scan, width, length, gap, single_roll, page_mode,
             cpsat_cutting, mp_stop, progress_queue):
     """子进程入口：跑一种图序的完整搜索，把结果 pickle 回主进程。"""
     try:
-        trial_scan = _ordered_scan(scan, order)
+        if order == '拼宽组合':
+            from .strip_search import width_order
+            from .models import cm_to_units
+            g = cm_to_units(gap)
+            pieces = [(i, cm_to_units(i.actual_w_cm)+g, cm_to_units(i.actual_h_cm)+g,
+                       0, False) for i in scan.items if not i.excluded]
+            ordered = width_order(pieces, cm_to_units(width)+g)
+            trial_scan = replace(scan, items=ordered+[i for i in scan.items if i.excluded])
+        else:
+            trial_scan = _ordered_scan(scan, order)
         if order == ORDERS[0] and not mp_stop.is_set():
             try:
                 quick_build = _make_build_fn(page_mode, False)
@@ -141,7 +150,7 @@ def _worker(conn, order, scan, width, length, gap, single_roll, page_mode,
 def run_parallel_best(ctx, scan, width, length, gap, single_roll, page_mode,
                       cpsat_cutting, stop_event, progress_queue, max_search_sec=600,
                       on_best=None):
-    """spawn 三个进程并行跑三种图序，返回较优的 LayoutResult。
+    """spawn 多个进程并行比较图序，返回较优的 LayoutResult。
 
     ctx 必须是 multiprocessing.get_context('spawn')，由调用方创建以便
     与进度队列 / 停止事件同源。stop_event 是主线程的 threading.Event，
@@ -150,7 +159,10 @@ def run_parallel_best(ctx, scan, width, length, gap, single_roll, page_mode,
     deadline = time.monotonic() + max_search_sec
     mp_stop = ctx.Event()
     parents, procs = [], []
-    for order in ORDERS:
+    orders = ORDERS
+    if page_mode and 20 <= len(getattr(scan, 'items', ())) <= 180:
+        orders = ORDERS + ('拼宽组合',)
+    for order in orders:
         parent, child = ctx.Pipe(duplex=False)
         p = ctx.Process(
             target=_worker,
@@ -223,9 +235,10 @@ def run_parallel_best(ctx, scan, width, length, gap, single_roll, page_mode,
     if not results:
         raise RuntimeError(('搜索达到时间上限且未获得可用结果' if timed_out else '所有图序均失败') + '：' + ' | '.join(errors)[:500])
     pool = valid_results if valid_results else results
-    best = min(pool.values(), key=lambda r: quality_key(r, False if page_mode else single_roll))
+    winner = min(pool, key=lambda name: quality_key(pool[name], False if page_mode else single_roll))
+    best = pool[winner]
     if timed_out:
         best.warnings.append('达到搜索时间上限，采用已完成的最佳方案')
-    best.warnings.append('已并行比较 %d 种图序（%s），采用较优方案'
-                         % (len(results), ' / '.join(results)))
+    best.warnings.append('已并行比较 %d 种图序（%s），采用%s'
+                         % (len(results), ' / '.join(results), winner))
     return best
