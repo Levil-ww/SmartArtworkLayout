@@ -1,6 +1,5 @@
 """Multi-page strip search using only the current automatic placements."""
 import math
-from operator import itemgetter
 import random
 import time
 
@@ -8,8 +7,37 @@ from .models import Placement, RollLayout, cm_to_units, units_to_cm
 from .packer import _Packed, _PackResult, _free_regions_cm, _layout_is_valid
 
 
+def _strip_height(order, width):
+    """Height-only skyline, storing just the right edge and level of each span."""
+    spans = [(width, 0)]
+    height = 0
+    for _, w, h, x, _ in order:
+        end = x + w
+        first = 0
+        while spans[first][0] <= x:
+            first += 1
+        last = first
+        edge, y = spans[first]
+        while edge < end:
+            last += 1
+            edge, level = spans[last]
+            if level > y:
+                y = level
+        top = y + h
+        if top > height:
+            height = top
+        stop = last + 1 if edge == end else last
+        if x and (not first or spans[first-1][0] != x):
+            spans[first:stop] = [(x, spans[first][1]), (end, top)]
+        else:
+            spans[first:stop] = [(end, top)]
+    return height
+
+
 def _drop(order, width, limit=None, backfill=False, profiles=None):
     """Drop at fixed horizontal positions. Optionally defer overflow to the next page."""
+    if limit is None and profiles is None:
+        return _strip_height(order, width), [], []
     skyline = [(0, width, 0)]
     if profiles is not None:
         profiles.append(skyline.copy())
@@ -22,7 +50,8 @@ def _drop(order, width, limit=None, backfill=False, profiles=None):
             start += 1
         stop, y = start, 0
         while stop < len(skyline) and skyline[stop][0] < right:
-            y = max(y, skyline[stop][2])
+            if skyline[stop][2] > y:
+                y = skyline[stop][2]
             stop += 1
         if limit is not None:
             if y + h > limit:
@@ -34,11 +63,16 @@ def _drop(order, width, limit=None, backfill=False, profiles=None):
             placed.append((item, x, y, w, h, rotated))
         left, _, low = skyline[start]
         _, end, high = skyline[stop - 1]
-        skyline[start:stop] = ([(left, x, low)] if x > left else []) + [
-            (x, right, y + h)] + ([(right, end, high)] if end > right else [])
+        replacement = [(x, right, y + h)]
+        if x > left:
+            replacement.insert(0, (left, x, low))
+        if end > right:
+            replacement.append((right, end, high))
+        skyline[start:stop] = replacement
         if profiles is not None:
             profiles.append(skyline.copy())
-        height = max(height, y + h)
+        if y + h > height:
+            height = y + h
     return height, placed, deferred
 
 
@@ -231,13 +265,20 @@ def _insert_column(seq, piece, width, limit):
     if _drop(seq, width, profiles=floors)[0] > limit:
         return None
     _drop(seq[::-1], width, profiles=ceilings)
-    height_key = itemgetter(2)
     shortest = min(w, h)
     best = None
     for j, (low, high) in enumerate(zip(floors, reversed(ceilings))):
         # Moving left until an edge is reached cannot worsen either clearance.
         # Even the lowest floor plus the shallowest ceiling must fit.
-        lower = min(low, key=height_key)[2] + min(high, key=height_key)[2]
+        floor = low[0][2]
+        for _, _, level in low:
+            if level < floor:
+                floor = level
+        ceiling = high[0][2]
+        for _, _, level in high:
+            if level < ceiling:
+                ceiling = level
+        lower = floor + ceiling
         if lower + shortest > limit:
             continue
         edges = {a for a, _, _ in low + high}
