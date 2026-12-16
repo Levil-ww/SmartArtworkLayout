@@ -63,12 +63,19 @@ def _decode(data, scan):
 def choose_and_save(scan, result, key, directory=None):
     directory = Path(directory) if directory else Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'AutoLayoutOffline' / 'layout_history'
     path = directory / (key + '.json')
+    metadata_only = False
     try:
         with path.open(encoding='utf-8') as stream:
             old = _decode(json.load(stream), scan)
-        if _quality(old) <= _quality(result):
+        old_key, new_key = _quality(old), _quality(result)
+        if old_key <= new_key:
             old.elapsed_sec = result.elapsed_sec
-            return old
+            if old_key < new_key or old.polish_passes >= result.polish_passes:
+                return old
+            # Preserve the incumbent coordinates on ties. Only advance the search.
+            old.polish_passes = result.polish_passes
+            result = old
+            metadata_only = True
     except (OSError, ValueError, TypeError, KeyError):
         pass
     try:
@@ -78,6 +85,8 @@ def choose_and_save(scan, result, key, directory=None):
             with os.fdopen(fd, 'w', encoding='utf-8') as stream:
                 json.dump(_encode(result), stream, ensure_ascii=False, allow_nan=False)
             os.replace(name, path)
+            if metadata_only:
+                return result
             try:
                 from .skeleton_cluster import refresh_auto_patterns
                 refresh_auto_patterns()

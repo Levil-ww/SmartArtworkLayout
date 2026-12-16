@@ -401,13 +401,7 @@ def refine_columns(pages, width_cm, page_cm, gap_cm, deadline=None, rounds=6):
                     break
             seqs[k] = seq
         _column_exchange(seqs, width, length, expired)
-    packed = [_drop(seq, width, length) for seq in seqs]
-    if any(rest for _, _, rest in packed):
-        return pages
-    if packed[-1][0]-gap >= cm_to_units(pair[-1].used_length_cm):
-        return pages
-    rows = [row for _, row, _ in packed]
-    return pages[:-2] + _validated_pages(rows, pair, width_cm, page_cm, gap_cm)
+    return _accept_rebuild(pages, pair, seqs, width_cm, page_cm, gap_cm)
 
 
 def _gap_weights(seq, width):
@@ -467,9 +461,9 @@ def _rebuild_blocks(seq, width, attempts, seed, expired, wide=False, targeted=Fa
     return seq
 
 
-def _exchange_blocks(front, tail, width, length, attempts, expired, wide=False):
-    """Fill first-page slack with a mixed group, retaining only shorter tails."""
-    rng = random.Random(17)
+def _exchange_blocks(front, tail, width, length, attempts, expired, wide=False, seed_offset=0, allow_ties=False):
+    """Fill first-page slack with a mixed group, optionally exploring ties."""
+    rng = random.Random(17 + seed_offset)
     height = _drop(tail, width)[0]
     for step in range(attempts):
         if expired():
@@ -482,7 +476,8 @@ def _exchange_blocks(front, tail, width, length, attempts, expired, wide=False):
         else:
             a, b = rng.randint(1, 3), rng.randint(1, 5)
         right = tail[:j] + tail[j+a:]
-        if _drop(right, width)[0] >= height:
+        limit = height if allow_ties else height - 1
+        if _drop(right, width)[0] > limit:
             continue
         left = front[:k] + front[k+b:]
         group = front[k:k+b] + tail[j:j+a]
@@ -495,7 +490,7 @@ def _exchange_blocks(front, tail, width, length, attempts, expired, wide=False):
             if trial:
                 left = trial
             else:
-                right = _insert_column(right, piece, width, height-1)
+                right = _insert_column(right, piece, width, limit)
                 if not right:
                     break
         if right is not None and left:
@@ -506,7 +501,7 @@ def _exchange_blocks(front, tail, width, length, attempts, expired, wide=False):
     return front, tail
 
 
-def refine_blocks(pages, width_cm, page_cm, gap_cm, deadline=None, rounds=4, *, wide=False, targeted=False, stop_event=None):
+def refine_blocks(pages, width_cm, page_cm, gap_cm, deadline=None, rounds=4, *, wide=False, targeted=False, stop_event=None, seed_offset=0):
     """Rebuild the winning layout once, after all starting plans compete."""
     def expired():
         return ((stop_event is not None and stop_event.is_set()) or
@@ -525,10 +520,16 @@ def refine_blocks(pages, width_cm, page_cm, gap_cm, deadline=None, rounds=4, *, 
     for cycle in range(rounds):
         if expired():
             break
-        seqs = [_rebuild_blocks(s, width, 800, 31+cycle, expired, wide, targeted) for s in seqs]
+        seqs = [_rebuild_blocks(s, width, 800, 31+cycle+seed_offset, expired, wide, targeted) for s in seqs]
         if len(seqs) == 2:
-            left, right = _exchange_blocks(*seqs, width, length, 1000, expired, wide)
+            left, right = _exchange_blocks(*seqs, width, length, 1000, expired, wide, seed_offset)
             seqs = [left, right] if right else [left]
+    return _accept_rebuild(pages, pair, seqs, width_cm, page_cm, gap_cm)
+
+
+def _accept_rebuild(pages, pair, seqs, width_cm, page_cm, gap_cm):
+    gap = cm_to_units(gap_cm)
+    width, length = cm_to_units(width_cm)+gap, cm_to_units(page_cm)+gap
     packed = [_drop(seq, width, length) for seq in seqs]
     if any(rest for _, _, rest in packed):
         return pages
@@ -541,7 +542,50 @@ def refine_blocks(pages, width_cm, page_cm, gap_cm, deadline=None, rounds=4, *, 
     return pages[:-2] + _validated_pages(rows, pair, width_cm, page_cm, gap_cm)
 
 
-def polish_page_result(result, stop_event, seconds=20):
+def escape_plateau(pages, width_cm, page_cm, gap_cm, stop_event, deadline=None,
+                   cycles=20, seed=2):
+    """Keep equal-cost rearrangements private until a strictly shorter tail exists."""
+    def expired():
+        return stop_event.is_set() or (deadline is not None and time.monotonic() >= deadline)
+
+    if len(pages) < 2 or expired():
+        return pages
+    pair = pages[-2:]
+    gap = cm_to_units(gap_cm)
+    width, length = cm_to_units(width_cm)+gap, cm_to_units(page_cm)+gap
+    front, tail = [[(p.item, cm_to_units(p.w_cm)+gap, cm_to_units(p.h_cm)+gap,
+                     cm_to_units(p.x_cm), p.rotated)
+                    for p in sorted(page.placements, key=lambda p: p.y_cm)] for page in pair]
+    if not front or not tail or len(front) > 180:
+        return pages
+    rng = random.Random(seed)
+    for cycle in range(cycles):
+        if expired():
+            break
+        for _ in range(25):
+            if expired():
+                break
+            j = rng.randrange(len(front))
+            trial = _insert_column(front[:j]+front[j+1:], front[j], width, length)
+            if trial:
+                front = trial
+            if rng.random() < .5 and len(tail) > 1:
+                k = rng.randrange(len(tail))
+                trial = _insert_column(tail[:k]+tail[k+1:], tail[k], width, _drop(tail, width)[0])
+                if trial:
+                    tail = trial
+            if rng.random() < .4:
+                front.reverse()
+        front = _rebuild_blocks(front, width, 150, seed+cycle, expired, targeted=True)
+        front, tail = _exchange_blocks(front, tail, width, length, 250, expired,
+                                       seed_offset=seed+cycle, allow_ties=True)
+        if not tail:
+            break
+    seqs = [front, tail] if tail else [front]
+    return _accept_rebuild(pages, pair, seqs, width_cm, page_cm, gap_cm)
+
+
+def polish_page_result(result, stop_event, seconds=35):
     """Continue a complete automatic page layout without modifying its saved copy."""
     from dataclasses import replace
     from .pages import _material_cost_cm
@@ -552,15 +596,27 @@ def polish_page_result(result, stop_event, seconds=20):
     length = result.roll_length_cm
     pages = result.rolls
     deadline = time.monotonic() + seconds
-    for wide in (False, True, False):
+    passes = result.polish_passes
+    for step, wide in enumerate((False, True, False)):
+        # The first two passes explore different group sizes. A third narrow
+        # pass on unchanged geometry needs a different random sequence.
+        offset = result.polish_passes * 7919
+        if step == 2 and pages is result.rolls:
+            offset += 1
         if stop_event.is_set() or time.monotonic() >= deadline:
             break
         candidate = refine_blocks(pages, result.roll_width_cm, length, result.gap_cm,
                                   deadline, rounds=1, wide=wide, targeted=True,
-                                  stop_event=stop_event)
+                                  stop_event=stop_event, seed_offset=offset)
+        passes += 1
         if _material_cost_cm(candidate, length) < _material_cost_cm(pages, length) - .001:
             pages = candidate
+    if len(pages) > 1 and len(pages[-1].placements) <= 180:
+        pages = escape_plateau(pages, result.roll_width_cm, length, result.gap_cm,
+                               stop_event, deadline, seed=2 + result.polish_passes)
     if pages is result.rolls:
-        return result
+        if passes == result.polish_passes or stop_event.is_set():
+            return result
+        return replace(result, polish_passes=passes)
     pages[-1] = replace(pages[-1], max_length_cm=pages[-1].used_length_cm)
-    return replace(result, rolls=pages, suggestions=[])
+    return replace(result, rolls=pages, suggestions=[], polish_passes=passes)

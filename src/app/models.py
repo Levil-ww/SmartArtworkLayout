@@ -340,6 +340,8 @@ class LayoutResult:
     original_utilization: Optional[float] = None
     pattern_source: str = ""       # 本次采用的骨架模式/模板来源，空表示原算法
 
+    polish_passes: int = 0  # Completed automatic page refinement passes.
+
     @property
     def filler_count(self) -> int:
         return len(self.filler_indices)
