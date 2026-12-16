@@ -727,7 +727,7 @@ def _accept_rebuild(pages, pair, seqs, width_cm, page_cm, gap_cm):
 
 
 def escape_plateau(pages, width_cm, page_cm, gap_cm, stop_event, deadline=None,
-                   cycles=20, seed=2, *, dense=False, targeted=True):
+                   cycles=20, seed=2, *, dense=False, targeted=True, try_stacks=False):
     """Keep equal-cost rearrangements private until a strictly shorter tail exists."""
     def expired():
         return stop_event.is_set() or (deadline is not None and time.monotonic() >= deadline)
@@ -743,6 +743,14 @@ def escape_plateau(pages, width_cm, page_cm, gap_cm, stop_event, deadline=None,
     if not front or not tail or len(front) > 180:
         return pages
     rng = random.Random(seed)
+    if try_stacks and not expired():
+        from .hybrid_groups import rebuild
+        cutoff = time.monotonic() + 0.75
+        original = [front, tail]
+        trial = rebuild(original, width, length, gap,
+                        lambda: expired() or time.monotonic() >= cutoff)
+        if trial is not original:
+            return _accept_rebuild(pages, pair, trial, width_cm, page_cm, gap_cm)
     if dense:
         front, tail = _joint_regions(front, tail, width, length, expired, seed, 240)
         if not tail:
