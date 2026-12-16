@@ -58,6 +58,30 @@ from PyQt5.QtWidgets import (
 
 from . import __version__
 from .exporter import ExportCancelled, export_layout, export_roll_slice, image_to_srgb
+
+
+def _diag_log(msg: str) -> None:
+    """崩溃诊断日志（与 main._run_log 写同一文件），定位闪退前执行到哪一步。"""
+    try:
+        import os
+        import datetime
+        with open(os.path.join(os.environ.get("TEMP", str(Path.home())),
+                               "AutoLayoutTool_run.log"), "a", encoding="utf-8") as f:
+            f.write("[%s] %s\n"
+                    % (datetime.datetime.now().strftime("%H:%M:%S.%f")[:-3], msg))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _platform_is_windows() -> bool:
+    """非 windows 平台（offscreen/minimal 等）下，QMessageBox 的模态 exec_() 会触发
+    native 访问冲突（0xC0000005）导致进程闪退。此时返回 False 以跳过模态弹框。
+    windows 平台始终返回 True，行为不变。"""
+    try:
+        from PyQt5.QtWidgets import QApplication
+        return QApplication.platformName() == "windows"
+    except Exception:  # noqa: BLE001
+        return True
 from .models import UTIL_TARGET, ExportResult, ImageItem, LayoutResult, ScanResult
 from .packer import add_fillers, build_layout, plan_fillers, polish_single_roll, remove_fillers
 from .anytime import search_until_stopped
@@ -285,6 +309,7 @@ class ParallelLayoutWorker(QThread):
     def run(self):
         pump = threading.Thread(target=self._pump_progress, daemon=True)
         pump.start()
+        _diag_log("parallel worker run start")
         try:
             try:
                 history_key = fingerprint(self.scan, self.width_cm, self.length_cm,
@@ -298,6 +323,8 @@ class ParallelLayoutWorker(QThread):
                 self._ctx, self.scan, self.width_cm, self.length_cm, self.gap_cm,
                 self.single_roll, self.page_mode, self.cpsat_cutting,
                 self.stop_event, self._progress_q, on_best=self.preview.emit)
+            _diag_log("run_parallel_best returned packed=%d used=%.1f"
+                      % (result.packed_count, result.total_used_length_cm))
 
             if history_key is not None:
                 try:
@@ -2296,12 +2323,16 @@ class MainWindow(QMainWindow):
 
     def _show_layout_preview(self, layout: LayoutResult):
         """搜索期间仅更新预览，导出仍等待最终结果。"""
+        _diag_log("preview update rolls=%d packed=%d"
+                  % (len(layout.rolls), layout.packed_count))
         self.canvas.set_layout(layout)
+        _diag_log("preview set_layout returned")
         self.lbl_report_summary.setText(
             '当前可用方案：%d 页/卷，%d 张；正在继续优化' % (len(layout.rolls), layout.packed_count))
 
     def _on_layout_worker_done(self, layout: LayoutResult):
         """排版线程完成后，把之前上传的补图重新填回卷内空档。"""
+        _diag_log("worker done received packed=%d" % layout.packed_count)
         fillers = self._pending_fillers
         self._pending_fillers = []
         if not fillers:
@@ -2322,7 +2353,9 @@ class MainWindow(QMainWindow):
         self.progress.setRange(0, 100)
         self.layout_result = layout
         self.export_result = None
+        _diag_log("_layout_done set_layout start")
         self.canvas.set_layout(layout)
+        _diag_log("_layout_done set_layout returned")
         self.btn_select_printed.setChecked(False)
         self.btn_select_printed.setEnabled(bool(layout.packed_count))
         self.btn_export.setEnabled(True)
@@ -2409,7 +2442,8 @@ class MainWindow(QMainWindow):
         self.progress.setVisible(False)
         self.progress.setRange(0, 100)
         self.lbl_status.setText("排版失败")
-        QMessageBox.critical(self, "排版失败", msg[-4000:])
+        if _platform_is_windows():
+            QMessageBox.critical(self, "排版失败", msg[-4000:])
 
     def _post_layout_checks(self, layout: LayoutResult):
         # 卷内空档：状态栏常驻提示；利用率低于 95% 且还没补图时，再弹一次补图建议窗，
@@ -2422,7 +2456,7 @@ class MainWindow(QMainWindow):
                 % (self.lbl_status.text(), layout.interior_free_area_cm2 / 10000.0,
                    ratio * 100, layout.tail_available_cm * 10.0))
 
-        if layout.count_mismatch:
+        if layout.count_mismatch and _platform_is_windows():
             QMessageBox.warning(
                 self, "张数核对不一致",
                 "文件夹名标注 %d 张，本次已排入原图 %d 张，相差 %d 张。\n\n"
@@ -2435,6 +2469,12 @@ class MainWindow(QMainWindow):
 
     def _warn_low_utilization(self, layout: LayoutResult):
         """利用率低于 95% 时弹窗，列出补满空档可达到的最优利用率与补图尺寸。"""
+        if not _platform_is_windows():
+            _diag_log("_warn_low_utilization skipped: non-windows platform, "
+                      "avoid exec_ crash")
+            self.lbl_status.setText(self.lbl_status.text()
+                                    + "　（利用率低于 95%，补图建议详见左侧报表）")
+            return
         plan = plan_fillers(layout)
         if plan is None or not plan.specs:
             return
@@ -2477,7 +2517,9 @@ class MainWindow(QMainWindow):
         box.setInformativeText("\n".join(lines))
         btn_fill = box.addButton("上传补图…", QMessageBox.AcceptRole)
         box.addButton("稍后处理", QMessageBox.RejectRole)
+        _diag_log("_warn_low_utilization about to exec_")
         box.exec_()
+        _diag_log("_warn_low_utilization exec_ returned")
         if box.clickedButton() is btn_fill:
             self.upload_fillers()
 

@@ -7,6 +7,28 @@ import sys
 import traceback
 from pathlib import Path
 
+# 崩溃诊断：把 native 层崩溃（访问冲突等 Python 捕获不到的）的线程栈写到日志，
+# 便于定位打包后在用户机器上的闪退。子进程同样继承，不影响业务逻辑。
+try:
+    import faulthandler as _fh
+    _fault_path = os.path.join(os.environ.get("TEMP", str(Path.home())),
+                               "AutoLayoutTool_fault.log")
+    _fault_log = open(_fault_path, "a", encoding="utf-8")
+    _fh.enable(file=_fault_log, all_threads=True)
+except Exception:  # noqa: BLE001
+    _fault_log = None
+
+
+def _run_log(msg: str) -> None:
+    """轻量运行日志，定位闪退前最后执行到哪一步。"""
+    try:
+        with open(os.path.join(os.environ.get("TEMP", str(Path.home())),
+                               "AutoLayoutTool_run.log"), "a", encoding="utf-8") as f:
+            import datetime
+            f.write("[%s] %s\n" % (datetime.datetime.now().strftime("%H:%M:%S.%f")[:-3], msg))
+    except Exception:  # noqa: BLE001
+        pass
+
 # Windows 上先加载 OR-Tools 的原生库，避免 Qt 先加载同名依赖导致求解时崩溃。
 # 求解器缺失时其他排版策略仍可使用。
 try:
@@ -56,7 +78,11 @@ def main() -> int:
     except Exception:  # noqa: BLE001
         pass
 
+    _run_log("start platform=%s frozen=%s"
+             % (os.environ.get("QT_QPA_PLATFORM", "windows"),
+                getattr(sys, "frozen", False)))
     app = QApplication(sys.argv)
+    _run_log("QApplication created")
     app.setApplicationName("图稿自动智能排版")
     app.setOrganizationName("AutoLayoutTool")
     app.setFont(QFont("Microsoft YaHei UI", 10))
@@ -104,7 +130,9 @@ def main() -> int:
         return 0
 
     win = MainWindow()
+    _run_log("MainWindow created")
     win.show()
+    _run_log("entering event loop")
     return app.exec_()
 
 
