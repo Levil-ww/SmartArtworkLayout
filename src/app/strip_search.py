@@ -461,7 +461,161 @@ def _rebuild_blocks(seq, width, attempts, seed, expired, wide=False, targeted=Fa
     return seq
 
 
-def _exchange_blocks(front, tail, width, length, attempts, expired, wide=False, seed_offset=0, allow_ties=False):
+def width_order(pieces, width):
+    """Build a competing input order from overlapping sets of width matches."""
+    pool = sorted(pieces, key=lambda p: p[1]*p[2], reverse=True)
+    result = []
+    while pool:
+        anchor = pool.pop(0)
+        def mismatch(p):
+            return min((width-u-v + abs(h-k) for u, h in (anchor[1:3], anchor[2:0:-1])
+                        for v, k in (p[1:3], p[2:0:-1]) if u+v <= width),
+                       default=width*2)
+        nearby = sorted(pool, key=mismatch)[:7]
+        chosen = {id(p) for p in nearby}
+        nearby.extend([p for p in reversed(pool) if id(p) not in chosen][:4])
+        groups = _width_groups([anchor]+nearby, width)
+        row = next(g for g in groups if any(p[0] is anchor[0] for p in g))
+        taken = {id(p[0]) for p in row}
+        pool = [p for p in pool if id(p[0]) not in taken]
+        result.extend(p[0] for p in row)
+    return result
+
+
+
+def _width_groups(pieces, width):
+    """Select disjoint two/three-piece rows by maximum net covered area."""
+    from itertools import combinations, product
+    from functools import lru_cache
+
+    options = [[] for _ in pieces]
+    variants = [[p, (p[0], p[2], p[1], 0, not p[4])] for p in pieces]
+    for size in (2, 3):
+        for ids in combinations(range(len(pieces)), size):
+            best = 0
+            for row in product(*(variants[i] for i in ids)):
+                span = sum(p[1] for p in row)
+                if span > width or span * 10 < width * 9:
+                    continue
+                area = sum(p[1]*p[2] for p in row)
+                waste = width * max(p[2] for p in row) - area
+                score = area - 5*waste
+                if score > best:
+                    best, chosen = score, row
+            if best:
+                options[ids[0]].append((sum(1 << i for i in ids), best, chosen))
+
+    @lru_cache(None)
+    def solve(mask):
+        if not mask:
+            return 0, ()
+        bit = mask & -mask
+        i = bit.bit_length()-1
+        score, rest = solve(mask ^ bit)
+        groups = ((pieces[i],),) + rest
+        for used, gain, row in options[i]:
+            if used & mask == used:
+                value, rest = solve(mask ^ used)
+                if gain + value > score:
+                    score, groups = gain + value, (row,) + rest
+        return score, groups
+
+    return sorted(solve((1 << len(pieces))-1)[1], key=lambda g: sum(p[1]*p[2] for p in g), reverse=True)
+
+
+def _insert_row(seq, row, width, limit):
+    """Find the best common cut using prefix and suffix skylines."""
+    floors, ceilings = [], []
+    if _drop(seq, width, profiles=floors)[0] > limit:
+        return None
+    _drop(seq[::-1], width, profiles=ceilings)
+    best = None
+    for i, (low, high) in enumerate(zip(floors, reversed(ceilings))):
+        peak = 0
+        for _, w, h, x, _ in row:
+            y = max(t for a, b, t in low if a < x+w and b > x)
+            z = max(t for a, b, t in high if a < x+w and b > x)
+            peak = max(peak, y+h+z)
+            if peak > limit:
+                break
+        else:
+            best, limit = i, peak-1
+    if best is not None:
+        return seq[:best]+row+seq[best:]
+    return None
+
+
+
+def _joint_regions(front, tail, width, length, expired, seed, attempts):
+    """Rebuild two windows together, keeping only complete shorter layouts."""
+    rng = random.Random(seed)
+    height = _strip_height(tail, width)
+    for step in range(attempts):
+        if expired() or not tail:
+            break
+        a = min(len(tail), rng.randint(3, 6))
+        b = min(len(front), 12-a)
+        j = rng.randrange(len(tail)-a+1)
+        k = rng.randrange(len(front)-b+1)
+        left = front[:k] + front[k+b:]
+        right = tail[:j] + tail[j+a:]
+        if _strip_height(right, width) >= height:
+            continue
+        groups = _width_groups(front[k:k+b]+tail[j:j+a], width)
+        if step % 2:
+            rng.shuffle(groups)
+        for group in groups:
+            if expired():
+                return front, tail
+            if len(group) > 1:
+                row = []
+                x = 0
+                for item, w, h, _, rot in group:
+                    row.append((item, w, h, x, rot))
+                    x += w
+                trial = _insert_row(left, row, width, length)
+                if trial:
+                    left = trial
+                    continue
+                trial = _insert_row(right, row, width, height-1)
+                if trial:
+                    right = trial
+                    continue
+            for piece in group:
+                trial = _insert_column(left, piece, width, length)
+                if trial:
+                    left = trial
+                else:
+                    right = _insert_column(right, piece, width, height-1)
+                    if not right:
+                        break
+            if right is None:
+                break
+        if right is not None and left:
+            front, tail = left, right
+            height = _strip_height(tail, width)
+    return front, tail
+
+
+def _dense_order(group, width):
+    """Pair the largest remaining rectangle with a complementary width."""
+    pool = sorted(group, key=lambda p: p[1]*p[2], reverse=True)
+    ordered = []
+    while pool:
+        anchor = pool.pop(0)
+        ordered.append(anchor)
+        room = width - anchor[1]
+        options = [(room-w, abs(anchor[2]-h), i, turn)
+                   for i, (_, a, b, _, _) in enumerate(pool)
+                   for turn, w, h in ((False, a, b), (True, b, a)) if w <= room]
+        if options:
+            _, _, i, turn = min(options)
+            item, w, h, x, rot = pool.pop(i)
+            ordered.append((item, h, w, x, not rot) if turn else (item, w, h, x, rot))
+    return ordered
+
+
+def _exchange_blocks(front, tail, width, length, attempts, expired, wide=False, seed_offset=0, allow_ties=False, dense=False):
     """Fill first-page slack with a mixed group, optionally exploring ties."""
     rng = random.Random(17 + seed_offset)
     height = _drop(tail, width)[0]
@@ -485,7 +639,15 @@ def _exchange_blocks(front, tail, width, length, attempts, expired, wide=False, 
             group.sort(key=lambda p: p[1]*p[2], reverse=True)
         else:
             rng.shuffle(group)
+        if dense and step % 4 == 1:
+            group = _dense_order(group, width)
         for piece in group:
+            # Reserve first-page room when the tail can absorb a piece for free.
+            if dense and step % 4 == 1 and right:
+                fit = _insert_column(right, piece, width, _drop(right, width)[0])
+                if fit:
+                    right = fit
+                    continue
             trial = _insert_column(left, piece, width, length)
             if trial:
                 left = trial
@@ -543,7 +705,7 @@ def _accept_rebuild(pages, pair, seqs, width_cm, page_cm, gap_cm):
 
 
 def escape_plateau(pages, width_cm, page_cm, gap_cm, stop_event, deadline=None,
-                   cycles=20, seed=2):
+                   cycles=20, seed=2, *, dense=False):
     """Keep equal-cost rearrangements private until a strictly shorter tail exists."""
     def expired():
         return stop_event.is_set() or (deadline is not None and time.monotonic() >= deadline)
@@ -559,6 +721,10 @@ def escape_plateau(pages, width_cm, page_cm, gap_cm, stop_event, deadline=None,
     if not front or not tail or len(front) > 180:
         return pages
     rng = random.Random(seed)
+    if dense:
+        front, tail = _joint_regions(front, tail, width, length, expired, seed, 240)
+        if not tail:
+            return _accept_rebuild(pages, pair, [front], width_cm, page_cm, gap_cm)
     for cycle in range(cycles):
         if expired():
             break
@@ -578,7 +744,7 @@ def escape_plateau(pages, width_cm, page_cm, gap_cm, stop_event, deadline=None,
                 front.reverse()
         front = _rebuild_blocks(front, width, 150, seed+cycle, expired, targeted=True)
         front, tail = _exchange_blocks(front, tail, width, length, 250, expired,
-                                       seed_offset=seed+cycle, allow_ties=True)
+                                       seed_offset=seed+cycle, allow_ties=True, dense=dense)
         if not tail:
             break
     seqs = [front, tail] if tail else [front]
@@ -597,6 +763,10 @@ def polish_page_result(result, stop_event, seconds=35):
     pages = result.rolls
     deadline = time.monotonic() + seconds
     passes = result.polish_passes
+    if len(pages[-1].placements) <= 180:
+        pages = escape_plateau(pages, result.roll_width_cm, length, result.gap_cm,
+                               stop_event, min(deadline, time.monotonic()+5),
+                               cycles=0, seed=passes+1, dense=True)
     for step, wide in enumerate((False, True, False)):
         # The first two passes explore different group sizes. A third narrow
         # pass on unchanged geometry needs a different random sequence.
@@ -614,6 +784,10 @@ def polish_page_result(result, stop_event, seconds=35):
     if len(pages) > 1 and len(pages[-1].placements) <= 180:
         pages = escape_plateau(pages, result.roll_width_cm, length, result.gap_cm,
                                stop_event, deadline, seed=2 + result.polish_passes)
+    # Spend only the unused part of the original budget on a second trajectory.
+    if len(pages) > 1 and len(pages[-1].placements) <= 180 and time.monotonic() < deadline:
+        pages = escape_plateau(pages, result.roll_width_cm, length, result.gap_cm,
+                               stop_event, deadline, seed=passes + 1, dense=True)
     if pages is result.rolls:
         if passes == result.polish_passes or stop_event.is_set():
             return result
