@@ -15,6 +15,12 @@ from pathlib import Path
 from typing import List, Optional
 
 from PIL import Image, ImageOps
+# Direct UI imports must follow the same native library order as main.py.
+try:
+    from ortools.sat.python import cp_model as _preload_cp_model
+except ImportError:
+    _preload_cp_model = None
+
 from PyQt5.QtCore import QRectF, QSize, Qt, QThread, QUrl, QSettings, pyqtSignal
 from PyQt5.QtGui import (
     QColor,
