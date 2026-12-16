@@ -190,3 +190,58 @@ def test_history_multi_page_polish_saves_only_shorter(monkeypatch):
     out=run()
     assert len(out.rolls)==1 and out.rolls[0].max_length_cm==out.rolls[0].used_length_cm<=100 and saved==['abc']
     assert len(result.rolls)==2 and out.packed_count==2
+
+def test_stalled_history_advances_search_without_replacing_layout(tmp_path, monkeypatch):
+    import threading
+    from app import strip_search, skeleton_cluster
+    from app.models import ScanResult, LayoutResult
+    from app.layout_history import choose_and_save
+    rolls=[RollLayout(i,100,100,[rect(i,0,0,100,100)],[],100) for i in (1,2)]
+    items=[r.placements[0].item for r in rolls]
+    scan=ScanResult(tmp_path,items,None,'')
+    original=LayoutResult(tmp_path,items,rolls,[],[],[],None,roll_width_cm=100,
+                          roll_length_cm=100,gap_cm=1,page_mode=True)
+    seeds=[]
+    def unchanged(pages,*args,**kwargs):
+        seeds.append((kwargs['wide'],kwargs['seed_offset']))
+        return pages
+    monkeypatch.setattr(strip_search,'refine_blocks',unchanged)
+    refresh=[]
+    monkeypatch.setattr(skeleton_cluster,'refresh_auto_patterns',lambda:refresh.append(1))
+    def save(r):
+        return choose_and_save(scan,r,'same',tmp_path)
+    save(original)
+    for _ in range(2):
+        save(strip_search.polish_page_result(save(original),threading.Event()))
+    assert len(set(seeds))==6
+    assert save(original).rolls==rolls and refresh==[1]
+
+def test_plateau_search_never_replaces_tied_result():
+    from app.strip_search import escape_plateau
+    import threading
+    rolls=[RollLayout(i,100,100,[rect(i,0,0,100,100)],[],100) for i in (1,2)]
+    stop=threading.Event()
+    assert escape_plateau(rolls,100,100,1,stop,cycles=1) is rolls
+    stop.set()
+    assert escape_plateau(rolls,100,100,1,stop) is rolls
+
+def test_plateau_can_eliminate_tail_page():
+    from app.strip_search import escape_plateau
+    import threading
+    rolls=[RollLayout(i,100,100,[rect(i,0,0,49,80)],[],80) for i in (1,2)]
+    out=escape_plateau(rolls,100,100,1,threading.Event(),cycles=1)
+    assert len(out)==1 and len(out[0].placements)==2
+    assert len(rolls)==2
+
+def test_height_only_matches_full_profile_for_edge_contacts_and_random_orders():
+    import random
+    from app.strip_search import _strip_height, _drop
+    rng=random.Random(869)
+    for width in [14430,14440,16230,16280]:
+        for n in range(70):
+            seq=[]
+            for i in range(n):
+                w=rng.randint(1,width)
+                x=rng.choice([0,width-w,rng.randrange(width-w+1)])
+                seq.append((i,w,rng.randint(1,30000),x,False))
+            assert _strip_height(seq,width)==_drop(seq,width,profiles=[])[0]
