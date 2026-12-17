@@ -254,8 +254,21 @@ def _edge_polish_worker(sender, result, deadline):
         sender.close()
 
 
+def _paths_worker(sender, result, deadline):
+    from .strip_search import refine_paths
+    try:
+        pages = refine_paths(result.rolls, result.roll_width_cm, result.roll_length_cm,
+                             result.gap_cm, threading.Event(), deadline)
+        if pages is not result.rolls:
+            pages[-1] = replace(pages[-1], max_length_cm=pages[-1].used_length_cm)
+            sender.send(replace(result, rolls=pages, suggestions=[],
+                                polish_passes=result.polish_passes+3))
+    finally:
+        sender.close()
+
+
 def polish_competing(scan, result, stop_event, seconds=35):
-    """Compare the original polish with a right-edge search in the same time window."""
+    """Compare gap, edge and cross-page searches within one time window."""
     import multiprocessing
     from .pages import _material_cost_cm
     from .strip_search import polish_page_result
@@ -269,35 +282,50 @@ def polish_competing(scan, result, stop_event, seconds=35):
 
     deadline = time.monotonic() + seconds
     ctx = multiprocessing.get_context("spawn")
-    receiver, sender = ctx.Pipe(duplex=False)
-    worker = ctx.Process(target=_edge_polish_worker, args=(sender, result, deadline))
+    workers = []
+    pending = []
     try:
-        try:
-            worker.start()
-        except (OSError, RuntimeError, TypeError, AttributeError):
-            return polish_page_result(result, stop_event, seconds)
-        finally:
-            sender.close()
+        # Keep the original two searches for page elimination. The extra
+        # trajectory only optimizes the cut between two existing pages.
+        targets = (_edge_polish_worker, _paths_worker) if len(result.rolls) == 2 else (_edge_polish_worker,)
+        for target in targets:
+            if stop_event.is_set() or time.monotonic() >= deadline:
+                break
+            receiver, sender = ctx.Pipe(duplex=False)
+            worker = ctx.Process(target=target, args=(sender, result, deadline))
+            try:
+                worker.start()
+            except (OSError, RuntimeError, TypeError, AttributeError):
+                receiver.close()
+                continue
+            finally:
+                sender.close()
+            workers.append(worker)
+            pending.append(receiver)
         best = polish_page_result(result, stop_event, seconds)
-        while not stop_event.is_set():
-            if receiver.poll(0.05):
+        length = result.roll_length_cm
+        while pending and not stop_event.is_set():
+            ready = wait(pending, timeout=.05)
+            for receiver in ready:
+                pending.remove(receiver)
                 try:
                     candidate = receiver.recv()
                 except (EOFError, OSError):
-                    break
-                length = result.roll_length_cm
+                    continue
+                finally:
+                    receiver.close()
                 if (_material_cost_cm(candidate.rolls, length) <
                         _material_cost_cm(best.rolls, length) - .001 and
                         _preview_is_valid(scan, candidate, result.roll_width_cm,
                                           length, result.gap_cm)):
-                    return candidate
-                break
+                    best = candidate
             if time.monotonic() >= deadline + .25:
                 break
         return best
     finally:
-        receiver.close()
-        if worker.pid is not None:
+        for receiver in pending:
+            receiver.close()
+        for worker in workers:
             worker.join(.1)
             if worker.is_alive():
                 worker.terminate()

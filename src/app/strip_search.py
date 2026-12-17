@@ -824,3 +824,41 @@ def polish_page_result(result, stop_event, seconds=35, *, targeted=True):
         return replace(result, polish_passes=passes)
     pages[-1] = replace(pages[-1], max_length_cm=pages[-1].used_length_cm)
     return replace(result, rolls=pages, suggestions=[], polish_passes=passes)
+
+
+def refine_paths(pages, width_cm, page_cm, gap_cm, stop_event, deadline):
+    """Search equal-cost rearrangements, restarting each phase at the best cut."""
+    start = time.monotonic()
+    if len(pages) < 2 or stop_event.is_set() or deadline <= start:
+        return pages
+    pair = pages[-2:]
+    if any(not page.placements or len(page.placements) > 180 for page in pair):
+        return pages
+    gap = cm_to_units(gap_cm)
+    width = cm_to_units(width_cm) + gap
+    length = cm_to_units(page_cm) + gap
+    best = [[(p.item, cm_to_units(p.w_cm)+gap, cm_to_units(p.h_cm)+gap,
+              cm_to_units(p.x_cm), p.rotated)
+             for p in sorted(page.placements, key=lambda p: p.y_cm)] for page in pair]
+    height = _strip_height(best[-1], width)
+    for phase, seed in enumerate((2, 5, 3), 1):
+        until = start + (deadline-start)*phase/3
+
+        def expired():
+            return stop_event.is_set() or time.monotonic() >= until
+
+        front, tail = best
+        step = 0
+        while not expired():
+            offset = seed*7919 + step
+            front = _rebuild_blocks(front, width, 250, offset, expired, step%3 == 0, True)
+            tail = _rebuild_blocks(tail, width, 250, offset+1, expired, step%3 == 0, True)
+            front, tail = _exchange_blocks(front, tail, width, length, 500, expired,
+                                           step%4 == 0, offset, allow_ties=True, dense=True)
+            if not tail:
+                return _accept_rebuild(pages, pair, [front], width_cm, page_cm, gap_cm)
+            current = _strip_height(tail, width)
+            if current < height:
+                best, height = [front, tail], current
+            step += 1
+    return _accept_rebuild(pages, pair, best, width_cm, page_cm, gap_cm)
