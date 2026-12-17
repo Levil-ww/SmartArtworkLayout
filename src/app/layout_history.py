@@ -29,7 +29,11 @@ def _quality(result):
     # 与 anytime / parallel_pack 的择优口径统一，避免历史缓存回退到
     # 「新口径下更差」的旧结果。page_mode 由 result 自身携带，无需改签名。
     from .parallel_pack import quality_key
-    return quality_key(result, single_roll=not result.page_mode)
+    key = quality_key(result, single_roll=not result.page_mode)
+    if result.page_mode and len(result.rolls) > 1:
+        from .report import _roll_void
+        return (*key, round(sum(_roll_void(r)[1] for r in result.rolls), 6))
+    return key
 
 
 def _encode(result):
