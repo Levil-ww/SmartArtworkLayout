@@ -124,6 +124,25 @@ def _worker(conn, order, scan, width, length, gap, single_roll, page_mode,
                         if _preview_is_valid(scan, trial, width, length, gap):
                             result = trial
                             conn.send(('best', order, result))
+                elif page_mode and 61 <= len(result.rolls[0].placements) <= 180:
+                    conn.send(('best', order, result))
+                    # Reuse the strip worker while the ordinary searches run.
+                    seen = {tuple(i.index for i in scan.items if not i.excluded)}
+                    for variant in ('短边降序', '长边降序'):
+                        if mp_stop.is_set():
+                            break
+                        alternate = _ordered_scan(scan, variant)
+                        ids = tuple(i.index for i in alternate.items if not i.excluded)
+                        if ids in seen:
+                            continue
+                        seen.add(ids)
+                        trial = long_roll(alternate, width, length, gap, mp_stop)
+                        if (trial is not None and len(trial.rolls) == 1
+                                and trial.total_used_length_cm < result.total_used_length_cm
+                                and _preview_is_valid(scan, trial, width, length, gap)):
+                            result = replace(trial, items=scan.items,
+                                             warnings=[*trial.warnings, f'连续长卷采用{variant}'])
+                            conn.send(('best', order, result))
                 conn.send(('ok', order, result))
             else:
                 conn.send(('err', order, '无有效长卷候选'))
@@ -177,7 +196,8 @@ def search_orders(scan, page_mode, single_roll, seconds=600, use_long_roll=True)
 
 def run_parallel_best(ctx, scan, width, length, gap, single_roll, page_mode,
                       cpsat_cutting, stop_event, progress_queue, max_search_sec=600,
-                      on_best=None, *, try_width_order=False, use_long_roll=True):
+                      on_best=None, *, try_width_order=False, use_long_roll=True,
+                      finalists=None):
     """spawn 多个进程并行比较图序，返回较优的 LayoutResult。
 
     ctx 必须是 multiprocessing.get_context('spawn')，由调用方创建以便
@@ -270,10 +290,41 @@ def run_parallel_best(ctx, scan, width, length, gap, single_roll, page_mode,
     pool = valid_results if valid_results else results
     winner = min(pool, key=lambda name: quality_key(pool[name], False if page_mode else single_roll))
     best = pool[winner]
+    if finalists is not None and page_mode and len(best.rolls) > 1:
+        for name in sorted(pool, key=lambda n: quality_key(pool[n], False)):
+            candidate = pool[name]
+            if name != winner and _preview_is_valid(scan, candidate, width, length, gap):
+                finalists.append((name, candidate))
     if timed_out:
         best.warnings.append('达到搜索时间上限，采用已完成的最佳方案')
     best.warnings.append('已并行比较 %d 种图序（%s），采用%s'
                          % (len(results), ' / '.join(results), winner))
+    return best
+
+
+def polish_large_page(scan, result, stop_event, seconds=35):
+    """Rebuild edge groups on a complete page above the whole-roll solver limit."""
+    from .strip_search import refine_blocks
+    if (not result.page_mode or result.single_roll or result.pattern_source or
+            result.unplaced or result.filler_indices or len(result.rolls) != 1 or
+            not 61 <= len(result.rolls[0].placements) <= 180 or
+            seconds <= 0 or stop_event.is_set()):
+        return result
+    deadline = time.monotonic() + seconds
+    width, length, gap = result.roll_width_cm, result.roll_length_cm, result.gap_cm
+    best = result
+    for step in range(24):
+        if stop_event.is_set() or time.monotonic() >= deadline:
+            break
+        pages = refine_blocks(best.rolls, width, length, gap, deadline, 1,
+                              wide=step % 2 == 0, targeted="edge",
+                              stop_event=stop_event, seed_offset=196 + step)
+        if len(pages) != 1 or pages[0].used_length_cm >= best.total_used_length_cm:
+            continue
+        page = replace(pages[0], max_length_cm=pages[0].used_length_cm)
+        trial = replace(best, rolls=[page], suggestions=[], polish_passes=best.polish_passes+1)
+        if _preview_is_valid(scan, trial, width, length, gap):
+            best = trial
     return best
 
 
@@ -309,7 +360,24 @@ def _paths_worker(sender, result, deadline):
         sender.close()
 
 
-def polish_competing(scan, result, stop_event, seconds=35):
+def _alternate(result, finalists):
+    def geometry(r):
+        return tuple(sorted((p.x_cm, p.y_cm, p.w_cm, p.h_cm)
+                            for p in page.placements) for page in r.rolls)
+    current = geometry(result)
+    for name, other in finalists:
+        if (other.page_mode and not other.single_roll and not other.pattern_source
+                and not other.unplaced and not other.filler_indices
+                and len(other.rolls) == len(result.rolls)
+                and (other.roll_width_cm, other.roll_length_cm, other.gap_cm)
+                == (result.roll_width_cm, result.roll_length_cm, result.gap_cm)
+                and all(len(page.placements) <= 180 for page in other.rolls[-2:])
+                and geometry(other) != current):
+            return replace(other, warnings=[*other.warnings, f'联合精排采用备选图序（{name}）'])
+    return None
+
+
+def polish_competing(scan, result, stop_event, seconds=35, *, finalists=()):
     """Compare gap, edge and cross-page searches within one time window."""
     import multiprocessing
     from .pages import _material_cost_cm
@@ -330,11 +398,15 @@ def polish_competing(scan, result, stop_event, seconds=35):
         # Keep the original two searches for page elimination. The extra
         # trajectory only optimizes the cut between two existing pages.
         targets = (_edge_polish_worker, _paths_worker) if len(result.rolls) == 2 else (_edge_polish_worker,)
-        for target in targets:
+        jobs = [(target, result) for target in targets]
+        alternate = _alternate(result, finalists) if finalists else None
+        if alternate is not None:
+            jobs.append((_edge_polish_worker, alternate))
+        for target, seed in jobs:
             if stop_event.is_set() or time.monotonic() >= deadline:
                 break
             receiver, sender = ctx.Pipe(duplex=False)
-            worker = ctx.Process(target=target, args=(sender, result, deadline))
+            worker = ctx.Process(target=target, args=(sender, seed, deadline))
             try:
                 worker.start()
             except (OSError, RuntimeError, TypeError, AttributeError):
@@ -344,7 +416,7 @@ def polish_competing(scan, result, stop_event, seconds=35):
                 sender.close()
             workers.append(worker)
             pending.append(receiver)
-        best = polish_page_result(result, stop_event, seconds)
+        best = polish_page_result(result, stop_event, max(0, deadline-time.monotonic()))
         length = result.roll_length_cm
         while pending and not stop_event.is_set():
             ready = wait(pending, timeout=.05)
