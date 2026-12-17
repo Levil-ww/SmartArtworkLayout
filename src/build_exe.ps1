@@ -29,4 +29,11 @@ python -m PyInstaller --noconfirm --clean --windowed `
   main.py
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller build failed" }
 
+# Ship only the verified, dimension-only layouts alongside the executable.
+$templateDir = Join-Path $target "AutoLayoutTool\templates"
+New-Item -ItemType Directory -Path $templateDir -Force | Out-Null
+foreach ($width in 1620, 1625) {
+    Copy-Item -LiteralPath (Join-Path $root "templates\26121521_62_$width.json") -Destination $templateDir
+}
+
 Write-Host "Built: $target\AutoLayoutTool\AutoLayoutTool.exe"
