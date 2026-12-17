@@ -30,7 +30,7 @@ def _quality(result):
     # 「新口径下更差」的旧结果。page_mode 由 result 自身携带，无需改签名。
     from .parallel_pack import quality_key
     key = quality_key(result, single_roll=not result.page_mode)
-    if result.page_mode and len(result.rolls) > 1:
+    if result.rolls and (result.page_mode or len(result.rolls) == 1):
         from .report import _roll_void
         return (*key, round(sum(_roll_void(r)[1] for r in result.rolls), 6))
     return key

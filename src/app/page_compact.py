@@ -63,8 +63,10 @@ def compact(result, stop):
     return replace(result, rolls=pages, suggestions=[]) if changed else result
 
 
-def _place(order, width, length, gap, max_pages, rows=None):
+def _place(order, width, length, gap, max_pages, rows=None, metrics=None):
     """按纵坐标扫描，只保留尚未越过底边的图稿。宽高均包含一份间距。"""
+    # 扫描线右端覆盖面积减去图稿面积即内部空白（含间距）。
+    envelope = 0
     active = []
     page = y = 0
     for item, w, h, rotated, right in order:
@@ -73,6 +75,11 @@ def _place(order, width, length, gap, max_pages, rows=None):
                 page += 1
                 if page >= max_pages:
                     return math.inf
+                if metrics is not None:
+                    for _, edge, bottom in reversed(active):
+                        if bottom > y:
+                            envelope += edge * (bottom-y)
+                            y = bottom
                 active.clear()
                 y = 0
                 if rows is not None:
@@ -92,55 +99,144 @@ def _place(order, width, length, gap, max_pages, rows=None):
                 if rows is not None:
                     rows[-1].append((item, x, y, w, h, rotated))
                 break
-            y = min(a[2] for a in active)
+            next_y = min(a[2] for a in active)
+            if metrics is not None:
+                envelope += active[-1][1] * (next_y-y)
+            y = next_y
             active = [a for a in active if a[2] > y]
+    if metrics is not None:
+        for _, edge, bottom in reversed(active):
+            if bottom > y:
+                envelope += edge * (bottom-y)
+                y = bottom
+        metrics.append(envelope)
     return page*length + max(a[2] for a in active)-gap
 
 
-def sweep(result, deadline):
-    """在原搜索预算内尝试换序、旋转和左右贴边。"""
+def _pair_rows(order, span):
+    """优先保留近满宽、等高的组合，把剩余图稿交给局部搜索。"""
+    pool = sorted(order, key=lambda p: -p[1])
+    fixed = []
+    rest = []
+    while pool:
+        p = pool.pop(0)
+        if p[1] >= .97*span:
+            fixed.append(p)
+            continue
+        mate = next((q for q in pool if .985*span <= p[1]+q[1] <= span
+                     and abs(p[2]-q[2]) <= 5), None)
+        if mate is None:
+            rest.append(p)
+        else:
+            fixed.extend((p, mate))
+            pool.remove(mate)
+    remaining = {p[0].index for p in rest}
+    return fixed + [p for p in order if p[0].index in remaining], len(fixed)
+
+
+def sweep(result, deadline, stop=None):
+    """轮换整批重排和固定拼宽组合的局部重排，实际计料优先。"""
     width, length, gap = map(cm_to_units, (result.roll_width_cm, result.roll_length_cm, result.gap_cm))
     pages = result.rolls
-    order = [(p.item, cm_to_units(p.w_cm)+gap, cm_to_units(p.h_cm)+gap, p.rotated, False)
-             for page in pages for p in sorted(page.placements, key=lambda p: (p.y_cm, p.x_cm))]
-    if not order or time.monotonic() >= deadline or any(
-            w > width+gap or h > length+gap for _, w, h, _, _ in order):
+    initial = [(p.item, cm_to_units(p.w_cm)+gap, cm_to_units(p.h_cm)+gap, p.rotated, False)
+               for page in pages for p in sorted(page.placements, key=lambda p: (p.y_cm, p.x_cm))]
+    if width <= 0 or not initial or time.monotonic() >= deadline or any(
+            w > width+gap or h > length+gap for _, w, h, _, _ in initial):
         return result
     rng = random.Random(width + result.polish_passes)
-    best = sum(cm_to_units(page.max_length_cm) for page in pages)
+    best = ((len(pages)-1)*length + cm_to_units(pages[-1].used_length_cm), math.inf)
     winner = None
-    cost = _place(order, width, length, gap, len(pages))
-    if cost < best:
-        best, winner = cost, order.copy()
-    for step in range(400000):
-        if step % 64 == 0 and time.monotonic() >= deadline:
+    # 保留不同空白水平下最省料的候选，防止最短方案中间留下大洞。
+    padded_area = sum(w*h for _, w, h, _, _ in initial)
+    original_length = best[0]
+    alternatives = {}
+    paired, locked = _pair_rows(initial, width+gap)
+    for phase in range(16):
+        order, start = (paired.copy(), locked) if phase % 2 == 0 else (
+            (winner or initial).copy(), 0)
+        # 即使整批都能拼宽，也先评估一次拼宽结果。
+        weight = (.2, .0, .55, .12)[phase % 4]
+        cost = math.inf
+        for step in range(16000):
+            if step % 32 == 0 and (time.monotonic() >= deadline or (stop and stop.is_set())):
+                break
+            if step:
+                if start == len(order):
+                    break
+                a = rng.randrange(start, len(order))
+                b = rng.randrange(max(start,a-5), min(len(order),a+6)) if rng.random()<.6 else rng.randrange(start,len(order))
+                u, v = order[a], order[b]
+                if rng.random() < .25:
+                    item, w, h, rotated, right = u
+                    if rng.random() < .35:
+                        order[a] = (item,w,h,rotated,not right)
+                    elif h <= width+gap and w <= length+gap:
+                        order[a] = (item,h,w,not rotated,right)
+                    else:
+                        continue
+                else:
+                    order[a], order[b] = v, u
+            metrics = []
+            height = _place(order, width, length, gap, len(pages), metrics=metrics)
+            key = (height, metrics[0] if metrics else math.inf)
+            if key < best:
+                best, winner = key, order.copy()
+            if metrics and height <= original_length:
+                band = int(200*(metrics[0]-padded_area)/(width*height))
+                if band <= 12 and (band not in alternatives or key < alternatives[band][0]):
+                    alternatives[band] = key, order.copy()
+            new = height + weight*metrics[0]/width if metrics else math.inf
+            temperature = width*.055*math.exp(-5*step/16000)
+            if new <= cost or rng.random() < math.exp((cost-new)/temperature):
+                cost = new
+            elif step:
+                order[a], order[b] = u, v
+        if time.monotonic() >= deadline or (stop and stop.is_set()):
             break
-        a, b = rng.randrange(len(order)), rng.randrange(len(order))
-        u, v = order[a], order[b]
-        if rng.random() < .21:
-            item, w, h, rotated, right = u
-            if rng.random() < .4:
-                order[a] = (item, w, h, rotated, not right)
-            elif h <= width+gap and w <= length+gap:
-                order[a] = (item, h, w, not rotated, right)
-            else:
-                continue
-        else:
-            order[a], order[b] = v, u
-        new = _place(order, width, length, gap, len(pages))
-        if new < best:
-            best, winner = new, order.copy()
-        temperature = 1100 * math.exp(-5*(step % 40000)/40000)
-        if new <= cost or rng.random() < math.exp((cost-new)/temperature):
-            cost = new
-        else:
-            order[a], order[b] = u, v
-    if winner is None:
+    if winner is None or (stop and stop.is_set()):
         return result
-    rows = [[]]
-    _place(winner, width, length, gap, len(pages), rows)
-    out = _validated_pages(rows, pages, result.roll_width_cm, result.roll_length_cm, result.gap_cm)
-    if out is pages:
+    def measure(rolls):
+        _, inside, area = map(sum, zip(*map(_roll_void, rolls)))
+        return inside/max(area, 1e-9)
+
+    # 用带间距矩形与原图的面积差估计必要留白，避免小图拼宽被拒绝。
+    spacing_ratio = 1 - sum((w-gap)*(h-gap) for _, w, h, _, _ in initial)/padded_area
+
+    def rank(rolls):
+        height = (len(rolls)-1)*length + cm_to_units(rolls[-1].used_length_cm)
+        ratio = measure(rolls)
+        # 优先同时改善用布和内部空白。小于正常间距的空白不限制拼宽。
+        return (ratio > max(original_ratio, spacing_ratio)+1e-9, height, ratio)
+
+    original_ratio = measure(pages)
+    selected = result
+    selected_key = rank(pages)
+    for order in [winner] + [v[1] for v in alternatives.values()]:
+        if stop and stop.is_set():
+            return result
+        rows = [[]]
+        _place(order, width, length, gap, len(pages), rows)
+        out = _validated_pages(rows, pages, result.roll_width_cm, result.roll_length_cm, result.gap_cm)
+        if out is pages:
+            continue
+        if result.page_mode:
+            out[-1] = replace(out[-1], max_length_cm=out[-1].used_length_cm)
+        key = rank(out)
+        if key < selected_key:
+            selected_key = key
+            selected = replace(result, rolls=out, suggestions=[], polish_passes=result.polish_passes+1)
+    return selected
+
+
+def refine_auto(result, stop, seconds=6):
+    """自动排版最终候选。保留人工排布、补图和未排清单。"""
+    if (stop.is_set() or result.pattern_source or result.unplaced or result.filler_indices
+            or not result.rolls or (not result.page_mode and len(result.rolls)>1)):
         return result
-    out[-1] = replace(out[-1], max_length_cm=out[-1].used_length_cm)
-    return replace(result, rolls=out, suggestions=[], polish_passes=result.polish_passes+1)
+    count = sum(len(p.placements) for p in result.rolls)
+    candidate = result
+    if 2 <= count <= 360 and seconds > 0:
+        candidate = sweep(result, time.monotonic()+seconds, stop)
+    if stop.is_set():
+        return result
+    return compact(candidate, stop)

@@ -74,7 +74,8 @@ def cost(pages, W, L, g):
 
 def start(args, expired):
     pieces, opts, W, L, g, penalty = args
-    blocks = select_blocks(opts, len(pieces), penalty)
+    # For a pair, direct insertion tries both orientations without solver startup.
+    blocks = select_blocks(opts, len(pieces), penalty) if len(pieces) > 2 else []
     used = {p[0] for _, row in blocks for p in row}
     rest = [p for p in pieces if p[0] not in used]
     plans = []
