@@ -160,6 +160,10 @@ def _polish_final(scan: ScanResult, result: LayoutResult, gap_cm: float, stop_ev
                 return result
             emit('正在从最佳自动布局继续优化末两页空隙…')
             polished = polish_competing(scan, result, stop_event)
+            if not stop_event.is_set() and len(polished.rolls) > 1 and not polished.filler_indices:
+                from .page_compact import compact
+                emit('正在压紧图稿，减少页内空白…')
+                polished = compact(polished, stop_event)
             if polished is result or history_key is None:
                 return polished
             return choose_and_save(scan, polished, history_key)

@@ -290,12 +290,21 @@ def _edge_polish_worker(sender, result, deadline):
 def _paths_worker(sender, result, deadline):
     from .strip_search import refine_paths
     try:
+        from .page_compact import sweep
+        now = time.monotonic()
+        original = result
+        result = sweep(result, now + max(0, deadline-now)*0.2)
+        if len(result.rolls) == 1:
+            sender.send(result)
+            return
         pages = refine_paths(result.rolls, result.roll_width_cm, result.roll_length_cm,
                              result.gap_cm, threading.Event(), deadline)
         if pages is not result.rolls:
             pages[-1] = replace(pages[-1], max_length_cm=pages[-1].used_length_cm)
             sender.send(replace(result, rolls=pages, suggestions=[],
                                 polish_passes=result.polish_passes+3))
+        elif result is not original:
+            sender.send(result)
     finally:
         sender.close()
 
