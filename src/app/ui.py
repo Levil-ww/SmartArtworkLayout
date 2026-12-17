@@ -91,7 +91,7 @@ def _platform_is_windows() -> bool:
 from .models import UTIL_TARGET, ExportResult, ImageItem, LayoutResult, ScanResult
 from .packer import add_fillers, build_layout, plan_fillers, polish_single_roll, remove_fillers
 from .anytime import search_until_stopped
-from .parallel_pack import ORDERS, run_parallel_best
+from .parallel_pack import search_orders, run_parallel_best
 from .layout_history import fingerprint, choose_and_save
 from .reference_import import generate_template
 from .report import build_report_html
@@ -324,7 +324,8 @@ class ParallelLayoutWorker(QThread):
             except OSError:
                 history_key = None
 
-            self.progress.emit('%d 种图序并行排版，取较优方案…' % len(ORDERS))
+            orders = search_orders(self.scan, self.page_mode, self.single_roll)
+            self.progress.emit('%d 种方案并行排版，取较优方案…' % len(orders))
             result = run_parallel_best(
                 self._ctx, self.scan, self.width_cm, self.length_cm, self.gap_cm,
                 self.single_roll, self.page_mode, self.cpsat_cutting,

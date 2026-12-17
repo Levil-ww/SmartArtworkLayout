@@ -108,6 +108,26 @@ def _worker(conn, order, scan, width, length, gap, single_roll, page_mode,
             cpsat_cutting, mp_stop, progress_queue):
     """子进程入口：跑一种图序的完整搜索，把结果 pickle 回主进程。"""
     try:
+        if order == '连续长卷':
+            from .continuous import long_roll
+            result = long_roll(scan, width, length, gap, mp_stop)
+            if result is not None and single_roll:
+                if len(result.rolls) != 1:
+                    result = None
+                else:
+                    result = replace(result, single_roll=True, page_mode=False)
+            if result is not None and _preview_is_valid(scan, result, width, length, gap):
+                if page_mode and len(result.rolls) > 1:
+                    from .continuous import continue_roll
+                    conn.send(('best', order, result))
+                    for trial in continue_roll(result, mp_stop):
+                        if _preview_is_valid(scan, trial, width, length, gap):
+                            result = trial
+                            conn.send(('best', order, result))
+                conn.send(('ok', order, result))
+            else:
+                conn.send(('err', order, '无有效长卷候选'))
+            return
         if order == '拼宽组合':
             from .strip_search import width_order
             from .models import cm_to_units
@@ -147,9 +167,17 @@ def _worker(conn, order, scan, width, length, gap, single_roll, page_mode,
         conn.close()
 
 
+def search_orders(scan, page_mode, single_roll, seconds=600, use_long_roll=True):
+    """Keep the original orders, including for batches that fit one page."""
+    count = sum(not item.excluded for item in getattr(scan, 'items', ()))
+    if use_long_roll and (page_mode or single_roll) and seconds >= 50 and count >= 2:
+        return ORDERS + ('连续长卷',)
+    return ORDERS
+
+
 def run_parallel_best(ctx, scan, width, length, gap, single_roll, page_mode,
                       cpsat_cutting, stop_event, progress_queue, max_search_sec=600,
-                      on_best=None, *, try_width_order=False):
+                      on_best=None, *, try_width_order=False, use_long_roll=True):
     """spawn 多个进程并行比较图序，返回较优的 LayoutResult。
 
     ctx 必须是 multiprocessing.get_context('spawn')，由调用方创建以便
@@ -159,9 +187,9 @@ def run_parallel_best(ctx, scan, width, length, gap, single_roll, page_mode,
     deadline = time.monotonic() + max_search_sec
     mp_stop = ctx.Event()
     parents, procs = [], []
-    orders = ORDERS
+    orders = search_orders(scan, page_mode, single_roll, max_search_sec, use_long_roll)
     if try_width_order and page_mode and 20 <= len(getattr(scan, 'items', ())) <= 180:
-        orders = ORDERS + ('拼宽组合',)
+        orders += ('拼宽组合',)
     for order in orders:
         parent, child = ctx.Pipe(duplex=False)
         p = ctx.Process(
@@ -185,9 +213,14 @@ def run_parallel_best(ctx, scan, width, length, gap, single_roll, page_mode,
     results, errors, valid_results = {}, [], {}
     preview_key = None
     active = dict(zip(parents, procs))
+    strip_pipe = parents[orders.index('连续长卷')] if '连续长卷' in orders else None
     timed_out = False
     try:
         while active:
+            # A published strip may keep improving, but cannot extend the
+            # search once all ordinary workers have returned.
+            if len(active) == 1 and strip_pipe in active and '连续长卷' in results:
+                break
             if stop_event.is_set() and results:
                 break
             remaining = deadline - time.monotonic()
