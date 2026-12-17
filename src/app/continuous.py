@@ -232,7 +232,22 @@ def continue_roll(result, stop, rounds=4, seconds=20):
     for step in range(rounds):
         if stop.is_set() or len(result.rolls) < 2:
             return
-        trial = polish_page_result(result, stop, seconds, targeted="edge" if step%2 else True)
+        remaining = seconds
+        if step == 0 and seconds >= 10:
+            from .band_exchange import optimize
+            started = time.monotonic()
+            candidate = optimize(result, min(4, seconds / 4), seed=4, stop=stop)
+            if stop.is_set():
+                return
+            if candidate is not result:
+                result = candidate
+                yield result
+                if len(result.rolls) < 2:
+                    return
+            remaining -= time.monotonic() - started
+            if remaining <= 0 or stop.is_set():
+                return
+        trial = polish_page_result(result, stop, remaining, targeted="edge" if step%2 else True)
         if stop.is_set():
             return
         length = result.roll_length_cm
