@@ -32,8 +32,8 @@ if ($LASTEXITCODE -ne 0) { throw "PyInstaller build failed" }
 # Ship only the verified, dimension-only layouts alongside the executable.
 $templateDir = Join-Path $target "AutoLayoutTool\templates"
 New-Item -ItemType Directory -Path $templateDir -Force | Out-Null
-foreach ($width in 1620, 1625) {
-    Copy-Item -LiteralPath (Join-Path $root "templates\26121521_62_$width.json") -Destination $templateDir
+foreach ($layout in "26121521_62_1620", "26121521_62_1625", "26112809_28_1625", "26110932_43_1441", "26113011_64_1625") {
+    Copy-Item -LiteralPath (Join-Path $root "templates\$layout.json") -Destination $templateDir
 }
 
 Write-Host "Built: $target\AutoLayoutTool\AutoLayoutTool.exe"
