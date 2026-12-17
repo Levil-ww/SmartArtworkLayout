@@ -22,7 +22,6 @@ from dataclasses import dataclass, replace
 from typing import Callable, List, Optional, Sequence, Tuple
 
 from .models import (
-    UTIL_TARGET,
     FillerPlan,
     FillerSpec,
     ImageItem,
@@ -1052,135 +1051,6 @@ def _pack_spine_hybrid(rects: List[_ItemRect], W: int, L: int,
     placed_ids = {id(p.item) for p in placed}
     unplaced = [r for r in rects if id(r.item) not in placed_ids]
     return _PackResult(placed, _free_from_placed(placed, W, L, gap), unplaced, used)
-
-
-def _improve_spine_backfill(roll: _PackResult, W: int, L: int,
-                            gap: int, budget_sec: float) -> _PackResult:
-    """长条右侧空档回填：把后面的图移到长条右侧空档，减少总用布。
-
-    扫描所有竖放长条图（长边>W），计算其右侧空档矩形，尝试把
-    y 坐标大于长条底部的图移入这些空档。仅接受用布严格变短的结果。
-    """
-    if budget_sec <= 0 or len(roll.placements) < 4:
-        return roll
-    deadline = time.monotonic() + budget_sec
-    best = roll
-    current = list(roll.placements)
-
-    # 找出所有竖放长条图
-    spines = [p for p in current if max(p.w, p.h) > W and p.h > p.w]
-    if not spines:
-        return roll
-
-    rng = random.Random(777)
-
-    while time.monotonic() < deadline:
-        # 随机选一张长条图
-        spine = rng.choice(spines)
-        spine_bottom = spine.y + spine.h
-        spine_right = spine.x + spine.w
-
-        # 计算长条右侧空档（简化：右侧矩形区域）
-        strip_x = spine_right + gap
-        strip_w = W - strip_x
-        strip_y = spine.y
-        strip_h = spine.h
-
-        if strip_w <= 0:
-            continue
-
-        # 找出在长条右侧条带内的已排图
-        in_strip = [p for p in current
-                    if p.x >= strip_x and p.y >= strip_y
-                    and p.y + p.h <= strip_y + strip_h
-                    and p is not spine]
-        # 条带内已被占用的 y 区间
-        occupied = []
-        for p in in_strip:
-            occupied.append((p.y, p.y + p.h))
-        occupied.sort()
-
-        # 计算条带内的空闲 y 区间
-        free_intervals = []
-        cur_y = strip_y
-        for y0, y1 in occupied:
-            if y0 > cur_y:
-                free_intervals.append((cur_y, y0 - cur_y))
-            cur_y = max(cur_y, y1)
-        if cur_y < strip_y + strip_h:
-            free_intervals.append((cur_y, strip_y + strip_h - cur_y))
-
-        if not free_intervals:
-            continue
-
-        # 找出可以移动的图：y 坐标大于长条底部 且 能塞进某个空档
-        movable = [p for p in current
-                   if p.y >= spine_bottom and p is not spine
-                   and p not in in_strip]
-        if not movable:
-            continue
-
-        # 随机选几张尝试移动
-        rng.shuffle(movable)
-        moved = []
-        for p in movable[:8]:
-            # 尝试两种朝向
-            for w, h in ((p.w, p.h), (p.h, p.w)):
-                if w > strip_w:
-                    continue
-                # 找一个能塞进的空档
-                for fy, fh in free_intervals:
-                    if h <= fh:
-                        # 检查是否与条带内其他图重叠
-                        overlap = False
-                        for q in in_strip:
-                            if not (fy + h + gap <= q.y or q.y + q.h + gap <= fy):
-                                overlap = True
-                                break
-                        if not overlap:
-                            moved.append((p, strip_x, fy, w, h))
-                            # 更新空档
-                            free_intervals = [(y, hh) for y, hh in free_intervals
-                                              if not (y == fy and hh == fh)]
-                            free_intervals.append((fy + h + gap, fh - h - gap))
-                            free_intervals = [(y, hh) for y, hh in free_intervals if hh > 0]
-                            break
-                if moved and moved[-1][0] is p:
-                    break
-
-        if not moved:
-            continue
-
-        # 构造新排布
-        moved_ids = {id(p) for p, _, _, _, _ in moved}
-        trial = [p for p in current if id(p) not in moved_ids]
-        for p, nx, ny, nw, nh in moved:
-            trial.append(_Packed(p.item, nx, ny, nw, nh, p.w != nw))
-
-        trial = _compact(trial, W, L, gap)
-        height = max((p.y + p.h for p in trial), default=0)
-        if height < best.used_height:
-            # 验证无重叠无越界
-            valid = True
-            for i, p in enumerate(trial):
-                if p.x < 0 or p.y < 0 or p.x + p.w > W or p.y + p.h > L:
-                    valid = False
-                    break
-                for q in trial[i+1:]:
-                    if not (p.x + p.w + gap <= q.x or q.x + q.w + gap <= p.x or
-                            p.y + p.h + gap <= q.y or q.y + q.h + gap <= p.y):
-                        valid = False
-                        break
-                if not valid:
-                    break
-            if valid:
-                current = trial
-                best = _PackResult(trial, _free_from_placed(trial, W, L, gap),
-                                   list(roll.unplaced), height)
-                # 更新 spine 列表（位置可能变了）
-                spines = [p for p in current if max(p.w, p.h) > W and p.h > p.w]
-
-    return best
 
 
 def _pack_roll_top(rects: List[_ItemRect], W: int, L: int, gap: int,
@@ -3969,7 +3839,7 @@ def _improve_cpsat_divide_from_rects(rects: List[_ItemRect], W: int, L: int, gap
     group_budget = budget_sec / n_groups
     group_pls = []
     group_hs = []
-    for gi, grects in enumerate(groups):
+    for grects in groups:
         h_guess = int(sum(r.w * r.h for r in grects) / W)
         model = cp_model.CpModel()
         xs, ys = [], []

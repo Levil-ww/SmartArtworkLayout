@@ -6,7 +6,7 @@ import hashlib
 from pathlib import Path
 from typing import List, Optional
 
-from PIL import Image, ImageOps
+from PIL import Image
 
 from .models import DPI, ImageItem, ScanResult
 from .naming import natural_key, parse_expected_count, parse_size_from_name, validate_item

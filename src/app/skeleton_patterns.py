@@ -912,8 +912,7 @@ def build_pages(pattern: dict, scan, width_cm: float, page_cm: float,
     deadline = time.monotonic() + max(0.5, time_limit)
     best: Optional[List[RollLayout]] = None
     best_cost = None
-    for idx, (specs, remove_missing, keys, assign_mode) in enumerate(combos):
-        remaining = len(combos) - idx
+    for specs, remove_missing, keys, assign_mode in combos:
         mapping = _map_by_columns(pattern, items, width_cm, page_cm, gap_cm,
                                   extra_specs=specs,
                                   remove_missing=remove_missing,
