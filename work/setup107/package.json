@@ -1,0 +1,5 @@
+{
+  "dependencies": {
+    "@nsis-u/makensis": "^3.3.0"
+  }
+}
