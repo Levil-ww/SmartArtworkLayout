@@ -201,6 +201,22 @@ def long_roll(scan, width, length, gap, stop, seconds=45):
             seq = _rebuild_blocks(seq, W, 450, 31+j, expired, j%2, True)
             j += 1
         plans.append(split(seq, W, L, g))
+    # A slow block solve can consume all three seed windows. Use the
+    # remaining refinement budget for direct insertion without a solver.
+    if not plans and not stop.is_set() and time.monotonic() < deadline:
+        fallback = [[]]
+        for piece in sorted(pieces, key=lambda p: -p[1]*p[2]):
+            if stop.is_set() or time.monotonic() >= deadline:
+                return None
+            page = _insert_column(fallback[-1], piece, W, L)
+            if not page:
+                page = _insert_column([], piece, W, L)
+                if not page:
+                    return None
+                fallback.append(page)
+            else:
+                fallback[-1] = page
+        plans.append(fallback)
     if not plans or stop.is_set():
         return None
     seqs = min(plans, key=lambda p: cost(p, W, L, g))

@@ -124,8 +124,12 @@ def _worker(conn, order, scan, width, length, gap, single_roll, page_mode,
                         if _preview_is_valid(scan, trial, width, length, gap):
                             result = trial
                             conn.send(('best', order, result))
-                elif page_mode and 61 <= len(result.rolls[0].placements) <= 180:
-                    conn.send(('best', order, result))
+                if page_mode and (len(result.rolls) > 1 or
+                                  61 <= len(result.rolls[0].placements) <= 180):
+                    from .pages import _material_cost_cm
+                    if len(result.rolls) == 1:
+                        conn.send(('best', order, result))
+                    runner = None
                     # Reuse the strip worker while the ordinary searches run.
                     seen = {tuple(i.index for i in scan.items if not i.excluded)}
                     for variant in ('短边降序', '长边降序'):
@@ -137,12 +141,24 @@ def _worker(conn, order, scan, width, length, gap, single_roll, page_mode,
                             continue
                         seen.add(ids)
                         trial = long_roll(alternate, width, length, gap, mp_stop)
-                        if (trial is not None and len(trial.rolls) == 1
-                                and trial.total_used_length_cm < result.total_used_length_cm
-                                and _preview_is_valid(scan, trial, width, length, gap)):
-                            result = replace(trial, items=scan.items,
-                                             warnings=[*trial.warnings, f'连续长卷采用{variant}'])
+                        if (trial is None or len(trial.rolls) > len(result.rolls)
+                                or not _preview_is_valid(scan, trial, width, length, gap)):
+                            continue
+                        trial = replace(trial, items=scan.items,
+                                        warnings=[*trial.warnings, f'连续长卷采用{variant}'])
+                        cost = _material_cost_cm(trial.rolls, length)
+                        if runner is None or cost < _material_cost_cm(runner.rolls, length):
+                            runner = trial
+                        if cost < _material_cost_cm(result.rolls, length):
+                            result = trial
                             conn.send(('best', order, result))
+                    if runner is not None and len(runner.rolls) > 1:
+                        for trial in continue_roll(runner, mp_stop, rounds=2):
+                            if (_material_cost_cm(trial.rolls, length) <
+                                    _material_cost_cm(result.rolls, length)
+                                    and _preview_is_valid(scan, trial, width, length, gap)):
+                                result = trial
+                                conn.send(('best', order, result))
                 conn.send(('ok', order, result))
             else:
                 conn.send(('err', order, '无有效长卷候选'))
