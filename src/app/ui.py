@@ -2457,7 +2457,7 @@ class MainWindow(QMainWindow):
         _diag_log("_layout_done set_layout returned")
         self.btn_select_printed.setChecked(False)
         self.btn_select_printed.setEnabled(bool(layout.packed_count))
-        self.btn_export.setEnabled(True)
+        self.btn_export.setEnabled(bool(layout.packed_count))
         self.btn_detail.setEnabled(True)
         self.chk_combos.setEnabled(bool(layout.packed_count))
         self.btn_leftover.setEnabled(bool(layout.packed_count))
@@ -2507,7 +2507,7 @@ class MainWindow(QMainWindow):
             self.lbl_status.setText("排版完成：%d 张已排入，%d 张未排入"
                                     % (layout.packed_count, len(layout.unplaced)))
         self._update_info_after_layout(layout)
-        if post_checks:
+        if post_checks and layout.packed_count:
             self._post_layout_checks(layout)
 
     def _update_info_after_layout(self, layout: LayoutResult):
@@ -3006,7 +3006,7 @@ class MainWindow(QMainWindow):
         self.btn_select_printed.setEnabled(not busy and self.layout_result is not None and bool(self.layout_result.packed_count))
         if busy:
             self.btn_select_printed.setChecked(False)
-        self.btn_export.setEnabled((not busy) and self.layout_result is not None)
+        self.btn_export.setEnabled(not busy and bool(self.layout_result and self.layout_result.packed_count))
         self.chk_combos.setEnabled(
             (not busy) and self.layout_result is not None
             and bool(self.layout_result.packed_count))
