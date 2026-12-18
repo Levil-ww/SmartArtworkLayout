@@ -1590,11 +1590,9 @@ class MainWindow(QMainWindow):
         # 第一行：批次
         row1 = QHBoxLayout()
         row1.setSpacing(8)
-        self.btn_choose = QPushButton("选择批次文件夹…")
-        self.btn_choose.setMinimumWidth(150)
+        self.btn_choose = QPushButton("选择批次文件夹")
         self.btn_choose.clicked.connect(self.choose_folder)
-        self.btn_choose_files = QPushButton("选择图稿文件…")
-        self.btn_choose_files.setMinimumWidth(126)
+        self.btn_choose_files = QPushButton("选择图稿文件")
         self.btn_choose_files.setToolTip("单选或多选 JPG/PNG 图稿；在文件对话框中按 Ctrl+A 可全选当前文件夹内的图稿")
         self.btn_choose_files.clicked.connect(self.choose_files)
         self.edit_path = QLineEdit()
@@ -1939,13 +1937,34 @@ class MainWindow(QMainWindow):
         """)
 
     # ---------------- 批次 ----------------
+    def _selection_dir(self, key: str) -> str:
+        settings = QSettings("AutoLayoutTool", "图稿自动智能排版")
+        # 首次使用某个入口时，优先沿用另一个入口的有效目录。
+        other = "artwork_dir" if key == "batch_dir" else "batch_dir"
+        for name in (key, other):
+            saved = settings.value(name, "", type=str)
+            if not saved:
+                continue
+            directory = Path(saved)
+            # 保留实际批次路径，选择下一批时从同级批次列表打开。
+            if key == name == "batch_dir":
+                directory = directory.parent
+            if directory.is_dir():
+                return str(directory)
+        return str(Path.home())
+
+    def _remember_selection_dir(self, key: str, directory: Path):
+        self._last_dir = str(directory)
+        settings = QSettings("AutoLayoutTool", "图稿自动智能排版")
+        settings.setValue(key, self._last_dir)
+        settings.sync()
+
     def choose_folder(self):
         folder = QFileDialog.getExistingDirectory(
-            self, "选择批次文件夹", self._last_dir,
+            self, "选择批次文件夹", self._selection_dir("batch_dir"),
             QFileDialog.ShowDirsOnly | QFileDialog.DontResolveSymlinks)
         if not folder:
             return
-        self._last_dir = folder
         self.load_folder(folder)
 
     def load_folder(self, folder: str):
@@ -1954,12 +1973,14 @@ class MainWindow(QMainWindow):
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "读取失败", str(exc))
             return
+        if scan.items:
+            self._remember_selection_dir("batch_dir", scan.folder)
         self._load_scan(scan, str(scan.folder))
 
     def choose_files(self):
         """手动挑选一个或几个图稿文件（Ctrl+A 可全选当前文件夹内的图稿）。"""
         files, _ = QFileDialog.getOpenFileNames(
-            self, "选择图稿文件（可多选，Ctrl+A 全选）", self._last_dir,
+            self, "选择图稿文件（可多选，Ctrl+A 全选）", self._selection_dir("artwork_dir"),
             "图稿文件 (*.jpg *.jpeg *.png);;所有文件 (*.*)")
         if not files:
             return
@@ -1978,8 +1999,6 @@ class MainWindow(QMainWindow):
                 seen.add(key)
                 unique.append(key)
         unique.sort(key=lambda p: natural_key(p.name))
-        self._last_dir = str(unique[0].parent)
-
         scan = scan_files(unique, label="手动选择", source="来自手动选择")
         if skipped:
             scan.warnings.append("已忽略 %d 个非 JPG/PNG 文件。" % skipped)
@@ -1987,6 +2006,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "读取失败",
                                 "所选图稿都无法读取，详见提示信息。")
             return
+        self._remember_selection_dir("artwork_dir", scan.items[0].path.parent)
         dirs = {p.parent for p in unique}
         if len(dirs) == 1:
             label = "%s（手动选择 %d 张）" % (next(iter(dirs)), len(scan.items))
