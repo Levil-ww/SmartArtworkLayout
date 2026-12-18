@@ -8,11 +8,18 @@ from .models import UTIL_TARGET
 from .packer import build_layout
 
 
+def _round_scan(scan, index):
+    items = list(scan.items)
+    if index:
+        random.Random(20261127 + index).shuffle(items)
+    return replace(scan, items=items)
+
+
 def search_until_stopped(scan, width, length, gap, single_roll, stop_event,
                          build=build_layout, on_best=None, on_progress=None,
                          on_error=None, stagnant_rounds=2, max_search_sec=600,
                          clock=time.monotonic,
-                         budgets=(130.0, 15.0), max_rounds=0):
+                         budgets=(130.0, 15.0), max_rounds=0, prepared=None):
     """深搜后扰动图序，达到目标或停滞时自适应停止并保留最佳方案。
 
     预算在轮次之间检查；单次 build 不可中断，因此不是严格墙钟上限。
@@ -32,10 +39,7 @@ def search_until_stopped(scan, width, length, gap, single_roll, stop_event,
             # 留 10% 余量防止 build_layout 阶段越过 deadline 导致总时长超出上限，
             # 同时把首轮做大（130s），剩余时间给 1-2 轮扰动以覆盖不同图序。
             round_budget = min(round_budget, max(2.0, remaining * 0.9))
-        items = list(scan.items)
-        if round_no:
-            random.Random(20261127 + round_no).shuffle(items)
-        trial_scan = replace(scan, items=items)
+        trial_scan = _round_scan(scan, round_no)
         round_no += 1
         if on_progress:
             on_progress('自动搜索：第 %d 轮（预算 %.0f 秒），连续 %d 轮未改进'
@@ -46,8 +50,10 @@ def search_until_stopped(scan, width, length, gap, single_roll, stop_event,
             # 拖成 85~110 秒；首轮保持原有深挖行为不变。
             build_kwargs['strict_budget'] = True
         try:
-            result = build(trial_scan, width, length, gap, budget_sec=round_budget,
-                           single_roll=single_roll, **build_kwargs)
+            result = prepared(round_no - 1, round_budget) if prepared and round_no > 1 else None
+            if result is None:
+                result = build(trial_scan, width, length, gap, budget_sec=round_budget,
+                               single_roll=single_roll, **build_kwargs)
         except Exception as exc:
             if best is None:
                 raise
