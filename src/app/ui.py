@@ -1556,10 +1556,12 @@ class MainWindow(QMainWindow):
         self.layout_result: Optional[LayoutResult] = None
         self.export_result: Optional[ExportResult] = None
         self.layout_worker: Optional[LayoutWorker] = None
+        self._layout_started_at: Optional[float] = None
         self.reference_worker: Optional[ReferenceImportWorker] = None
         self.export_worker: Optional[ExportWorker] = None
         self._last_dir = str(Path.home())
         self._pending_fillers: List[ImageItem] = []
+        self._oversized: List[ImageItem] = []
         self._fillers_use_tail = False
         self._sel_export_span = None      # 当前框选可整段导出的 (卷号, 起点 cm, 终点 cm)
 
@@ -2344,14 +2346,33 @@ class MainWindow(QMainWindow):
         self.progress.setVisible(True)
         self.progress.setRange(0, 0)
         page_mode = self.combo_mode.currentText() == "多页"
+        # 搜索、预览校验和历史比选使用同一批可排图稿。保留原编号和用户排除项。
+        scan = self.scan_result
+        self._oversized = [i for i in scan.items if not i.excluded and not i.fits_sheet(width, length)]
+        if self._oversized:
+            blocked = {i.index for i in self._oversized}
+            scan = replace(scan, items=[i for i in scan.items if i.index not in blocked])
+            numbers = "、".join(f"#{i.index}" for i in self._oversized[:4])
+            if len(blocked) > 4:
+                numbers += "等"
+            self.lbl_layout_stat.setText(f"{numbers} 共 {len(blocked)} 张尺寸超限，已跳过")
+            if not any(not i.excluded for i in scan.items):
+                self._pending_fillers = []
+                self._on_layout_worker_done(LayoutResult(
+                    folder=scan.folder, items=scan.items, rolls=[], unplaced=[],
+                    excluded=scan.items, suggestions=[], expected_count=scan.expected_count,
+                    roll_width_cm=width, roll_length_cm=length, gap_cm=gap,
+                    page_mode=page_mode, single_roll=not page_mode))
+                self.lbl_status.setText("所有待排图稿均超出卷面，请调整卷宽或卷长后重新排版。")
+                return
         if continuous:
             # 自动搜索：进程级并行跑多种图序，墙钟≈单次，取较优者。
             self.layout_worker = ParallelLayoutWorker(
-                self.scan_result, width, length, gap,
+                scan, width, length, gap,
                 single_roll=not page_mode, page_mode=page_mode,
                 cpsat_cutting=self.chk_cpsat.isChecked())
         else:
-            self.layout_worker = LayoutWorker(self.scan_result, width, length, gap, budget,
+            self.layout_worker = LayoutWorker(scan, width, length, gap, budget,
                                               single_roll=not page_mode, continuous=continuous,
                                               page_mode=page_mode,
                                               cpsat_cutting=self.chk_cpsat.isChecked())
@@ -2374,6 +2395,14 @@ class MainWindow(QMainWindow):
     def _on_layout_worker_done(self, layout: LayoutResult):
         """排版线程完成后，把之前上传的补图重新填回卷内空档。"""
         _diag_log("worker done received packed=%d" % layout.packed_count)
+        if self._oversized:
+            # 在补图分配编号前恢复完整清单，避免同号或丢失超限图稿。
+            warnings = [f"#{i.index} {i.filename}（{i.actual_text}）旋转后仍超出卷面，未排入"
+                        for i in self._oversized]
+            layout = replace(layout, items=list(self.scan_result.items),
+                             unplaced=layout.unplaced + self._oversized,
+                             warnings=layout.warnings + warnings)
+            self._oversized = []
         fillers = self._pending_fillers
         self._pending_fillers = []
         if not fillers:
@@ -2478,6 +2507,9 @@ class MainWindow(QMainWindow):
                _fmt_util(layout.overall_utilization), bound))
 
     def _layout_failed(self, msg: str):
+        self._oversized = []
+        self.lbl_layout_stat.clear()
+        self._layout_started_at = None
         self._pending_fillers = []
         self._set_busy(False)
         self.progress.setVisible(False)

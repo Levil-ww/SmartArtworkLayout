@@ -57,6 +57,11 @@ class ImageItem:
     def long_cm(self) -> float:
         return max(self.actual_w_cm, self.actual_h_cm)
 
+    def fits_sheet(self, width_cm: float, length_cm: float) -> bool:
+        """按实际尺寸判断空白卷面能否容纳单图，允许旋转 90°。"""
+        return ((self.actual_w_cm <= width_cm and self.actual_h_cm <= length_cm)
+                or (self.actual_h_cm <= width_cm and self.actual_w_cm <= length_cm))
+
     @property
     def named_text(self) -> str:
         if self.named_w_cm is None or self.named_h_cm is None:

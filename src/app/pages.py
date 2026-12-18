@@ -774,8 +774,7 @@ def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec
     started = time.monotonic()
     excluded = [i for i in scan.items if i.excluded]
     pending = [i for i in scan.items if not i.excluded]
-    oversized = [i for i in pending if not ((i.actual_w_cm <= width_cm and i.actual_h_cm <= page_cm) or
-                                             (i.actual_h_cm <= width_cm and i.actual_w_cm <= page_cm))]
+    oversized = [i for i in pending if not i.fits_sheet(width_cm, page_cm)]
     oversized_ids = {id(i) for i in oversized}
     pending = [i for i in pending if id(i) not in oversized_ids]
     estimated_pages = max(1, math.ceil(sum(i.area_cm2 for i in pending) / (width_cm * page_cm)))
