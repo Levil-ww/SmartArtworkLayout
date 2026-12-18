@@ -92,6 +92,7 @@ def _platform_is_windows() -> bool:
 from .models import UTIL_TARGET, ExportResult, ImageItem, LayoutResult, ScanResult
 from .packer import add_fillers, build_layout, plan_fillers, polish_single_roll, remove_fillers
 from .anytime import search_until_stopped
+from .early_polish import EarlyPolish
 from .parallel_pack import search_orders, run_parallel_best
 from .layout_history import fingerprint, choose_and_save
 from .reference_import import generate_template
@@ -148,7 +149,7 @@ _POLISH_CHAIN_BUDGET_SEC = 50.0
 
 
 def _polish_final(scan: ScanResult, result: LayoutResult, gap_cm: float, stop_event,
-                  emit, history_key: Optional[str], *, finalists=()) -> LayoutResult:
+                  emit, history_key: Optional[str], *, finalists=(), early=None) -> LayoutResult:
     """自动搜索收尾：对最终采用的布局（含历史最优）先局部压实、再做整卷 CP-SAT。
 
     多轮搜索收敛后往往还剩大段时间，而 build_layout 内部那次 CP-SAT 的起点
@@ -178,8 +179,12 @@ def _polish_final(scan: ScanResult, result: LayoutResult, gap_cm: float, stop_ev
         if count <= 60:
             emit('收尾抛光：局部压实 %.0f 秒 + 整卷 CP-SAT %.0f 秒（只接受更短的方案）…'
                  % (_POLISH_CHAIN_BUDGET_SEC, _POLISH_BUDGET_SEC))
-            polished = polish_single_roll(result, gap_cm, _POLISH_BUDGET_SEC, emit,
-                                          chain_budget=_POLISH_CHAIN_BUDGET_SEC)
+            polished = early.take(scan, result, stop_event) if early is not None else None
+            if stop_event.is_set():
+                return result
+            if polished is None:
+                polished = polish_single_roll(result, gap_cm, _POLISH_BUDGET_SEC, emit,
+                                              chain_budget=_POLISH_CHAIN_BUDGET_SEC)
         elif (count <= 180 and result.page_mode and not result.single_roll
               and not result.pattern_source and not result.unplaced and not result.filler_indices):
             from .parallel_pack import polish_large_page
@@ -341,6 +346,7 @@ class ParallelLayoutWorker(QThread):
 
     def run(self):
         pump = threading.Thread(target=self._pump_progress, daemon=True)
+        early = EarlyPolish(self._ctx, self.gap_cm, _POLISH_BUDGET_SEC, _POLISH_CHAIN_BUDGET_SEC)
         pump.start()
         _diag_log("parallel worker run start")
         try:
@@ -358,7 +364,7 @@ class ParallelLayoutWorker(QThread):
                 self._ctx, self.scan, self.width_cm, self.length_cm, self.gap_cm,
                 self.single_roll, self.page_mode, self.cpsat_cutting,
                 self.stop_event, self._progress_q, on_best=self.preview.emit,
-                finalists=finalists)
+                finalists=finalists, early=early)
             _diag_log("run_parallel_best returned packed=%d used=%.1f"
                       % (result.packed_count, result.total_used_length_cm))
 
@@ -375,12 +381,13 @@ class ParallelLayoutWorker(QThread):
                     history_key = None
             result = _polish_final(self.scan, result, self.gap_cm,
                                    self.stop_event, self.progress.emit, history_key,
-                                   finalists=finalists)
+                                   finalists=finalists, early=early)
         except Exception:  # noqa: BLE001
             self.failed.emit(traceback.format_exc())
         else:
             self.done.emit(result)
         finally:
+            early.close()
             self._pump_stop.set()
             pump.join(1.0)
 

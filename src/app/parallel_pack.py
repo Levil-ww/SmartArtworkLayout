@@ -213,7 +213,7 @@ def search_orders(scan, page_mode, single_roll, seconds=600, use_long_roll=True)
 def run_parallel_best(ctx, scan, width, length, gap, single_roll, page_mode,
                       cpsat_cutting, stop_event, progress_queue, max_search_sec=600,
                       on_best=None, *, try_width_order=False, use_long_roll=True,
-                      finalists=None):
+                      finalists=None, early=None):
     """spawn 多个进程并行比较图序，返回较优的 LayoutResult。
 
     ctx 必须是 multiprocessing.get_context('spawn')，由调用方创建以便
@@ -248,6 +248,7 @@ def run_parallel_best(ctx, scan, width, length, gap, single_roll, page_mode,
 
     results, errors, valid_results = {}, [], {}
     preview_key = None
+    preview = None
     active = dict(zip(parents, procs))
     strip_pipe = parents[orders.index('连续长卷')] if '连续长卷' in orders else None
     timed_out = False
@@ -263,6 +264,8 @@ def run_parallel_best(ctx, scan, width, length, gap, single_roll, page_mode,
             if remaining <= 0:
                 timed_out = True
                 break
+            if early is not None and preview is not None:
+                early.offer(preview)
             for parent in wait(list(active), timeout=min(0.2, remaining)):
                 proc = active[parent]
                 try:
@@ -284,6 +287,7 @@ def run_parallel_best(ctx, scan, width, length, gap, single_roll, page_mode,
                             valid_results[status[1]] = candidate
                         if preview_key is None or key < preview_key:
                             preview_key = key
+                            preview = candidate
                             on_best(candidate)
                 else:
                     errors.append(status[1] + ': ' + status[2])
