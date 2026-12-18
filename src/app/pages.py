@@ -6,7 +6,7 @@ import random
 import time
 
 from .models import LayoutResult, Placement, RollLayout, cm_to_units, units_to_cm
-from .packer import (ENABLE_DETERMINISTIC, _ItemRect, _free_regions_cm,
+from .packer import (ENABLE_DETERMINISTIC, _dynamic_trials, _ItemRect, _free_regions_cm,
                      _pack_dynamic_pages, _pack_roll, _pack_roll_lanes)
 
 # 多页模式下「切割树优化」整轮候选中使用的独立预算上限（秒）。
@@ -756,9 +756,101 @@ def _polish_starts(starts, page_cm, polish, deadline):
     return best
 
 
+def _dynamic_pages(packed_seed, width_cm, page_cm):
+    dynamic_pages = []
+    for page_index, packed_page in enumerate(packed_seed, 1):
+        placements = [Placement(
+            item=p.item, x_cm=units_to_cm(p.x), y_cm=units_to_cm(p.y),
+            w_cm=units_to_cm(p.w), h_cm=units_to_cm(p.h), rotated=p.rotated)
+            for p in packed_page.placements]
+        dynamic_pages.append(RollLayout(
+            index=page_index, width_cm=width_cm, max_length_cm=page_cm,
+            placements=placements,
+            free_rects_cm=_free_regions_cm(placements, width_cm, page_cm),
+            used_length_cm=units_to_cm(packed_page.used_height)))
+    return dynamic_pages
+
+
+def _strip_pass(pages, width_cm, page_cm, gap_cm, steps, budget_sec, stop_at):
+    from .strip_search import improve, refine_cut, reverse_refine
+    pages = improve(pages, width_cm, page_cm, gap_cm, steps, stop_at)
+    if len(pages) > 1 and budget_sec >= 10:
+        pages = refine_cut(pages, width_cm, page_cm, gap_cm, steps * 4 // 5, stop_at)
+        if budget_sec >= 20:
+            pages = reverse_refine(pages, width_cm, page_cm, gap_cm,
+                                   steps * 2 // 5, stop_at)
+    return pages
+
+
+def _prepare_dynamic(queues, items, width, length, gap):
+    """与逐页搜索并行，只预做固定步数的部分，限时列交换留给原进程。"""
+    rects = [_ItemRect(i, cm_to_units(i.actual_w_cm), cm_to_units(i.actual_h_cm))
+             for i in items]
+    dims = (cm_to_units(width), cm_to_units(length), cm_to_units(gap))
+    starts = _dynamic_starts(rects, *dims, 20, None)
+    refined = []
+    for seed in starts:
+        pages = _dynamic_pages(seed, width, length)
+        steps = _strip_steps(len(items), 20)
+        refined.append(_strip_pass(pages, width, length, gap,
+                                   min(steps, 20000) if len(pages) == 1 else steps, 20, None))
+    for channel in queues:
+        channel.put((dims, starts, refined))
+
+
+def _receive_preparation(channel, rects, dims, budget, cache):
+    from queue import Empty
+    try:
+        source_dims, seeds, refined = channel.get_nowait()
+    except (Empty, EOFError, OSError, ValueError):
+        return None
+    by_index = {r.item.index: r.item for r in rects}
+    if (source_dims != dims or _dynamic_trials(len(rects), budget) != _dynamic_trials(len(rects), 20)
+            or len(by_index) != len(rects) or not seeds
+            or len(seeds) != len(refined)):
+        return None
+    # 进程间传递会复制图稿对象。核对全部属性，再换回当前图序的原对象。
+    for group in (seeds, refined):
+        for layout in group:
+            placements = [p for page in layout for p in page.placements]
+            if (len(placements) != len(by_index)
+                    or {p.item.index for p in placements} != by_index.keys()
+                    or any(by_index[p.item.index] != p.item for p in placements)):
+                return None
+            for p in placements:
+                p.item = by_index[p.item.index]
+    cache[_dynamic_key(rects, *dims, budget)] = seeds
+    return refined
+
+
+def _strip_steps(count, budget):
+    return min(100000, int(600000 * min(budget, 20) / max(1, count)))
+
+
+def _dynamic_key(rects, width, length, gap, budget):
+    return (width, length, gap, _dynamic_trials(len(rects), budget),
+            frozenset((id(r.item), r.item.index, r.w, r.h) for r in rects))
+
+
+def _dynamic_starts(rects, width, length, gap, budget, cache):
+    # 动态打分以方向和图稿编号打破平局，随机种子只取决于试验序号。
+    # 编号唯一时，打乱输入不会改变落位。只缓存同一进程本次搜索的只读种子。
+    key = None
+    if cache is not None and budget > 0 and len({r.item.index for r in rects}) == len(rects):
+        key = _dynamic_key(rects, width, length, gap, budget)
+        if key in cache:
+            return cache[key]
+    alternatives = []
+    best = _pack_dynamic_pages(rects, width, length, gap, budget, alternatives)
+    starts = ([best] if best else []) + alternatives
+    if key is not None:
+        cache[key] = starts
+    return starts
+
+
 def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec=3.0,
                       single_roll=False, cpsat_cutting=False,
-                      strict_budget=False):
+                      strict_budget=False, dynamic_cache=None, preparation=None):
     """逐页排满并继续处理剩余图稿，页长作为每页容量。
 
     cpsat_cutting：为每一页额外尝试 CP-SAT 切割树候选（独立预算）。
@@ -1012,28 +1104,26 @@ def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec
                      if not i.excluded and id(i) not in oversized_ids]
     multi = not single_roll and budget_sec >= 10
     starts = [pages] if multi and pages and not pending else []
-    alternatives = [] if multi else None
+    prepolished = {}
+    prepared = None
     if dynamic_items:
         dynamic_rects = [_ItemRect(i, cm_to_units(i.actual_w_cm),
                                    cm_to_units(i.actual_h_cm)) for i in dynamic_items]
         dynamic_budget = budget_sec if len(pages) > 1 or pending else 0.0
-        packed_dynamic = _pack_dynamic_pages(
-            dynamic_rects, cm_to_units(width_cm), cm_to_units(page_cm),
-            max(0, cm_to_units(gap_cm)), dynamic_budget, alternatives)
-        packed_starts = [packed_dynamic] if packed_dynamic else []
-        packed_starts.extend(alternatives or [])
-        for packed_seed in packed_starts:
-            dynamic_pages = []
-            for page_index, packed_page in enumerate(packed_seed, 1):
-                placements = [Placement(
-                    item=p.item, x_cm=units_to_cm(p.x), y_cm=units_to_cm(p.y),
-                    w_cm=units_to_cm(p.w), h_cm=units_to_cm(p.h), rotated=p.rotated)
-                    for p in packed_page.placements]
-                dynamic_pages.append(RollLayout(
-                    index=page_index, width_cm=width_cm, max_length_cm=page_cm,
-                    placements=placements,
-                    free_rects_cm=_free_regions_cm(placements, width_cm, page_cm),
-                    used_length_cm=units_to_cm(packed_page.used_height)))
+        dims = (cm_to_units(width_cm), cm_to_units(page_cm), max(0, cm_to_units(gap_cm)))
+        if (multi and preparation is not None and not strict_budget
+                and dynamic_budget >= 20 and dynamic_cache is not None):
+            prepared = _receive_preparation(preparation, dynamic_rects, dims, dynamic_budget,
+                                            dynamic_cache)
+        if multi:
+            packed_starts = _dynamic_starts(dynamic_rects, *dims, dynamic_budget, dynamic_cache)
+        else:
+            best = _pack_dynamic_pages(dynamic_rects, *dims, dynamic_budget, None)
+            packed_starts = [best] if best else []
+        for seed_index, packed_seed in enumerate(packed_starts):
+            dynamic_pages = _dynamic_pages(packed_seed, width_cm, page_cm)
+            if prepared:
+                prepolished[id(dynamic_pages)] = prepared[seed_index]
             if multi:
                 starts.append(dynamic_pages)
             if (pending or not pages or _material_cost_cm(dynamic_pages, page_cm) <
@@ -1044,21 +1134,19 @@ def build_fixed_pages(scan, width_cm, page_cm, gap_cm, progress=None, budget_sec
                 pages = dynamic_pages
                 pending = []
     if not single_roll and pages and not pending and budget_sec >= 2:
-        from .strip_search import improve, refine_cut, reverse_refine, refine_columns
+        from .strip_search import refine_columns
         # Cap the work for large orders. Reuse only this run's automatic layout.
-        base_steps = min(100000, int(600000 * min(budget_sec, 20) / max(1, len(dynamic_items))))
+        base_steps = _strip_steps(len(dynamic_items), budget_sec)
         stop_at = deadline if strict_budget and not ENABLE_DETERMINISTIC else None
 
         def polish(pages):
             steps = min(base_steps, 20000) if len(pages) == 1 else base_steps
             if progress:
                 progress("正在联合调整图稿顺序、旋转与落位…")
-            pages = improve(pages, width_cm, page_cm, gap_cm, steps, stop_at)
-            if len(pages) > 1 and budget_sec >= 10:
-                pages = refine_cut(pages, width_cm, page_cm, gap_cm, steps * 4 // 5, stop_at)
-                if budget_sec >= 20:
-                    pages = reverse_refine(pages, width_cm, page_cm, gap_cm,
-                                           steps * 2 // 5, stop_at)
+            if id(pages) in prepolished:
+                pages = prepolished[id(pages)]
+            else:
+                pages = _strip_pass(pages, width_cm, page_cm, gap_cm, steps, budget_sec, stop_at)
             if budget_sec >= 10:
                 if progress:
                     progress("正在匹配列间空隙并交换图稿…")

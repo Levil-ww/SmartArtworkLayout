@@ -72,18 +72,17 @@ def quality_key(result, single_roll: bool):
             result.total_used_length_cm, len(result.rolls))
 
 
-def _make_build_fn(page_mode: bool, cpsat_cutting: bool):
+def _make_build_fn(page_mode: bool, cpsat_cutting: bool, preparation=None):
     """复刻 LayoutWorker.run 中 build_fn 的选择逻辑（只读复用，不改原处）。"""
     from .packer import build_layout
     from .pages import build_fixed_pages
 
     if page_mode:
-        if cpsat_cutting:
-            def build_fn(scan, width, length, gap, **kwargs):
-                return build_fixed_pages(scan, width, length, gap,
-                                         cpsat_cutting=True, **kwargs)
-        else:
-            build_fn = build_fixed_pages
+        dynamic_cache = {}
+
+        def build_fn(scan, width, length, gap, **kwargs):
+            return build_fixed_pages(scan, width, length, gap, cpsat_cutting=cpsat_cutting,
+                                     dynamic_cache=dynamic_cache, preparation=preparation, **kwargs)
     elif cpsat_cutting:
         def build_fn(scan, width, length, gap, **kwargs):
             return build_layout(scan, width, length, gap,
@@ -104,8 +103,78 @@ def _page_budgets(scan, width: float, length: float, cpsat_cutting: bool):
     return (45.0, 80.0, 15.0)
 
 
+def _prepare_rounds(channel, scan, order, width, length, gap, stop):
+    """Only prepare independent shuffles. The main worker still decides when to stop."""
+    from .anytime import _round_scan
+    ordered = _ordered_scan(scan, order)
+    budgets = _page_budgets(ordered, width, length, True)
+    build = _make_build_fn(True, True)
+    for index in range(1, 4 if budgets[1] == 20 else 3):
+        if stop.is_set():
+            break
+        try:
+            result = build(_round_scan(ordered, index), width, length, gap,
+                           budget_sec=budgets[1], single_roll=False, strict_budget=True)
+            channel.put((index, budgets[1], result))
+        except Exception:
+            break  # A missing result is computed normally in the main worker.
+
+
+def _ready_round(channel, index, budget, scan, width, length, gap):
+    from queue import Empty
+    try:
+        while True:
+            number, seconds, result = channel.get_nowait()
+            if number < index:
+                continue
+            if number == index and seconds == budget and result is not None and _preview_is_valid(
+                    scan, result, width, length, gap):
+                return result
+            return None
+    except (Empty, EOFError, OSError, ValueError):
+        return None
+
+
+# A second application window must not double the extra strip work.
+_strip_slot = threading.Lock()
+
+
+def _strip_variants(scan):
+    seen = {tuple(i.index for i in scan.items if not i.excluded)}
+    for variant in ('短边降序', '长边降序'):
+        alternate = _ordered_scan(scan, variant)
+        ids = tuple(i.index for i in alternate.items if not i.excluded)
+        if ids not in seen:
+            seen.add(ids)
+            yield variant, alternate
+
+
+def _prepare_strips(channel, scan, width, length, gap, stop):
+    from .continuous import long_roll
+    for name, alternate in _strip_variants(scan):
+        if stop.is_set():
+            break
+        channel.put((name, long_roll(alternate, width, length, gap, stop)))
+
+
+def _prepared_strip(channel, name, scan, width, length, gap):
+    from queue import Empty
+    if channel is None:
+        return None
+    try:
+        while True:
+            variant, candidate = channel.get_nowait()
+            if variant != name:
+                continue  # A previous variant may have finished after its fallback.
+            if candidate is not None and _preview_is_valid(scan, candidate, width, length, gap):
+                return candidate
+            return None
+    except (Empty, EOFError, OSError, ValueError):
+        return None
+
+
 def _worker(conn, order, scan, width, length, gap, single_roll, page_mode,
-            cpsat_cutting, mp_stop, progress_queue):
+            cpsat_cutting, mp_stop, progress_queue, preparation=None, rounds=None):
     """子进程入口：跑一种图序的完整搜索，把结果 pickle 回主进程。"""
     try:
         if order == '连续长卷':
@@ -130,17 +199,12 @@ def _worker(conn, order, scan, width, length, gap, single_roll, page_mode,
                     if len(result.rolls) == 1:
                         conn.send(('best', order, result))
                     runner = None
-                    # Reuse the strip worker while the ordinary searches run.
-                    seen = {tuple(i.index for i in scan.items if not i.excluded)}
-                    for variant in ('短边降序', '长边降序'):
+                    for variant, alternate in _strip_variants(scan):
                         if mp_stop.is_set():
                             break
-                        alternate = _ordered_scan(scan, variant)
-                        ids = tuple(i.index for i in alternate.items if not i.excluded)
-                        if ids in seen:
-                            continue
-                        seen.add(ids)
-                        trial = long_roll(alternate, width, length, gap, mp_stop)
+                        trial = _prepared_strip(preparation, variant, alternate, width, length, gap)
+                        if trial is None:
+                            trial = long_roll(alternate, width, length, gap, mp_stop)
                         if (trial is None or len(trial.rolls) > len(result.rolls)
                                 or not _preview_is_valid(scan, trial, width, length, gap)):
                             continue
@@ -183,7 +247,7 @@ def _worker(conn, order, scan, width, length, gap, single_roll, page_mode,
                     conn.send(('best', order, quick))
             except Exception:
                 pass  # 快速方案失败时仍继续正常搜索
-        build_fn = _make_build_fn(page_mode, cpsat_cutting)
+        build_fn = _make_build_fn(page_mode, cpsat_cutting, preparation)
         budgets = _page_budgets(scan, width, length, cpsat_cutting) if page_mode else (130.0, 15.0)
         errors = []
         result = search_until_stopped(
@@ -192,7 +256,9 @@ def _worker(conn, order, scan, width, length, gap, single_roll, page_mode,
             build=build_fn,
             on_progress=lambda s: progress_queue.put((order, s)),
             on_best=lambda result: conn.send(('best', order, result)),
-            on_error=errors.append, budgets=budgets)
+            on_error=errors.append, budgets=budgets,
+            prepared=(lambda i, b: _ready_round(rounds, i, b, scan, width, length, gap))
+            if rounds is not None else None)
         if errors:
             result.warnings.append('后续搜索失败，已保留之前的最佳方案：' + errors[0])
         conn.send(('ok', order, result))
@@ -226,12 +292,60 @@ def run_parallel_best(ctx, scan, width, length, gap, single_roll, page_mode,
     orders = search_orders(scan, page_mode, single_roll, max_search_sec, use_long_roll)
     if try_width_order and page_mode and 20 <= len(getattr(scan, 'items', ())) <= 180:
         orders += ('拼宽组合',)
+    # One helper supplies identical fixed-seed candidates to all ordinary workers.
+    import os
+    from .pages import _prepare_dynamic, ENABLE_DETERMINISTIC
+    channels = {}
+    helper = None
+    items = [i for i in getattr(scan, 'items', ()) if not i.excluded]
+    if (page_mode and not single_roll and not ENABLE_DETERMINISTIC
+            and (os.cpu_count() or 1) >= 16 and max_search_sec >= 120
+            and 20 <= len(items) <= 120 and len({i.index for i in items}) == len(items)
+            and sum(i.area_cm2 for i in items) > width * length
+            and all(i.fits_sheet(width, length) for i in items)):
+        try:
+            channels = {o: ctx.Queue(1) for o in orders if o != '连续长卷'}
+            worker = ctx.Process(target=_prepare_dynamic,
+                                 args=(list(channels.values()), items, width, length, gap))
+            worker.start()
+            helper = worker
+        except (AttributeError, OSError, RuntimeError, TypeError):
+            for channel in channels.values():
+                channel.close()
+            channels = {}
+    # Wait until the initial CPU-intensive phase has finished before starting
+    # speculative work. Keep these processes under the parent's cancellation scope.
+    round_channels = {}
+    helpers = []
+    if (page_mode and not single_roll and cpsat_cutting and not ENABLE_DETERMINISTIC
+            and (os.cpu_count() or 1) >= 16 and max_search_sec >= 260
+            and 20 <= len(items) <= 120 and hasattr(ctx, 'Queue')):
+        try:
+            for order in ORDERS:
+                if order in orders:
+                    round_channels[order] = ctx.Queue(3)
+        except (OSError, RuntimeError, TypeError):
+            for channel in round_channels.values():
+                channel.close()
+            round_channels.clear()
+    strip_worker = None
+    strip_at = time.monotonic() + 20
+    if channels and '连续长卷' in orders and max_search_sec >= 260:
+        try:
+            channels['连续长卷'] = ctx.Queue(2)
+        except (OSError, RuntimeError, TypeError):
+            pass
+    launch_at = time.monotonic() + 120
+    # Three 45 s starts and six 20 s passes can still improve the multi-page cut.
+    # Preserve that opportunity when prefetch shortens the ordinary searches.
+    strip_until = time.monotonic() + 260
     for order in orders:
         parent, child = ctx.Pipe(duplex=False)
-        p = ctx.Process(
-            target=_worker,
-            args=(child, order, scan, width, length, gap, single_roll,
-                  page_mode, cpsat_cutting, mp_stop, progress_queue))
+        args = (child, order, scan, width, length, gap, single_roll,
+                page_mode, cpsat_cutting, mp_stop, progress_queue)
+        if order in channels or order in round_channels:
+            args += (channels.get(order), round_channels.get(order))
+        p = ctx.Process(target=_worker, args=args)
         p.start()
         child.close()
         parents.append(parent)
@@ -254,9 +368,10 @@ def run_parallel_best(ctx, scan, width, length, gap, single_roll, page_mode,
     timed_out = False
     try:
         while active:
-            # A published strip may keep improving, but cannot extend the
-            # search once all ordinary workers have returned.
-            if len(active) == 1 and strip_pipe in active and '连续长卷' in results:
+            # Retain the usual stop rule outside accelerated multi-page runs.
+            if (len(active) == 1 and strip_pipe in active and '连续长卷' in results
+                    and not (helpers and len(results['连续长卷'].rolls) > 1
+                             and time.monotonic() < strip_until)):
                 break
             if stop_event.is_set() and results:
                 break
@@ -264,6 +379,28 @@ def run_parallel_best(ctx, scan, width, length, gap, single_roll, page_mode,
             if remaining <= 0:
                 timed_out = True
                 break
+            if ('连续长卷' in channels and strip_pipe in active and time.monotonic() >= strip_at):
+                strip_at = float('inf')
+                if _strip_slot.acquire(blocking=False):
+                    try:
+                        proc = ctx.Process(target=_prepare_strips,
+                                           args=(channels['连续长卷'], scan, width, length, gap, mp_stop))
+                        proc.start()
+                        strip_worker = proc
+                    except (OSError, RuntimeError, TypeError, AssertionError):
+                        _strip_slot.release()
+            if round_channels and time.monotonic() >= launch_at:
+                launch_at = float('inf')
+                for order, channel in round_channels.items():
+                    if parents[orders.index(order)] not in active:
+                        continue
+                    try:
+                        proc = ctx.Process(target=_prepare_rounds,
+                                           args=(channel, scan, order, width, length, gap, mp_stop))
+                        proc.start()
+                        helpers.append(proc)
+                    except (OSError, RuntimeError, TypeError):
+                        continue
             if early is not None and preview is not None:
                 early.offer(preview)
             for parent in wait(list(active), timeout=min(0.2, remaining)):
@@ -296,13 +433,28 @@ def run_parallel_best(ctx, scan, width, length, gap, single_roll, page_mode,
                     parent.close()
     finally:
         mp_stop.set()
-        for p in procs:
+        if strip_worker is not None:
+            try:
+                if strip_worker.is_alive():
+                    strip_worker.terminate()
+                strip_worker.join(.5)
+            finally:
+                _strip_slot.release()
+        for p in procs + helpers:
             if p.is_alive():
                 p.terminate()
-        for p in procs:
+        for p in procs + helpers:
             p.join(timeout=0.2)
+        for channel in round_channels.values():
+            channel.close()
         for parent in active:
             parent.close()
+        if helper is not None:
+            if helper.is_alive():
+                helper.terminate()
+            helper.join(.5)
+        for channel in channels.values():
+            channel.close()
         syncer.join(0.5)
 
     if not results:
