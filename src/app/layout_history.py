@@ -59,18 +59,59 @@ def _decode(data, scan):
     for raw in data['rolls']:
         raw = dict(raw)
         raw['placements'] = [Placement(**{**p, 'item': by_index[p['item']]}) for p in raw['placements']]
+        # JSON arrays lose the tuple type used by RollLayout and seed comparisons.
+        raw['free_rects_cm'] = [tuple(rect) for rect in raw.get('free_rects_cm', [])]
         rolls.append(RollLayout(**raw))
     data['rolls'] = rolls
     return LayoutResult(**data)
 
 
+def _history_path(key, directory):
+    if directory is None:
+        directory = Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'AutoLayoutOffline' / 'layout_history'
+    return Path(directory) / (key + '.json')
+
+
+def _valid_complete(scan, result, width, length, gap):
+    from .parallel_pack import _preview_is_valid
+    if (not result.page_mode or result.single_roll or result.filler_indices
+            or (result.roll_width_cm, result.roll_length_cm, result.gap_cm) != (width, length, gap)
+            or not _preview_is_valid(scan, result, width, length, gap)):
+        return False
+    for roll in result.rolls:
+        if not roll.placements or roll.width_cm != width:
+            return False
+        bottom = max(p.bottom_cm for p in roll.placements)
+        if not (bottom <= roll.used_length_cm + .001
+                and roll.used_length_cm <= roll.max_length_cm + .001
+                and roll.max_length_cm <= length + .001):
+            return False
+    return True
+
+
+def load_complete(scan, key, width, length, gap, directory=None):
+    """Read a verified automatic page layout without modifying the saved result."""
+    try:
+        with _history_path(key, directory).open(encoding='utf-8') as stream:
+            old = _decode(json.load(stream), scan)
+        if not old.pattern_source and _valid_complete(scan, old, width, length, gap):
+            return old
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        pass
+    return None
+
+
 def choose_and_save(scan, result, key, directory=None):
-    directory = Path(directory) if directory else Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'AutoLayoutOffline' / 'layout_history'
-    path = directory / (key + '.json')
+    path = _history_path(key, directory)
+    directory = path.parent
     metadata_only = False
     try:
         with path.open(encoding='utf-8') as stream:
             old = _decode(json.load(stream), scan)
+        if (result.page_mode and not result.single_roll and not old.unplaced
+                and not _valid_complete(scan, old, result.roll_width_cm,
+                                        result.roll_length_cm, result.gap_cm)):
+            raise ValueError("Incomplete or invalid saved layout")
         old_key, new_key = _quality(old), _quality(result)
         if old_key <= new_key:
             old.elapsed_sec = result.elapsed_sec
@@ -80,7 +121,7 @@ def choose_and_save(scan, result, key, directory=None):
             old.polish_passes = result.polish_passes
             result = old
             metadata_only = True
-    except (OSError, ValueError, TypeError, KeyError):
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
         pass
     try:
         directory.mkdir(parents=True, exist_ok=True)

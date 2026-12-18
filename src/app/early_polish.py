@@ -1,4 +1,4 @@
-"""Run the normal single-roll finish while the remaining orders are searched."""
+"""Refine independent candidates while automatic layout search runs."""
 import os
 import time
 from dataclasses import replace
@@ -12,6 +12,65 @@ def _finish(sender, seed, gap, seconds, chain):
         sender.send(polish_single_roll(seed, gap, seconds, chain_budget=chain))
 
 
+def _finish_history(sender, seed):
+    import threading
+    from .strip_search import polish_page_result
+    from .page_compact import refine_auto
+
+    with sender:
+        stop = threading.Event()
+        for target in (True, "edge", True):
+            seed = polish_page_result(seed, stop, 25, targeted=target)
+            if len(seed.rolls) == 1:
+                break
+        sender.send(refine_auto(seed, stop))
+
+
+class HistoryPolish:
+    """An extra candidate for a repeated multi-page job. Never wait for it."""
+    def __init__(self, ctx):
+        self.ctx = ctx
+        self.reader = self.proc = None
+
+    def start(self, seed):
+        from .packer import ENABLE_DETERMINISTIC
+        if (ENABLE_DETERMINISTIC or (os.cpu_count() or 1) < 16
+                or len(seed.rolls) < 2 or seed.packed_count > 180):
+            return
+        try:
+            self.reader, sender = self.ctx.Pipe(duplex=False)
+            with sender:
+                proc = self.ctx.Process(target=_finish_history, daemon=True, args=(sender, seed))
+                proc.start()
+                self.proc = proc
+        except (OSError, RuntimeError, TypeError, AssertionError):
+            self.close()
+
+    def compare(self, scan, winner):
+        from .layout_history import _quality, _valid_complete
+        try:
+            if self.reader is None or not self.reader.poll(0):
+                return winner
+            candidate = self.reader.recv()
+            if (_valid_complete(scan, candidate, winner.roll_width_cm,
+                                  winner.roll_length_cm, winner.gap_cm)
+                    and candidate.overall_utilization >= winner.overall_utilization
+                    and _quality(candidate) < _quality(winner)):
+                return replace(candidate, elapsed_sec=winner.elapsed_sec)
+        except (EOFError, OSError, ValueError, TypeError, AttributeError):
+            pass
+        return winner
+
+    def close(self):
+        if self.proc is not None:
+            if self.proc.is_alive():
+                self.proc.terminate()
+            self.proc.join(timeout=1)
+        if self.reader is not None:
+            self.reader.close()
+        self.proc = self.reader = None
+
+
 class EarlyPolish:
     def __init__(self, ctx, gap, seconds, chain):
         self.ctx = ctx
@@ -20,7 +79,7 @@ class EarlyPolish:
         self.chain = chain
         self.seed = self.proc = self.reader = None
         # Leave the CPU-intensive opening rounds alone.
-        self.ready_at = time.monotonic() + 120
+        self.ready_at = time.monotonic() + 90
         self.enabled = (os.cpu_count() or 1) >= 16 and not ctx.current_process().daemon
 
     def offer(self, seed):

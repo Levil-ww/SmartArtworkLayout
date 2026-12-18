@@ -92,9 +92,9 @@ def _platform_is_windows() -> bool:
 from .models import UTIL_TARGET, ExportResult, ImageItem, LayoutResult, ScanResult
 from .packer import add_fillers, build_layout, plan_fillers, polish_single_roll, remove_fillers
 from .anytime import search_until_stopped
-from .early_polish import EarlyPolish
+from .early_polish import EarlyPolish, HistoryPolish
 from .parallel_pack import search_orders, run_parallel_best
-from .layout_history import fingerprint, choose_and_save
+from .layout_history import fingerprint, choose_and_save, load_complete, _quality
 from .reference_import import generate_template
 from .report import build_report_html
 from .naming import natural_key, export_batch_name
@@ -347,6 +347,7 @@ class ParallelLayoutWorker(QThread):
     def run(self):
         pump = threading.Thread(target=self._pump_progress, daemon=True)
         early = EarlyPolish(self._ctx, self.gap_cm, _POLISH_BUDGET_SEC, _POLISH_CHAIN_BUDGET_SEC)
+        history = HistoryPolish(self._ctx)
         pump.start()
         _diag_log("parallel worker run start")
         try:
@@ -357,13 +358,25 @@ class ParallelLayoutWorker(QThread):
             except OSError:
                 history_key = None
 
+            saved = None
+            if history_key and self.page_mode and not self.single_roll:
+                saved = load_complete(self.scan, history_key, self.width_cm,
+                                      self.length_cm, self.gap_cm)
+                if saved is not None:
+                    self.preview.emit(saved)
+                    history.start(saved)
+
+            def preview(layout):
+                if saved is None or _quality(layout) < _quality(saved):
+                    self.preview.emit(layout)
+
             orders = search_orders(self.scan, self.page_mode, self.single_roll)
             self.progress.emit('%d 种方案并行排版，取较优方案…' % len(orders))
             finalists = []
             result = run_parallel_best(
                 self._ctx, self.scan, self.width_cm, self.length_cm, self.gap_cm,
                 self.single_roll, self.page_mode, self.cpsat_cutting,
-                self.stop_event, self._progress_q, on_best=self.preview.emit,
+                self.stop_event, self._progress_q, on_best=preview,
                 finalists=finalists, early=early)
             _diag_log("run_parallel_best returned packed=%d used=%.1f"
                       % (result.packed_count, result.total_used_length_cm))
@@ -382,11 +395,16 @@ class ParallelLayoutWorker(QThread):
             result = _polish_final(self.scan, result, self.gap_cm,
                                    self.stop_event, self.progress.emit, history_key,
                                    finalists=finalists, early=early)
+            if saved is not None and history_key and not self.stop_event.is_set():
+                candidate = history.compare(self.scan, result)
+                if candidate is not result:
+                    result = choose_and_save(self.scan, candidate, history_key)
         except Exception:  # noqa: BLE001
             self.failed.emit(traceback.format_exc())
         else:
             self.done.emit(result)
         finally:
+            history.close()
             early.close()
             self._pump_stop.set()
             pump.join(1.0)
