@@ -1301,25 +1301,37 @@ def _pack_dynamic_once(rects: List[_ItemRect], W: int, L: int, gap: int,
     pending = list(rects)
     used = 0
     top_k = max(1, top_k)
+    # Dimensions and padding stay fixed throughout this page.
+    options = []
+    for ir in pending:
+        variants = []
+        for w, h, rotated in ((ir.w, ir.h, False), (ir.h, ir.w, True)):
+            if w > W or h > L:
+                continue
+            zone = (w + gap, h + gap, 0, 0) if pairing else _zone_for(w, h, W, L, gap)
+            variants.append((w, h, rotated, w * h, *zone))
+        options.append(variants)
+    short_side = mode == "bssf"
+    area_fit = mode == "baf"
     while pending:
         choices = []
         if pairing:
             widths = sorted((a + gap, i) for i, r in enumerate(pending)
                             for a, b in ((r.w, r.h), (r.h, r.w)) if a <= W and b <= L)
         for rect_index, ir in enumerate(pending):
-            for w, h, rotated in ((ir.w, ir.h, False), (ir.h, ir.w, True)):
-                if w > W or h > L:
-                    continue
-                if pairing:
-                    zw, zh, xoff, yoff = w + gap, h + gap, 0, 0
-                else:
-                    zw, zh, xoff, yoff = _zone_for(w, h, W, L, gap)
+            for w, h, rotated, area, zw, zh, xoff, yoff in options[rect_index]:
                 for fx, fy, fw, fh in free:
                     if zw > fw or zh > fh:
                         continue
                     dw, dh = fw - zw, fh - zh
+                    # A strictly worse first score cannot enter the sorted top k.
+                    if len(choices) == top_k:
+                        limit = choices[-1][0][0]
+                        if short_side and dw > limit and dh > limit:
+                            continue
+                        if area_fit and dw * dh > limit:
+                            continue
                     new_used = max(used, int(round(fy + yoff + h)))
-                    area = w * h
                     if pairing:
                         k = bisect_right(widths, (dw, len(pending))) - 1
                         while k >= 0 and widths[k][1] == rect_index:
@@ -1354,12 +1366,14 @@ def _pack_dynamic_once(rects: List[_ItemRect], W: int, L: int, gap: int,
                     else:
                         raise ValueError("未知动态排布评分：%s" % mode)
                     score += (1 if rotated else 0, ir.item.index)
+                    if len(choices) >= top_k and score >= choices[-1][0]:
+                        continue
                     candidate = (rect_index, ir, fx, fy, w, h, rotated,
                                  zw, zh, xoff, yoff)
                     if len(choices) < top_k:
                         choices.append((score, candidate))
                         choices.sort(key=lambda choice: choice[0])
-                    elif score < choices[-1][0]:
+                    else:
                         choices[-1] = (score, candidate)
                         choices.sort(key=lambda choice: choice[0])
         if not choices:
@@ -1375,6 +1389,7 @@ def _pack_dynamic_once(rects: List[_ItemRect], W: int, L: int, gap: int,
         free = _split_free(free, (fx, fy, zw, zh))
         used = max(used, y + h)
         pending.pop(rect_index)
+        options.pop(rect_index)
     placed = _compact(placed, W, L, gap)
     used = max((p.y + p.h for p in placed), default=0)
     return _PackResult(placed, [], pending, used)
