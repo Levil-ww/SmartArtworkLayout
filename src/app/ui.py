@@ -8,6 +8,7 @@ import json
 import queue
 import re
 import threading
+from time import monotonic
 import traceback
 from collections import Counter, OrderedDict
 from dataclasses import replace
@@ -104,6 +105,12 @@ PALETTE = [
     "#8ab6e8", "#f5b26b", "#8fd694", "#ef8ba3", "#9b9ff0", "#f3d06a",
     "#78cfc3", "#dd8f8f", "#a9c979", "#c39ce0", "#eca8c6", "#9ec7dd",
 ]
+
+
+def _fmt_elapsed(seconds: float) -> str:
+    minutes, tenths = divmod(round(seconds * 10), 600)
+    prefix = f"{minutes}分" if minutes else ""
+    return f"总耗时 {prefix}{tenths / 10:.1f}秒"
 
 
 def _fmt_util(v: float) -> str:
@@ -2326,6 +2333,8 @@ class MainWindow(QMainWindow):
         else:
             apply_exclusion(self.scan_result, False)
 
+        self._layout_started_at = monotonic()
+        self.lbl_layout_stat.clear()
         # 重新排版时保留已上传的补图，排版完成后自动重新插入（补图只填空档，不参与重排）。
         self._pending_fillers = []
         if self.layout_result is not None and self.layout_result.filler_indices:
@@ -2459,21 +2468,18 @@ class MainWindow(QMainWindow):
                 "共 %d %s · 未排 %d 张 · 利用率 %.1f%%"
                 % (len(layout.rolls), unit, len(layout.unplaced),
                    layout.overall_utilization * 100))
+        # 只在本次排版完成时结算，后续手动增删补图沿用原耗时。
+        if self._layout_started_at is not None:
+            layout.elapsed_sec = monotonic() - self._layout_started_at
+            self._layout_started_at = None
         total_util = layout.overall_utilization * 100
         if layout.page_mode:
-            # 每页利用率与未排数量已在右侧「排版结果」面板展示，顶部只显示整体利用率
-            self.lbl_layout_stat.setText("共 %d 页　利用率 %.1f%%　%.1f 秒　试排 %d 种" % (
-                len(layout.rolls), total_util, layout.elapsed_sec, layout.search_trials))
+            summary = f"共 {len(layout.rolls)} 页"
         elif layout.single_roll:
-            self.lbl_layout_stat.setText(
-                "单页模式　本页 %d 张　用布 %.1f mm　利用率 %.1f%%　%.1f 秒"
-                % (layout.packed_count, layout.total_used_length_cm * 10.0,
-                   total_util, layout.elapsed_sec))
+            summary = f"单页模式　本页 {layout.packed_count} 张　用布 {layout.total_used_length_cm * 10:.1f} mm"
         else:
-            self.lbl_layout_stat.setText(
-                "共 %d 卷　实际用布 %.1f mm　利用率 %.1f%%　%.1f 秒　试排 %d 种"
-                % (len(layout.rolls), layout.total_used_length_cm * 10.0,
-                   total_util, layout.elapsed_sec, layout.search_trials))
+            summary = f"共 {len(layout.rolls)} 卷　实际用布 {layout.total_used_length_cm * 10:.1f} mm"
+        self.lbl_layout_stat.setText(f"{summary}　利用率 {total_util:.1f}%　{_fmt_elapsed(layout.elapsed_sec)}")
         if layout.page_mode:
             self.lbl_status.setText("排版完成：共 %d 页，%d 张已排入，%d 张未排入（可直接导出 TIFF，每页一个文件）"
                                     % (len(layout.rolls), layout.packed_count, len(layout.unplaced)))
