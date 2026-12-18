@@ -9,6 +9,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Callable, List, Optional, Set, Tuple
 
+import imagecodecs
 import numpy as np
 import tifffile
 from PIL import Image, ImageCms, ImageOps
@@ -26,7 +27,8 @@ from .models import (
 from .scanner import file_sha256
 
 PX_PER_CM = DPI / 2.54
-TILE = 512
+BAND_ROWS = 512
+ROWS_PER_STRIP = 128
 MAX_FILE_BYTES = 3_900_000_000        # 4GB 以下保守值
 CACHE_BUDGET_BYTES = 900 * 1024 * 1024
 GAP_SEARCH_SLACK_CM = 300.0           # 分段切割点向前找空档的最大距离
@@ -214,19 +216,26 @@ def _band_placements(roll: RollLayout, Wpx: int):
     return placements
 
 
-def _iter_tiles(roll: RollLayout, start_row: int, end_row: int, Wpx: int,
+def _iter_strips(comp: Optional[str], roll: RollLayout, start_row: int, end_row: int, Wpx: int,
                 cache: _ImageCache,
                 progress: Optional[Callable[[int], None]],
                 cancel: Optional[Callable[[], bool]]):
     placements = _band_placements(roll, Wpx)
-    for band_start in range(start_row, end_row, TILE):
+    for band_start in range(start_row, end_row, BAND_ROWS):
         if cancel and cancel():
             raise ExportCancelled()
-        band_end = min(end_row, band_start + TILE)
+        band_end = min(end_row, band_start + BAND_ROWS)
         band = _render_band(placements, band_start, band_end, Wpx, cache)
 
-        for x in range(0, Wpx, TILE):
-            yield np.ascontiguousarray(band[:, x:x + TILE, :])
+        # Keep the original resampling boundaries. Only split after rendering.
+        for y in range(0, len(band), ROWS_PER_STRIP):
+            strip = band[y:y + ROWS_PER_STRIP]
+            if comp == "lzw":
+                yield imagecodecs.lzw_encode(imagecodecs.delta_encode(strip, axis=1))
+            elif comp == "zlib":
+                yield imagecodecs.zlib_encode(strip)
+            else:
+                yield strip.tobytes()
 
         if progress:
             progress(band_end - band_start)
@@ -245,13 +254,14 @@ def _estimate_bytes_per_row(roll: RollLayout, used_rows: int, width_px: int,
     worst = 0.0
     for k in range(samples):
         center = lo + int(span * (k + 0.5) / samples)
-        b0 = max(lo, min(hi - TILE, center - TILE // 2))
-        b1 = min(hi, b0 + TILE)
+        b0 = max(lo, min(hi - BAND_ROWS, center - BAND_ROWS // 2))
+        b1 = min(hi, b0 + BAND_ROWS)
         if b1 <= b0:
             continue
         band = _render_band(placements, b0, b1, width_px, cache)
         buf = io.BytesIO()
-        tifffile.imwrite(buf, band, tile=(TILE, TILE), compression=comp,
+        tifffile.imwrite(buf, band, rowsperstrip=ROWS_PER_STRIP, compression=comp,
+                         predictor=comp == "lzw",
                          photometric="rgb", metadata=None)
         worst = max(worst, buf.tell() / (b1 - b0))
     return max(worst, 1.0) * 1.2
@@ -275,10 +285,13 @@ def _write_tiff(path: Path, roll: RollLayout, s0: int, s1: int, width_px: int,
     try:
         tif = tifffile.TiffWriter(fh, bigtiff=False)
         tif.write(
-            _iter_tiles(roll, s0, s1, width_px, cache, on_rows, cancel),
+            _iter_strips(comp, roll, s0, s1, width_px, cache, on_rows, cancel),
             shape=(s1 - s0, width_px, 3),
             dtype=np.uint8,
-            tile=(TILE, TILE),
+            rowsperstrip=ROWS_PER_STRIP,
+            predictor=comp == "lzw",
+            metadata=None,
+            extratags=[(274, "H", 1, 1, False)],
             compression=comp,
             photometric="rgb",
             resolution=(DPI, DPI),
