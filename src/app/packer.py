@@ -1395,6 +1395,12 @@ def _pack_dynamic_once(rects: List[_ItemRect], W: int, L: int, gap: int,
     return _PackResult(placed, [], pending, used)
 
 
+def _dynamic_trials(count, budget_sec):
+    cap = max(24, min(320, 320 * 66 * 66 // max(1, count ** 2)))
+    budget = max(0.0, budget_sec)
+    return min(int(budget * 40), cap), min(int(budget * 4), cap, 60)
+
+
 def _pack_dynamic_pages(rects: List[_ItemRect], W: int, L: int, gap: int,
                         budget_sec: float, alternatives=None) -> Optional[List[_PackResult]]:
     """动态选图的多起点整批候选，按真实分页物料而非各页高度和选优。"""
@@ -1436,15 +1442,13 @@ def _pack_dynamic_pages(rects: List[_ItemRect], W: int, L: int, gap: int,
 
     # 固定试验数而非按截止时间截断，保证同输入、同预算的结果可复现。
     # 大图批按 n² 缩减试验数，避免联合选点的计算量随批大小失控。
-    size_cap = max(24, min(320, 320 * 66 * 66 // max(1, len(rects) ** 2)))
-    trials = min(int(max(0.0, budget_sec) * 40), size_cap)
+    trials, long_fill_trials = _dynamic_trials(len(rects), budget_sec)
     for trial in range(trials):
         rng = random.Random(20261209 + trial * 7919)
         mode = rng.choices(("bssf", "baf", "height", "fill_fit"),
                            weights=(0.45, 0.25, 0.15, 0.15))[0]
         run(mode, rng, rng.choice((1, 2, 2, 3, 3, 4)))
     # 在全批范围内扰动选图、位置和朝向，保留真实分页物料更省的合法方案。
-    long_fill_trials = min(int(max(0.0, budget_sec) * 4), size_cap, 60)
     for trial in range(long_fill_trials):
         rng = random.Random(921211 + trial * 7919)
         run("long_fill", rng, 2)
