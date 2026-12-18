@@ -9,8 +9,10 @@ from .packer import _Packed, _PackResult, _free_regions_cm, _layout_is_valid
 
 def _strip_height(order, width):
     """Height-only skyline, storing just the right edge and level of each span."""
-    spans = [(width, 0)]
-    height = 0
+    return _extend_height(order, [(width, 0)], 0)
+
+
+def _extend_height(order, spans, height):
     for _, w, h, x, _ in order:
         end = x + w
         first = 0
@@ -32,6 +34,41 @@ def _strip_height(order, width):
         else:
             spans[first:stop] = [(end, top)]
     return height
+
+
+class _HeightCache:
+    """Reuse only the unchanged prefix of the previous trial, accepted or rejected.
+
+    The annealer copies lists and replaces immutable piece tuples. Identity thus
+    guarantees equal dimensions and anchors without comparing ImageItem metadata.
+    """
+    def __init__(self, width):
+        self.previous = []
+        self.height = 0
+        self.checkpoints = [([(width, 0)], 0)]
+
+    def __call__(self, order):
+        previous = self.previous
+        common = 0
+        for a, b in zip(previous, order):
+            if a is not b:
+                break
+            common += 1
+        if common == len(previous) == len(order):
+            return self.height
+        block = 12
+        index = common // block
+        del self.checkpoints[index+1:]
+        spans, height = self.checkpoints[index]
+        spans = spans.copy()
+        start = index * block
+        while start + block <= len(order):
+            height = _extend_height(order[start:start+block], spans, height)
+            self.checkpoints.append((spans.copy(), height))
+            start += block
+        self.previous = order
+        self.height = _extend_height(order[start:], spans, height)
+        return self.height
 
 
 def _drop(order, width, limit=None, backfill=False, profiles=None):
@@ -107,9 +144,11 @@ def improve(pages, width_cm, page_cm, gap_cm, steps, deadline=None):
     # A small final page needs a smooth overflow cost across the last cut.
     eliminate = len(pages) == 3 and pages[-1].used_length_cm < page_cm * .25
 
+    cached_height = _HeightCache(W) if n >= 36 and deadline is None else None
+
     def objective(sequence):
         if not eliminate:
-            return _drop(sequence, W)[0]
+            return cached_height(sequence) if cached_height else _strip_height(sequence, W)
         _, _, rest = _drop(sequence, W, L)
         return L + _drop(rest, W)[0]
 
@@ -134,7 +173,9 @@ def improve(pages, width_cm, page_cm, gap_cm, steps, deadline=None):
             x = rng.choice([0, W-w, other_w, W-w-other_w, x, W-w-x,
                             other_x+other_w, other_x-w])
             trial[a] = item, w, h, min(max(x, 0), W-w), rotated
-        value = objective(trial)
+        # A clamped move may leave every slot unchanged. Keep the acceptance
+        # and periodic page checks below, including their random sequence.
+        value = cost if trial == order else objective(trial)
         temperature = (550 * (.02 ** (step / steps)) if eliminate else
                        W * .076 * (.025 ** (step / steps)))
         if value <= cost or rng.random() < math.exp((cost - value) / temperature):
@@ -177,9 +218,12 @@ def refine_cut(pages, width_cm, page_cm, gap_cm, steps, deadline=None):
     if not 0 < cut < n or any(x < 0 or x + w > W or h > L for _, w, h, x, _ in order):
         return pages
 
+    front = _HeightCache(W) if n >= 36 and deadline is None else None
+    tail = _HeightCache(W) if front else None
+
     def score(seq, boundary):
-        left = _drop(seq[:boundary], W)[0]
-        right = _drop(seq[boundary:], W)[0]
+        left = front(seq[:boundary]) if front else _strip_height(seq[:boundary], W)
+        right = tail(seq[boundary:]) if tail else _strip_height(seq[boundary:], W)
         # Allow temporary overflow while exploring; unused first-page space
         # is cheaper than overflow but cannot be recovered after printing.
         return right + 1.3 * max(0, left-L) + .45 * max(0, L-left), left, right
@@ -188,7 +232,7 @@ def refine_cut(pages, width_cm, page_cm, gap_cm, steps, deadline=None):
     short_tail = record < L / 4
     rng = random.Random(0 if short_tail else 2)
     initial = (100 if short_tail else 450) * W / 14430
-    cost = score(order, cut)[0]
+    cost, current_left, current_right = score(order, cut)
     best = None
     for step in range(steps):
         if deadline is not None and step % 64 == 0 and time.monotonic() >= deadline:
@@ -217,12 +261,16 @@ def refine_cut(pages, width_cm, page_cm, gap_cm, steps, deadline=None):
             x = rng.choice([0, W-w, other_w, W-w-other_w, x, W-w-x,
                             other_x+other_w, other_x-w])
             trial[a] = item, w, h, min(max(x, 0), W-w), rotated
-        value, left, right = score(trial, boundary)
+        if boundary == cut and trial == order:
+            value, left, right = cost, current_left, current_right
+        else:
+            value, left, right = score(trial, boundary)
         if left <= L and right < record:
             record, best = right, (trial, boundary)
         temperature = initial * .025 ** (step / steps)
         if value <= cost or rng.random() < math.exp((cost-value) / temperature):
             order, cut, cost = trial, boundary, value
+            current_left, current_right = left, right
     if best is None:
         return pages
     seq, boundary = best
