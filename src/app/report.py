@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import re
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -395,6 +396,46 @@ def build_report_text(layout: LayoutResult, scan: Optional[ScanResult] = None,
     return "\n".join(lines)
 
 
+def _warning_summary(layout: LayoutResult, scan: Optional[ScanResult]) -> List[str]:
+    """右侧只列需要关注的事项，文本报表保留逐项明细。"""
+    messages = list(scan.warnings) if scan else []
+    for w in layout.warnings:
+        if w.startswith(("已并行比较", "收尾抛光（", "连续长卷采用", "联合精排采用")):
+            continue
+        if layout.excluded and w.startswith("已排除："):
+            continue
+        if layout.unplaced and w.startswith(("未排入：", "单图过大，无法排入：",
+                                             "图稿超出页面尺寸，无法排入：", "未能排入任何页面：")):
+            continue
+        if re.match(r"第 \d+ 卷卷内空档 ", w):
+            w = w.split("（", 1)[0].replace("卷卷内", "卷")
+        elif w.startswith("后续搜索失败，已保留之前的最佳方案："):
+            w = "后续搜索失败，已保留最佳方案"
+        messages.append(w)
+
+    groups = {}
+    for it in layout.items:
+        for w in _uniq(it.warnings):
+            if w.startswith("文件 DPI 为") or (w.startswith("尺寸校验：命名") and not it.mismatch):
+                continue
+            if w.startswith("尺寸校验：命名"):
+                w = "尺寸与文件名不符，请核对"
+            elif w.startswith("尺寸校验：未能从文件名识别规格"):
+                w = "未识别规格，按实际尺寸排版"
+            elif w.startswith("文件未写入 DPI"):
+                w = "缺少 DPI，按 150 dpi 换算"
+            elif w.startswith("命名标注为圆形"):
+                w = "标为圆形，实际宽高不等"
+            groups.setdefault(w, []).append(it.index)
+    for message, indices in groups.items():
+        if len(indices) > 2:
+            refs = "#%d 等 %d 张" % (indices[0], len(indices))
+        else:
+            refs = "、".join("#%d" % i for i in indices)
+        messages.append("%s　%s" % (refs, message))
+    return _uniq(messages)
+
+
 def build_report_html(layout: LayoutResult, scan: Optional[ScanResult] = None,
                       export_result: Optional[ExportResult] = None) -> str:
     esc = html.escape
@@ -450,7 +491,6 @@ def build_report_html(layout: LayoutResult, scan: Optional[ScanResult] = None,
             % (_fmt_util(layout.original_utilization), layout.filler_packed_count))
     summary_rows.append(("利用率", "　".join(util_value_parts)))
     # 卷内空档：如果空档很小（<1%），不展示，避免噪音
-    cap = None
     if layout.rolls:
         ratio = (layout.interior_free_area_cm2 /
                  max(1.0, layout.roll_width_cm * layout.total_used_length_cm))
@@ -458,22 +498,16 @@ def build_report_html(layout: LayoutResult, scan: Optional[ScanResult] = None,
             summary_rows.append(("卷内空档", "%.2f㎡（%.1f%%）　整体利用率 <b>%s</b>"
                                  % (layout.interior_free_area_cm2 / 10000.0, ratio * 100,
                                     _fmt_util(layout.overall_utilization))))
-        cap = estimate_layout_cap(layout)
-        if cap is not None:
-            summary_rows.append(("空档构成",
-                                 "右侧空带 %.1f%% · 内部 %.1f%% · 3mm 间隙另计 %.1f%%"
-                                 % (cap.right_ratio * 100, cap.internal_ratio * 100,
-                                    cap.gap_ratio * 100)))
     if getattr(layout, "pattern_source", ""):
         summary_rows.append(("方案来源", layout.pattern_source))
     summary_rows.append(("张数核对", count_text))
     h.append("<table cellspacing='1' cellpadding='0' bgcolor='#edf1f6' style='%s;margin-bottom:14px;'>" % css_table)
-    label_cell = css_td + "color:#5b6676;width:36%;"
+    label_style = css_td + "color:#475569;white-space:nowrap;"
     for idx, (k, v) in enumerate(summary_rows):
         row_bg = "#f7f9fc" if idx % 2 else "#ffffff"
-        h.append("<tr><td %s>%s</td><td %s>%s</td></tr>"
-                 % (label_cell + " bgcolor='#f4f7fb'", k,
-                    "style='%s' bgcolor='%s'" % (css_td, row_bg), v))
+        h.append("<tr><td align='center' valign='middle' style='%s' bgcolor='#edf3fa'>%s</td>"
+                 "<td valign='middle' style='%s' bgcolor='%s'>%s</td></tr>"
+                 % (label_style, k, css_td, row_bg, v))
     h.append("</table>")
 
     # ---- 补图建议区 ----
@@ -600,20 +634,11 @@ def build_report_html(layout: LayoutResult, scan: Optional[ScanResult] = None,
                      % (it.index, esc(it.filename), esc(it.exclude_reason or it.mismatch_detail)))
         h.append("</ul>")
 
-    item_warnings = []
-    for it in layout.items:
-        for w in it.warnings:
-            if w.startswith("文件 DPI 为") or (w.startswith("尺寸校验：命名") and not it.mismatch):
-                continue
-            item_warnings.append("#%d %s：%s" % (it.index, it.filename, w))
-    layout_warnings = [w for w in layout.warnings if not w.startswith("已并行比较")]
-    all_warnings = _uniq((scan.warnings if scan else []) + layout_warnings + item_warnings)
+    all_warnings = _warning_summary(layout, scan)
     if all_warnings:
-        h.append("<h3 style='margin:16px 0 6px 0;color:#8a5a00;font-size:11pt;'>告警</h3>"
-                 "<ul style='margin:4px 0 10px 20px;color:#8a5a00;'>")
+        h.append("<h3 style='margin:16px 0 6px 0;color:#8a5a00;font-size:11pt;'>注意事项</h3>")
         for w in all_warnings:
-            h.append("<li>%s</li>" % esc(w))
-        h.append("</ul>")
+            h.append("<p style='margin:4px 0;color:#805000;'>• %s</p>" % esc(w))
 
     if export_result is not None:
         h.append("<h3 style='margin:16px 0 6px 0;color:#263244;font-size:11pt;'>导出文件 / 分段说明</h3>")
