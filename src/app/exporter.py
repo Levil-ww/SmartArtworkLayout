@@ -170,6 +170,25 @@ def _plan_segments(roll: RollLayout, used_rows: int, max_rows: int, avoid_cut: b
     return segs
 
 
+def _cover_box(sw: int, sh: int, w_cm: float, h_cm: float) -> Tuple[float, float, float, float]:
+    """在源图里取一块与放置格子同纵横比的居中区域。
+
+    用于手动修正过尺寸的图稿：把这块区域等比缩放到格子大小，
+    等价于「等比缩放 + 居中裁切」，既不会拉伸变形，也不改动颜色。
+    """
+    target = (w_cm / h_cm) if h_cm > 0 else 1.0
+    source = (sw / sh) if sh > 0 else 1.0
+    if source > target:            # 源图更宽：裁左右，高度留满
+        crop_h = float(sh)
+        crop_w = sh * target
+    else:                          # 源图更高：裁上下，宽度留满
+        crop_w = float(sw)
+        crop_h = sw / target
+    crop_w = max(1.0, min(crop_w, float(sw)))
+    crop_h = max(1.0, min(crop_h, float(sh)))
+    return ((sw - crop_w) / 2.0, (sh - crop_h) / 2.0, crop_w, crop_h)
+
+
 def _render_band(placements, band_start: int, band_end: int, Wpx: int,
                  cache: _ImageCache) -> "np.ndarray":
     """渲染 [band_start, band_end) 这一横带（白底 + 图稿块）。"""
@@ -187,6 +206,12 @@ def _render_band(placements, band_start: int, band_end: int, Wpx: int,
         sw, sh = src.size
         tw = x1 - x0
         ph = y1 - y0
+        # 手动修正过尺寸的图稿：先按格子纵横比居中裁切源图，再等比缩放到格子，
+        # 避免把图稿非等比拉伸（变形）。
+        if p.item.size_override:
+            bx, by, bw, bh = _cover_box(sw, sh, p.w_cm, p.h_cm)
+        else:
+            bx, by, bw, bh = 0.0, 0.0, float(sw), float(sh)
 
         # 上下各多渲染 2 行，减少分块接缝
         margin = 2
@@ -198,7 +223,7 @@ def _render_band(placements, band_start: int, band_end: int, Wpx: int,
         chunk = src.resize(
             (tw, th),
             Image.Resampling.LANCZOS,
-            box=(0, fy0 * sh, sw, fy1 * sh),
+            box=(bx, min(by + fy0 * bh, sh), bx + bw, min(by + fy1 * bh, sh)),
         )
         arr = np.asarray(chunk)
         off = (rs - rs2)

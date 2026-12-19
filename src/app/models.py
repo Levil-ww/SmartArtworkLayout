@@ -41,6 +41,7 @@ class ImageItem:
     warnings: List[str] = field(default_factory=list)
     mismatch: bool = False
     mismatch_detail: str = ""
+    size_override: bool = False              # 手动修正过排版尺寸（导出等比缩放+居中裁切，不拉伸）
     excluded: bool = False
     exclude_reason: str = ""
     content_sha256: str = ""
@@ -73,6 +74,17 @@ class ImageItem:
     @property
     def actual_text(self) -> str:
         return "%.1f×%.1f mm" % (self.actual_w_cm * 10, self.actual_h_cm * 10)
+
+    @property
+    def pixel_size_cm(self) -> Tuple[float, float]:
+        """按文件自身 DPI 换算的原始像素尺寸（手动修正尺寸后仍能还原）。"""
+        return (round(self.width_px / self.dpi_x * 2.54, 2),
+                round(self.height_px / self.dpi_y * 2.54, 2))
+
+    @property
+    def pixel_text(self) -> str:
+        w, h = self.pixel_size_cm
+        return "%.1f×%.1f mm" % (w * 10, h * 10)
 
 
 @dataclass

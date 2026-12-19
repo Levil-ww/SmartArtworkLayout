@@ -13,7 +13,7 @@ import traceback
 from collections import Counter, OrderedDict
 from dataclasses import replace
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from PIL import Image, ImageOps
 # Direct UI imports must follow the same native library order as main.py.
@@ -99,7 +99,7 @@ from .parallel_pack import search_orders, run_parallel_best
 from .layout_history import fingerprint, choose_and_save, load_complete, _quality
 from .reference_import import generate_template
 from .report import build_report_html
-from .naming import natural_key, export_batch_name
+from .naming import BLEED_TOTAL_CM, natural_key, export_batch_name, validate_item
 from .scanner import SUPPORTED_EXTS, apply_exclusion, scan_files, scan_folder
 
 _WINDOWS: List["MainWindow"] = []
@@ -809,8 +809,9 @@ class MismatchDialog(QDialog):
 
         layout = QVBoxLayout(self)
         tip = QLabel(
-            "以下图稿的「文件名规格 + 10mm」与实际像素尺寸（150dpi）偏差超过 10mm。\n"
-            "按规则暂不排入，请确认处理方式：按实际尺寸排入，或本次排除这些图。"
+            "以下图稿的「文件名规格 + 10mm」与实际像素尺寸偏差超过 10mm。\n"
+            "按规则暂不排入，请确认处理方式：按实际尺寸排入，或本次排除这些图。\n"
+            "如需按正确尺寸排版：先取消本对话框，在左侧清单双击「尺寸(mm)」列修正后再点「开始排版」。"
         )
         tip.setWordWrap(True)
         layout.addWidget(tip)
@@ -886,7 +887,8 @@ class DetailDialog(QDialog):
         for row, (p, r) in enumerate(rows):
             values = [str(p.item.index), str(r.index), "%.2f" % (p.x_cm * 10), "%.2f" % (p.y_cm * 10),
                       "%.1f×%.1f" % (p.w_cm * 10, p.h_cm * 10), "90°" if p.rotated else "0°",
-                      "%.1f×%.1f" % (p.item.actual_w_cm * 10, p.item.actual_h_cm * 10),
+                      "%.1f×%.1f%s" % (p.item.actual_w_cm * 10, p.item.actual_h_cm * 10,
+                                       "（已修正）" if p.item.size_override else ""),
                       ("[补图] " if p.item.index in layout.filler_indices else "") + p.item.filename]
             for col, val in enumerate(values):
                 cell = QTableWidgetItem(val)
@@ -1015,6 +1017,123 @@ class ArtworkQuantityDialog(QDialog):
     @property
     def quantities(self) -> List[int]:
         return [s.value() for s in self._spins]
+
+
+class ArtworkSizeDialog(QDialog):
+    """手动修正一张图稿的排版尺寸。
+
+    只改排版占位尺寸，不改动图稿像素与颜色；导出/预览按「等比缩放 + 居中裁切」
+    渲染，保证不会拉伸变形。
+    """
+
+    def __init__(self, item: ImageItem, parent=None):
+        super().__init__(parent)
+        self.item = item
+        self.override = bool(item.size_override)
+        self.setWindowTitle("修正图稿尺寸")
+        self.resize(620, 260)
+
+        pixel_w_cm, pixel_h_cm = item.pixel_size_cm
+        self._pixel_mm = (round(pixel_w_cm * 10.0, 1), round(pixel_h_cm * 10.0, 1))
+        named_mm = self._named_mm(pixel_w_cm, pixel_h_cm)
+        if item.size_override:      # 已修正过：默认沿用当前修正值
+            suggest = (round(item.actual_w_cm * 10.0, 1), round(item.actual_h_cm * 10.0, 1))
+        elif item.mismatch and named_mm is not None:
+            suggest = named_mm
+        else:
+            suggest = self._pixel_mm
+
+        v = QVBoxLayout(self)
+        info = QLabel(
+            "文件：%s\n"
+            "像素：%d×%d（%.0f×%.0f dpi）→ 像素换算 %s\n"
+            "命名规格：%s"
+            % (item.filename, item.width_px, item.height_px, item.dpi_x, item.dpi_y,
+               item.pixel_text, item.named_text))
+        info.setWordWrap(True)
+        info.setStyleSheet("color:#5b6676;")
+        v.addWidget(info)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("排版尺寸"))
+        self.spin_w = QDoubleSpinBox()
+        self.spin_h = QDoubleSpinBox()
+        for spin, value in ((self.spin_w, suggest[0]), (self.spin_h, suggest[1])):
+            spin.setRange(1.0, 100000.0)
+            spin.setDecimals(1)
+            spin.setSuffix(" mm")
+            spin.setValue(value)
+            spin.setAlignment(Qt.AlignCenter)
+        row.addWidget(self.spin_w)
+        row.addWidget(QLabel("×"))
+        row.addWidget(self.spin_h)
+        row.addStretch(1)
+        v.addLayout(row)
+
+        tip = QLabel(
+            "修正后排版按该尺寸占位；图稿会等比缩放并居中裁切多余部分，"
+            "不会拉伸变形，也不改变颜色。")
+        tip.setWordWrap(True)
+        tip.setStyleSheet("color:#5b6676;")
+        v.addWidget(tip)
+        v.addStretch(1)
+
+        btns = QHBoxLayout()
+        b_named = QPushButton("按命名规格")
+        b_named.setEnabled(named_mm is not None)
+        b_named.clicked.connect(lambda: self._fill(named_mm))
+        b_pixel = QPushButton("恢复实际尺寸")
+        b_pixel.clicked.connect(lambda: self._fill(self._pixel_mm))
+        b_cancel = QPushButton("取消")
+        b_cancel.clicked.connect(self.reject)
+        b_ok = QPushButton("确定")
+        b_ok.setDefault(True)
+        b_ok.clicked.connect(self.accept)
+        btns.addStretch(1)
+        btns.addWidget(b_named)
+        btns.addWidget(b_pixel)
+        btns.addWidget(b_cancel)
+        btns.addWidget(b_ok)
+        v.addLayout(btns)
+
+    def _fill(self, mm):
+        if mm is None:
+            return
+        self.spin_w.setValue(mm[0])
+        self.spin_h.setValue(mm[1])
+
+    def _named_mm(self, pixel_w_cm: float, pixel_h_cm: float):
+        """命名规格 + 出血；按图稿实际摆放方向转置，让裁切量最小。"""
+        if self.item.named_w_cm is None or self.item.named_h_cm is None:
+            return None
+        w = (self.item.named_w_cm + BLEED_TOTAL_CM) * 10.0
+        h = (self.item.named_h_cm + BLEED_TOTAL_CM) * 10.0
+        if (w >= h) != (pixel_w_cm >= pixel_h_cm):
+            w, h = h, w
+        return (round(w, 1), round(h, 1))
+
+    @property
+    def size_cm(self) -> Tuple[float, float]:
+        return (round(self.spin_w.value() / 10.0, 2), round(self.spin_h.value() / 10.0, 2))
+
+    def accept(self):
+        w, h = self.size_cm
+        self.override = (abs(w * 10.0 - self._pixel_mm[0]) > 0.05
+                         or abs(h * 10.0 - self._pixel_mm[1]) > 0.05)
+        super().accept()
+
+
+def _cover_source_rect(sw: float, sh: float, w: float, h: float) -> QRectF:
+    """缩略图里与放置格子同纵横比的居中区域（等比缩放 + 居中裁切不变形）。"""
+    target = (w / h) if h > 0 else 1.0
+    source = (sw / sh) if sh > 0 else 1.0
+    if source > target:
+        cw, ch = sh * target, sh
+    else:
+        cw, ch = sw, sw / target
+    cw = max(1.0, min(cw, sw))
+    ch = max(1.0, min(ch, sh))
+    return QRectF((sw - cw) / 2.0, (sh - ch) / 2.0, cw, ch)
 
 
 THUMB_BUCKETS = (96, 160, 256, 384, 512, 768, 1024, 1536, 2048, 3072)
@@ -1460,7 +1579,12 @@ class PreviewCanvas(QWidget):
                 pix = self._pixmap_for(pl, rw, rh)
                 if pix is not None:
                     p.setRenderHint(QPainter.SmoothPixmapTransform, True)
-                    p.drawPixmap(rect, pix, QRectF(pix.rect()))
+                    if pl.item.size_override:
+                        # 手动修正过尺寸：与导出保持一致，等比缩放 + 居中裁切
+                        src = _cover_source_rect(pix.width(), pix.height(), rw, rh)
+                    else:
+                        src = QRectF(pix.rect())
+                    p.drawPixmap(rect, pix, src)
                 else:
                     color = QColor(PALETTE[(pl.item.index - 1) % len(PALETTE)])
                     fill = QColor(color)
@@ -1847,7 +1971,8 @@ class MainWindow(QMainWindow):
         self.art_table.setColumnWidth(4, 56)
         self.art_table.setColumnWidth(5, 100)
         self.art_table.setToolTip(
-            "双击「数量」修改张数，双击其它列可移除整组。修改普通图稿后需重新排版。")
+            "双击「数量」修改张数，双击「尺寸(mm)」修正排版尺寸（等比缩放+居中裁切，不变形），"
+            "双击其它列可移除整组。修改后需重新排版。")
         self.art_table.cellDoubleClicked.connect(self._on_art_double_clicked)
         left_layout.addWidget(self.art_table, 1)
         left.setMinimumWidth(300)
@@ -2214,13 +2339,15 @@ class MainWindow(QMainWindow):
                 rows.append((label, indices, first.path, first.filename,
                              "%.1f×%.1f" % (first.actual_w_cm * 10, first.actual_h_cm * 10),
                              first.named_text, len(group), is_filler, first.excluded,
-                             first.mismatch, first.mismatch_detail))
+                             first.mismatch, first.mismatch_detail,
+                             first.size_override, first.pixel_text))
 
         table = self.art_table
         table.setRowCount(len(rows))
         packed_n = unplaced_n = excluded_n = filler_packed_n = filler_total_n = 0
         for row, (label, indices, path, filename, size_text, named_text,
-                  qty, is_filler, excluded, mismatch, mismatch_detail) in enumerate(rows):
+                  qty, is_filler, excluded, mismatch, mismatch_detail,
+                  size_override, pixel_text) in enumerate(rows):
             if layout is None:
                 status, color = "未排", "#7a8595"
             elif is_filler:
@@ -2259,8 +2386,16 @@ class MainWindow(QMainWindow):
                 if col == 1:
                     cell.setToolTip(str(path))
                 if col == 2:
-                    cell.setToolTip("实际像素尺寸（150dpi）" +
-                                    ("　·　尺寸异常，已按实际尺寸排入" if mismatch else ""))
+                    if size_override:
+                        cell.setText(size_text + " ✎")
+                        cell.setToolTip(
+                            "已手动修正排版尺寸（原实际像素尺寸 %s，按文件 DPI 换算）\n"
+                            "导出按等比缩放 + 居中裁切渲染，不拉伸变形、不改色" % pixel_text)
+                        cell.setForeground(QColor("#2563eb"))
+                    else:
+                        cell.setToolTip("实际像素尺寸（按文件 DPI，未写入时按 150dpi）" +
+                                        ("　·　尺寸异常，已按实际尺寸排入" if mismatch else "")
+                                        + "\n双击可修正为正确的排版尺寸")
                 if col == 3:
                     # 尺寸异常（命名规格与实际像素尺寸偏差超限）单独标红提示，仍按实际尺寸排入
                     cell.setText(named_text + " ⚠" if mismatch else named_text)
@@ -2314,8 +2449,45 @@ class MainWindow(QMainWindow):
             "已将补图「%s」数量调整为 %d 张，成功排入 %d 张；原图位置与用布长度不变"
             % (template.filename, new_qty, placed))
 
+    def _edit_art_size(self, item: ImageItem, indices: List[int]) -> None:
+        """双击「尺寸(mm)」列：把该文件所有副本的排版尺寸修正为正确尺寸。
+
+        只改排版的占位尺寸，不改动图稿像素与颜色；导出/预览按等比缩放 + 居中裁切
+        渲染，因此不会出现拉伸变形。
+        """
+        scan = self.scan_result
+        if scan is None:
+            return
+        dlg = ArtworkSizeDialog(item, self)
+        if dlg.exec_() != QDialog.Accepted:
+            return
+        w_cm, h_cm = dlg.size_cm
+        group = set(indices)
+        items = []
+        for it in scan.items:
+            if it.index in group:
+                it = replace(it, actual_w_cm=w_cm, actual_h_cm=h_cm,
+                             size_override=dlg.override)
+                validate_item(it)
+            items.append(it)
+        size_text = "%.1f×%.1f mm" % (w_cm * 10, h_cm * 10)
+        if dlg.override:
+            note = "「%s」尺寸已修正为 %s（共 %d 张）" % (item.filename, size_text, len(indices))
+        else:
+            note = "「%s」尺寸已恢复为实际像素尺寸 %s（共 %d 张）" % (
+                item.filename, size_text, len(indices))
+        updated = ScanResult(scan.folder, items, scan.expected_count, note,
+                             list(scan.warnings))
+        self._load_scan(updated, "%s（共 %d 张）" % (scan.folder, len(items)), append=True)
+        # 待补图里同一文件的副本同步修正，避免同一文件在清单中出现两种尺寸
+        self._pending_fillers = [
+            replace(f, actual_w_cm=w_cm, actual_h_cm=h_cm, size_override=dlg.override)
+            if f.path == item.path else f
+            for f in self._pending_fillers]
+        self.lbl_status.setText(note + "，点击「开始排版」按新尺寸重新排版")
+
     def _on_art_double_clicked(self, row: int, col: int):
-        """双击数量修改张数，双击其它列确认移除整组。"""
+        """双击数量修改张数，双击尺寸修正排版尺寸，双击其它列确认移除整组。"""
         if not self.btn_choose_files.isEnabled():
             return
         cell = self.art_table.item(row, 0)
@@ -2337,6 +2509,10 @@ class MainWindow(QMainWindow):
             if col == 4:  # 数量列
                 self._edit_filler_quantity(group)
                 return
+            if col == 2:  # 尺寸列
+                self.lbl_status.setText(
+                    "补图不支持直接修改尺寸：请先删除该组补图，修正尺寸后再重新补入。")
+                return
             if QMessageBox.question(
                     self, "删除补图",
                     "从当前排版中删除补图「%s」共 %d 张？\n"
@@ -2356,6 +2532,9 @@ class MainWindow(QMainWindow):
             return
         item = next((i for i in scan.items if i.index == index), None)
         if item is None:
+            return
+        if col == 2:  # 尺寸列：修正排版尺寸
+            self._edit_art_size(item, indices)
             return
         if col == 4:
             qty, ok = QInputDialog.getInt(
