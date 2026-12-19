@@ -107,16 +107,21 @@ class _PageFinish:
 
 
 class EarlyPolish:
-    def __init__(self, ctx, gap, seconds, chain):
+    def __init__(self, ctx, gap, seconds, chain, budget_sec=None):
         self.ctx = ctx
         self.gap = gap
         self.seconds = seconds
         self.chain = chain
         self.seed = self.proc = self.reader = None
-        # Leave the CPU-intensive opening rounds alone.
+        # Leave the CPU-intensive opening rounds alone. 整轮墙钟较短时，
+        # 起跑点按预算比例前移，否则收尾阶段来不及用上预抛光结果。
         self.saved = self.pages = self._last_preview = self._preferred = None
-        self.ready_at = time.monotonic() + 90
-        self.pages_at = time.monotonic() + 185
+        if budget_sec:
+            self.ready_at = time.monotonic() + min(90.0, max(45.0, budget_sec * 0.4))
+            self.pages_at = time.monotonic() + min(185.0, max(95.0, budget_sec * 0.65))
+        else:
+            self.ready_at = time.monotonic() + 90
+            self.pages_at = time.monotonic() + 185
         self.enabled = (os.cpu_count() or 1) >= 16 and not ctx.current_process().daemon
 
     def preferred(self, preview):
@@ -154,7 +159,7 @@ class EarlyPolish:
                 self.pages = None
                 _page_slot.release()
 
-    def take_pages(self, scan, winner, stop, finalists):
+    def take_pages(self, scan, winner, stop, finalists, deadline=None):
         from .layout_history import _valid_complete, _quality
         from .parallel_pack import _alternate
         job = self.pages
@@ -164,6 +169,8 @@ class EarlyPolish:
             if job.key != (_page_key(winner), _page_key(_alternate(winner, finalists))):
                 return None
             while job.thread.is_alive() and not stop.is_set():
+                if deadline is not None and time.monotonic() >= deadline:
+                    return None
                 job.thread.join(.1)
             out = job.output
             if stop.is_set() or out is None or not _valid_complete(
@@ -198,7 +205,7 @@ class EarlyPolish:
             self.enabled = False
             self.close()
 
-    def take(self, scan, winner, stop):
+    def take(self, scan, winner, stop, deadline=None):
         # History or a late candidate may have changed the starting geometry.
         try:
             if (self.seed is None or winner.rolls != self.seed.rolls
@@ -207,8 +214,9 @@ class EarlyPolish:
                 return None
             # A long main search may finish after the worker's deadline.
             # Always collect a ready result; the deadline only limits waiting.
+            limit = self.deadline if deadline is None else min(self.deadline, deadline)
             while not stop.is_set():
-                remaining = max(0.0, self.deadline - time.monotonic())
+                remaining = max(0.0, limit - time.monotonic())
                 if not self.reader.poll(min(.1, remaining)):
                     if not remaining or not self.proc.is_alive():
                         return None

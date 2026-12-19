@@ -181,7 +181,8 @@ def _prepared_strip(channel, name, scan, width, length, gap):
 
 
 def _worker(conn, order, scan, width, length, gap, single_roll, page_mode,
-            cpsat_cutting, mp_stop, progress_queue, preparation=None, rounds=None):
+            cpsat_cutting, mp_stop, progress_queue, preparation=None, rounds=None,
+            search_cap=None):
     """子进程入口：跑一种图序的完整搜索，把结果 pickle 回主进程。"""
     try:
         if order == '连续长卷':
@@ -264,6 +265,7 @@ def _worker(conn, order, scan, width, length, gap, single_roll, page_mode,
             on_progress=lambda s: progress_queue.put((order, s)),
             on_best=lambda result: conn.send(('best', order, result)),
             on_error=errors.append, budgets=budgets,
+            max_search_sec=search_cap if search_cap else 600,
             prepared=(lambda i, b: _ready_round(rounds, i, b, scan, width, length, gap))
             if rounds is not None else None)
         if errors:
@@ -358,6 +360,9 @@ def run_parallel_best(ctx, scan, width, length, gap, single_roll, page_mode,
                 page_mode, cpsat_cutting, mp_stop, progress_queue)
         if order in channels or order in round_channels:
             args += (channels.get(order), round_channels.get(order))
+        else:
+            args += (None, None)
+        args += (max_search_sec,)
         p = ctx.Process(target=_worker, args=args)
         p.start()
         child.close()

@@ -297,10 +297,16 @@ _POLISH_BUDGET_SEC = 60.0
 # 最终布局上重跑一轮还能再咬合。实测 26121136(37 张/144cm) 可再省 5~8cm
 # （截图那版布局 1968.68cm → 1961.46cm）；只接受用布严格变短的结果，不会变差。
 _POLISH_CHAIN_BUDGET_SEC = 50.0
+# 自动搜索（含并行比选与收尾抛光）的整轮墙钟上限（秒）。用户要求常规批次
+# 尽量 4 分钟内出结果：搜索阶段按「总上限 − 收尾预留」封顶，收尾阶段再按
+# 剩余时间缩放预算，超时即采用已找到的最优方案。
+_AUTO_TOTAL_BUDGET_SEC = 230.0
+_AUTO_POLISH_RESERVE_SEC = 62.0
 
 
 def _polish_final(scan: ScanResult, result: LayoutResult, gap_cm: float, stop_event,
-                  emit, history_key: Optional[str], *, finalists=(), early=None) -> LayoutResult:
+                  emit, history_key: Optional[str], *, finalists=(), early=None,
+                  deadline: Optional[float] = None) -> LayoutResult:
     """自动搜索收尾：对最终采用的布局（含历史最优）先局部压实、再做整卷 CP-SAT。
 
     多轮搜索收敛后往往还剩大段时间，而 build_layout 内部那次 CP-SAT 的起点
@@ -309,8 +315,14 @@ def _polish_final(scan: ScanResult, result: LayoutResult, gap_cm: float, stop_ev
     用一段预算重跑局部压实链，再用整卷 CP-SAT 精修，只接受图稿集合不变、合法
     且严格更短的结果；异常或没有变短时原样返回，因此不会让任何批次结果变差。
     多页自动布局按空隙面积重排末两页，以实际导出长度择优。
+    deadline 为整轮自动搜索的墙钟上限；剩余时间不足时按比例缩减各阶段预算。
     """
-    if result is None or not result.rolls or stop_event.is_set():
+    def left():
+        if deadline is None:
+            return float('inf')
+        return max(0.0, deadline - monotonic())
+
+    if result is None or not result.rolls or stop_event.is_set() or left() <= 3.0:
         return result
     try:
         if len(result.rolls) > 1:
@@ -318,40 +330,47 @@ def _polish_final(scan: ScanResult, result: LayoutResult, gap_cm: float, stop_ev
             if result.pattern_source or not result.page_mode or result.unplaced:
                 return result
             emit('正在比较候选布局并优化末两页空隙…')
-            polished = early.take_pages(scan, result, stop_event, finalists) if early else None
+            polished = (early.take_pages(scan, result, stop_event, finalists, deadline)
+                        if early else None)
             if polished is None:
-                polished = polish_competing(scan, result, stop_event, finalists=finalists)
-            if not stop_event.is_set() and not polished.filler_indices:
+                polished = polish_competing(scan, result, stop_event,
+                                            seconds=min(35.0, left()), finalists=finalists)
+            if not stop_event.is_set() and not polished.filler_indices and left() > 3.0:
                 from .page_compact import refine_auto
                 emit('正在压紧图稿，减少页内空白…')
-                polished = refine_auto(polished, stop_event)
+                polished = refine_auto(polished, stop_event, seconds=min(6.0, left()))
             if polished is result or history_key is None:
                 return polished
             return choose_and_save(scan, polished, history_key)
         count = len(result.rolls[0].placements)
         if count <= 60:
-            emit('收尾抛光：局部压实 %.0f 秒 + 整卷 CP-SAT %.0f 秒（只接受更短的方案）…'
-                 % (_POLISH_CHAIN_BUDGET_SEC, _POLISH_BUDGET_SEC))
-            polished = early.take(scan, result, stop_event) if early is not None else None
+            polished = (early.take(scan, result, stop_event, deadline)
+                        if early is not None else None)
             if stop_event.is_set():
                 return result
             if polished is None:
-                polished = polish_single_roll(result, gap_cm, _POLISH_BUDGET_SEC, emit,
-                                              chain_budget=_POLISH_CHAIN_BUDGET_SEC)
+                chain_budget = min(_POLISH_CHAIN_BUDGET_SEC, left() * 0.45)
+                cp_budget = min(_POLISH_BUDGET_SEC, max(0.0, left() - chain_budget - 2.0))
+                if chain_budget + cp_budget < 8.0:
+                    return result
+                emit('收尾抛光：局部压实 %.0f 秒 + 整卷 CP-SAT %.0f 秒（只接受更短的方案）…'
+                     % (chain_budget, cp_budget))
+                polished = polish_single_roll(result, gap_cm, cp_budget, emit,
+                                              chain_budget=chain_budget)
         elif (count <= 180 and result.page_mode and not result.single_roll
               and not result.pattern_source and not result.unplaced and not result.filler_indices):
             from .parallel_pack import polish_large_page
             emit('正在重排单页边缘和内部空隙（最多 35 秒）…')
-            polished = polish_large_page(scan, result, stop_event)
+            polished = polish_large_page(scan, result, stop_event, seconds=min(35.0, left()))
         else:
             polished = result
         if polished.total_used_length_cm >= result.total_used_length_cm:
             polished = result
         if (not polished.pattern_source and not polished.unplaced
-                and not polished.filler_indices and not stop_event.is_set()):
+                and not polished.filler_indices and not stop_event.is_set() and left() > 3.0):
             from .page_compact import refine_auto
             emit('正在拼宽、局部重排并压紧图稿…')
-            polished = refine_auto(polished, stop_event)
+            polished = refine_auto(polished, stop_event, seconds=min(6.0, left()))
         if polished is result:
             return result
         if history_key is not None:
@@ -476,7 +495,7 @@ class ParallelLayoutWorker(QThread):
     def __init__(self, scan: ScanResult, width_cm: float, length_cm: float,
                  gap_cm: float, single_roll: bool = False,
                  page_mode: bool = False, cpsat_cutting: bool = False, *,
-                 force_search: bool = False):
+                 force_search: bool = False, started_at: Optional[float] = None):
         super().__init__()
         self.force_search = force_search
         self.reused_history = False
@@ -491,6 +510,9 @@ class ParallelLayoutWorker(QThread):
         self._pump_stop = threading.Event()
         self._ctx = mp.get_context('spawn')
         self._progress_q = self._ctx.Queue()
+        # 整轮自动搜索的墙钟上限：搜索阶段留出收尾抛光的预留时间。
+        self._deadline = (started_at if started_at is not None else monotonic()) \
+            + _AUTO_TOTAL_BUDGET_SEC
 
     def _pump_progress(self):
         while not self._pump_stop.is_set():
@@ -502,7 +524,8 @@ class ParallelLayoutWorker(QThread):
 
     def run(self):
         pump = threading.Thread(target=self._pump_progress, daemon=True)
-        early = EarlyPolish(self._ctx, self.gap_cm, _POLISH_BUDGET_SEC, _POLISH_CHAIN_BUDGET_SEC)
+        early = EarlyPolish(self._ctx, self.gap_cm, _POLISH_BUDGET_SEC, _POLISH_CHAIN_BUDGET_SEC,
+                            budget_sec=_AUTO_TOTAL_BUDGET_SEC)
         history = HistoryPolish(self._ctx)
         _diag_log("parallel worker run start")
         try:
@@ -535,11 +558,12 @@ class ParallelLayoutWorker(QThread):
             orders = search_orders(self.scan, self.page_mode, self.single_roll)
             self.progress.emit('%d 种方案并行排版，取较优方案…' % len(orders))
             finalists = []
+            search_sec = max(30.0, self._deadline - monotonic() - _AUTO_POLISH_RESERVE_SEC)
             result = run_parallel_best(
                 self._ctx, self.scan, self.width_cm, self.length_cm, self.gap_cm,
                 self.single_roll, self.page_mode, self.cpsat_cutting,
-                self.stop_event, self._progress_q, on_best=preview,
-                finalists=finalists, early=early)
+                self.stop_event, self._progress_q, max_search_sec=search_sec,
+                on_best=preview, finalists=finalists, early=early)
             _diag_log("run_parallel_best returned packed=%d used=%.1f"
                       % (result.packed_count, result.total_used_length_cm))
 
@@ -556,7 +580,8 @@ class ParallelLayoutWorker(QThread):
                     history_key = None
             result = _polish_final(self.scan, result, self.gap_cm,
                                    self.stop_event, self.progress.emit, history_key,
-                                   finalists=finalists, early=early)
+                                   finalists=finalists, early=early,
+                                   deadline=self._deadline)
             if saved is not None and history_key and not self.stop_event.is_set():
                 candidate = history.compare(self.scan, result)
                 if candidate is not result:
@@ -2302,6 +2327,12 @@ class MainWindow(QMainWindow):
         self.btn_cancel.setVisible(False)
         self.btn_cancel.clicked.connect(self._cancel_export)
         bottom.addWidget(self.btn_cancel)
+        # 只在排版进行中显示：手动结束自动搜索，立即采用已找到的最佳方案。
+        self.btn_stop_layout = QPushButton("停止并采用最优")
+        self.btn_stop_layout.setToolTip("结束当前自动搜索，立即采用已找到的最佳方案")
+        self.btn_stop_layout.setVisible(False)
+        self.btn_stop_layout.clicked.connect(self.stop_layout)
+        bottom.addWidget(self.btn_stop_layout)
         bottom.addWidget(self.progress)
         root.addLayout(bottom)
 
@@ -2920,13 +2951,16 @@ class MainWindow(QMainWindow):
                 scan, width, length, gap,
                 single_roll=not page_mode, page_mode=page_mode,
                 cpsat_cutting=self.chk_cpsat.isChecked(),
-                force_search=force_search or bool(self._oversized))
+                force_search=force_search or bool(self._oversized),
+                started_at=self._layout_started_at)
         else:
             self.layout_worker = LayoutWorker(scan, width, length, gap, budget,
                                               single_roll=not page_mode, continuous=continuous,
                                               page_mode=page_mode,
                                               cpsat_cutting=self.chk_cpsat.isChecked())
         self.layout_worker.progress.connect(self.lbl_status.setText)
+        self.btn_stop_layout.setVisible(True)
+        self.btn_stop_layout.setEnabled(True)
         if continuous:
             self.layout_worker.preview.connect(self._show_layout_preview)
         self.layout_worker.done.connect(self._on_layout_worker_done)
@@ -2941,6 +2975,14 @@ class MainWindow(QMainWindow):
         _diag_log("preview set_layout returned")
         self.lbl_report_summary.setText(
             '当前可用方案：%d 页/卷，%d 张；正在继续优化' % (len(layout.rolls), layout.packed_count))
+
+    def stop_layout(self):
+        """手动早停：结束当前自动搜索，采用已找到的最佳方案。"""
+        worker = self.layout_worker
+        if worker is not None and worker.isRunning():
+            worker.stop_event.set()
+            self.btn_stop_layout.setEnabled(False)
+            self.lbl_status.setText('正在采用当前最优方案…')
 
     def _on_layout_worker_done(self, layout: LayoutResult):
         """排版线程完成后，把之前上传的补图重新填回卷内空档。"""
@@ -2971,6 +3013,7 @@ class MainWindow(QMainWindow):
             self.lbl_status.setText(self.lbl_status.text().replace("排版完成", "已复用历史方案", 1))
 
     def _layout_done(self, layout: LayoutResult, post_checks: bool = True):
+        self.btn_stop_layout.setVisible(False)
         self._set_busy(False)
         self.progress.setVisible(False)
         self.progress.setRange(0, 100)
@@ -3057,6 +3100,7 @@ class MainWindow(QMainWindow):
 
     def _layout_failed(self, msg: str):
         self._oversized = []
+        self.btn_stop_layout.setVisible(False)
         self.lbl_layout_stat.clear()
         self._layout_started_at = None
         self._pending_fillers = []
