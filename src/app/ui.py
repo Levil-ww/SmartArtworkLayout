@@ -22,13 +22,14 @@ try:
 except ImportError:
     _preload_cp_model = None
 
-from PyQt5.QtCore import QRectF, QSize, Qt, QThread, QUrl, QSettings, pyqtSignal
+from PyQt5.QtCore import QRectF, QSize, Qt, QThread, QTimer, QUrl, QSettings, pyqtSignal
 from PyQt5.QtGui import (
     QColor,
     QDesktopServices,
     QFont,
     QFontMetrics,
     QImage,
+    QImageReader,
     QPainter,
     QPen,
     QPixmap,
@@ -59,6 +60,7 @@ from PyQt5.QtWidgets import (
     QTableWidgetItem,
     QTextBrowser,
     QToolTip,
+    QTreeView,
     QVBoxLayout,
     QWidget,
 )
@@ -955,17 +957,17 @@ class FillerRemoveDialog(QDialog):
         self.accept()
 
 
-class FillerQuantityDialog(QDialog):
-    """上传补图时为每个文件指定数量，避免重复上传相同尺寸的图稿。"""
+class ArtworkQuantityDialog(QDialog):
+    """按文件设置普通图稿或补图的排版张数。"""
 
-    def __init__(self, items: List[ImageItem], parent=None):
+    def __init__(self, items: List[ImageItem], parent=None, *, filler=False):
         super().__init__(parent)
-        self.setWindowTitle("补图数量")
+        self.setWindowTitle("补图数量" if filler else "图稿数量")
         self.resize(580, 360)
         self._spins: List[QSpinBox] = []
         v = QVBoxLayout(self)
-        tip = QLabel("为每张补图指定要排入的数量（打印标品时同一文件只需上传一次，"
-                     "在此输入数量即可）。数量 ≥ 1。")
+        tip = QLabel("每个文件可设置 1～999 张。"
+                     + ("补图将优先填入空档。" if filler else "确认后可在清单中双击「数量」修改，再点击「开始排版」。"))
         tip.setWordWrap(True)
         tip.setStyleSheet("color:#5b6676;")
         v.addWidget(tip)
@@ -1593,6 +1595,52 @@ class PreviewCanvas(QWidget):
         QToolTip.hideText()
 
 
+class BatchFolderDialog(QFileDialog):
+    def __init__(self, parent, directory):
+        super().__init__(parent, "选择批次文件夹", directory)
+        # Windows 原生目录选择器隐藏所有文件。
+        self.setOption(QFileDialog.DontUseNativeDialog)
+        self.setOption(QFileDialog.DontResolveSymlinks)
+        self.setFileMode(QFileDialog.Directory)
+        self.setOption(QFileDialog.ShowDirsOnly, False)
+        self.setNameFilter("图稿 (*.jpg *.jpeg *.png)")
+        self.setLabelText(QFileDialog.Accept, "选择文件夹")
+        self.setLabelText(QFileDialog.Reject, "取消")
+        self.preview = QLabel()
+        self.preview.setFixedSize(240, 260)
+        self.preview.setAlignment(Qt.AlignCenter)
+        grid = self.layout()
+        grid.addWidget(self.preview, 1, grid.columnCount())
+        self.currentChanged.connect(self.show_preview)
+        self.findChild(QTreeView).selectionModel().selectionChanged.connect(
+            lambda: QTimer.singleShot(0, self._keep_folder_selected))
+        self.directoryEntered.connect(self.show_preview)
+        self.show_preview(directory)
+        self.resize(920, 540)
+
+    def _keep_folder_selected(self):
+        # Qt 的列表和详细视图共用选择模型。预览文件后仍允许确认当前目录。
+        paths = self.selectedFiles()
+        if paths and Path(paths[0]).is_file():
+            self.findChild(QTreeView).clearSelection()
+            self.findChild(QLineEdit, "fileNameEdit").clear()
+
+    def show_preview(self, path):
+        if Path(path).suffix.lower() not in SUPPORTED_EXTS or not Path(path).is_file():
+            self.preview.setText("单击图稿查看预览")
+            return
+        reader = QImageReader(path)
+        reader.setAutoTransform(True)
+        size = reader.size()
+        if size.isValid():
+            reader.setScaledSize(size.scaled(230, 230, Qt.KeepAspectRatio))
+            image = reader.read()
+            if not image.isNull():
+                self.preview.setPixmap(QPixmap.fromImage(image))
+                return
+        self.preview.setText("无法预览这张图稿")
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -1628,9 +1676,13 @@ class MainWindow(QMainWindow):
         row1 = QHBoxLayout()
         row1.setSpacing(8)
         self.btn_choose = QPushButton("选择批次文件夹")
+        self.btn_choose.setToolTip("查看文件夹中的图稿，确认后用该文件夹替换当前批次")
         self.btn_choose.clicked.connect(self.choose_folder)
+        self.btn_choose.setToolTip("左键选择批次文件夹，右键打开带图稿预览的选择窗口")
+        self.btn_choose.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.btn_choose.customContextMenuRequested.connect(self.choose_folder_with_preview)
         self.btn_choose_files = QPushButton("选择图稿文件")
-        self.btn_choose_files.setToolTip("单选或多选 JPG/PNG 图稿；在文件对话框中按 Ctrl+A 可全选当前文件夹内的图稿")
+        self.btn_choose_files.setToolTip("选择 JPG/PNG 图稿追加到当前批次，再点击「开始排版」一起重排。已添加的图稿请双击清单中的「数量」修改张数。")
         self.btn_choose_files.clicked.connect(self.choose_files)
         self.edit_path = QLineEdit()
         self.edit_path.setReadOnly(True)
@@ -1795,7 +1847,7 @@ class MainWindow(QMainWindow):
         self.art_table.setColumnWidth(4, 56)
         self.art_table.setColumnWidth(5, 100)
         self.art_table.setToolTip(
-            "双击「数量」可修改补图数量；双击其它列删除：补图移除该组补图块；原图会从批次移除，需重新排版")
+            "双击「数量」修改张数，双击其它列可移除整组。修改普通图稿后需重新排版。")
         self.art_table.cellDoubleClicked.connect(self._on_art_double_clicked)
         left_layout.addWidget(self.art_table, 1)
         left.setMinimumWidth(300)
@@ -2009,9 +2061,14 @@ class MainWindow(QMainWindow):
         folder = QFileDialog.getExistingDirectory(
             self, "选择批次文件夹", self._selection_dir("batch_dir"),
             QFileDialog.ShowDirsOnly | QFileDialog.DontResolveSymlinks)
-        if not folder:
-            return
-        self.load_folder(folder)
+        if folder:
+            self.load_folder(folder)
+
+    def choose_folder_with_preview(self):
+        dialog = BatchFolderDialog(self, self._selection_dir("batch_dir"))
+        if dialog.exec_() and dialog.selectedFiles():
+            self.load_folder(dialog.selectedFiles()[0])
+        dialog.deleteLater()
 
     def load_folder(self, folder: str):
         try:
@@ -2037,22 +2094,47 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "无法排版",
                                 "所选文件中没有 JPG/PNG 图稿，请重新选择。")
             return
+        current = self.scan_result
+        originals = current.items if current else []
         unique: List[Path] = []
-        seen = set()
+        seen = {item.path.resolve() for item in originals}
         for path in valid:
             key = path.resolve()
             if key not in seen:
                 seen.add(key)
                 unique.append(key)
+        if not unique:
+            self.lbl_status.setText("所选图稿已在当前批次中，双击清单中的「数量」可修改张数。")
+            return
         unique.sort(key=lambda p: natural_key(p.name))
         scan = scan_files(unique, label="手动选择", source="来自手动选择")
         if skipped:
             scan.warnings.append("已忽略 %d 个非 JPG/PNG 文件。" % skipped)
         if not scan.items:
             QMessageBox.warning(self, "读取失败",
-                                "所选图稿都无法读取，详见提示信息。")
+                                "\n".join(scan.warnings[:5]))
+            return
+        dialog = ArtworkQuantityDialog(scan.items, self)
+        if dialog.exec_() != QDialog.Accepted:
             return
         self._remember_selection_dir("artwork_dir", scan.items[0].path.parent)
+        ignored = len(files) - len(scan.items)
+        first = max((item.index for item in originals), default=0) + 1
+        copies = []
+        for item, qty in zip(scan.items, dialog.quantities):
+            copies.extend(self._expand_clones(item, qty, first + len(copies)))
+        added = len(copies)
+        scan.items = copies
+        scan.folder_note = f"手动选择 {added} 张，跳过 {ignored} 个文件"
+        if originals:
+            total = len(originals) + added
+            scan = ScanResult(current.folder, originals + scan.items, None,
+                              f"原有 {len(originals)} 张，追加 {added} 张，共 {total} 张",
+                              current.warnings + scan.warnings)
+            self._load_scan(scan, f"{current.folder}（含追加图稿，共 {total} 张）", append=True)
+            note = f"，跳过 {ignored} 个重复或无效文件" if ignored else ""
+            self.lbl_status.setText(f"已追加 {added} 张{note}，共 {total} 张，点击「开始排版」一起重排")
+            return
         dirs = {p.parent for p in unique}
         if len(dirs) == 1:
             label = "%s（手动选择 %d 张）" % (next(iter(dirs)), len(scan.items))
@@ -2060,12 +2142,16 @@ class MainWindow(QMainWindow):
             label = "手动选择 %d 张（来自 %d 个文件夹）" % (len(scan.items), len(dirs))
         self._load_scan(scan, label)
 
-    def _load_scan(self, scan: ScanResult, path_label: str):
+    def _load_scan(self, scan: ScanResult, path_label: str, *, append=False):
+        self.btn_optimize.hide()
+        if append:
+            self._collect_fillers()
+        else:
+            self._pending_fillers = []
+            self._fillers_use_tail = False
         self.scan_result = scan
         self.layout_result = None
         self.export_result = None
-        self._pending_fillers = []
-        self._fillers_use_tail = False
         self.canvas.set_layout(None)
         self.btn_select_printed.setChecked(False)
         self.btn_select_printed.setEnabled(False)
@@ -2100,7 +2186,7 @@ class MainWindow(QMainWindow):
         return "　".join(parts)
 
     def _populate_art_table(self, layout: Optional[LayoutResult] = None):
-        """刷新左侧图稿清单；补图按文件聚合成一行，数量列显示该文件排入张数。"""
+        """普通图稿和补图分别按文件汇总，保留每张的排版编号。"""
         scan = self.scan_result
         originals = list(scan.items) if scan is not None else []
         packed_counter: Counter = Counter()
@@ -2114,22 +2200,21 @@ class MainWindow(QMainWindow):
                        round(it.actual_h_cm, 2))
                 filler_groups.setdefault(key, []).append(it)
 
-        # 行数据：原图逐张一行；补图按文件聚合一行（label/indices/路径/尺寸/规格/数量/尺寸异常）
+        original_groups = {}
+        for item in originals:
+            original_groups.setdefault(item.path, []).append(item)
         rows = []
-        for it in originals:
-            rows.append((str(it.index), [it.index], it.path, it.filename,
-                         "%.1f×%.1f" % (it.actual_w_cm * 10, it.actual_h_cm * 10),
-                         it.named_text, 1, False, it.excluded,
-                         it.mismatch, it.mismatch_detail))
-        for group in filler_groups.values():
-            first = group[0]
-            indices = [i.index for i in group]
-            lo, hi = min(indices), max(indices)
-            label = str(lo) if lo == hi else "%d~%d" % (lo, hi)
-            rows.append((label, indices, first.path, first.filename,
-                         "%.1f×%.1f" % (first.actual_w_cm * 10, first.actual_h_cm * 10),
-                         first.named_text, len(group), True, False,
-                         first.mismatch, first.mismatch_detail))
+        for is_filler, groups in ((False, original_groups), (True, filler_groups)):
+            for group in groups.values():
+                first = group[0]
+                indices = [i.index for i in group]
+                label = str(first.index)
+                if len(indices) > 1:
+                    label += f"~{indices[-1]}" if indices[-1] - first.index == len(indices) - 1 else "…"
+                rows.append((label, indices, first.path, first.filename,
+                             "%.1f×%.1f" % (first.actual_w_cm * 10, first.actual_h_cm * 10),
+                             first.named_text, len(group), is_filler, first.excluded,
+                             first.mismatch, first.mismatch_detail))
 
         table = self.art_table
         table.setRowCount(len(rows))
@@ -2150,13 +2235,17 @@ class MainWindow(QMainWindow):
                     status, color = "补图·已排入", "#1e7d32"
             elif excluded:
                 status, color = "已排除", "#7a8595"
-                excluded_n += 1
-            elif packed_counter.get(indices[0], 0) > 0:
-                status, color = "已排入", "#1e7d32"
-                packed_n += 1
+                excluded_n += qty
             else:
-                status, color = "未排入", "#c0392b"
-                unplaced_n += 1
+                placed = sum(packed_counter[idx] for idx in indices)
+                packed_n += placed
+                unplaced_n += qty - placed
+                if placed == qty:
+                    status, color = "已排入", "#1e7d32"
+                elif placed:
+                    status, color = f"已排 {placed}/{qty}", "#b26a00"
+                else:
+                    status, color = "未排入", "#c0392b"
             values = [label, filename, size_text, named_text, str(qty), status]
             for col, val in enumerate(values):
                 cell = QTableWidgetItem(val)
@@ -2164,6 +2253,9 @@ class MainWindow(QMainWindow):
                     cell.setData(Qt.UserRole, indices[0])
                     cell.setData(Qt.UserRole + 1, is_filler)
                     cell.setData(Qt.UserRole + 2, indices)
+                    cell.setToolTip("编号：" + "、".join(map(str, indices)))
+                if col == 4:
+                    cell.setToolTip("双击修改数量（1～999 张）")
                 if col == 1:
                     cell.setToolTip(str(path))
                 if col == 2:
@@ -2223,7 +2315,9 @@ class MainWindow(QMainWindow):
             % (template.filename, new_qty, placed))
 
     def _on_art_double_clicked(self, row: int, col: int):
-        """双击图稿清单：数量列修改补图数量；其它列删除（补图移除该组，原图移出批次）。"""
+        """双击数量修改张数，双击其它列确认移除整组。"""
+        if not self.btn_choose_files.isEnabled():
+            return
         cell = self.art_table.item(row, 0)
         if cell is None:
             return
@@ -2263,26 +2357,32 @@ class MainWindow(QMainWindow):
         item = next((i for i in scan.items if i.index == index), None)
         if item is None:
             return
-        if QMessageBox.question(
-                self, "移除图稿",
-                "从当前批次移除图稿「%s」？\n"
-                "原文件不会删除；移除后需要重新排版。" % item.filename,
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
-            return
-        # 保留已上传的补图，重新排版后自动重新插入。
-        saved_fillers = []
-        if layout is not None and layout.filler_indices:
-            filler_ids = set(layout.filler_indices)
-            saved_fillers = [i for i in layout.items if i.index in filler_ids]
-        remaining = [i for i in scan.items if i.index != index]
-        new_scan = ScanResult(scan.folder, remaining, None,
-                              "已从图稿清单移除 1 张", list(scan.warnings))
-        self._load_scan(new_scan, self.edit_path.text() + "（已移除 1 张）")
-        self._pending_fillers = saved_fillers
-        self.lbl_status.setText(
-            "已移除「%s」，剩余 %d 张；点击「开始排版」重新排版%s"
-            % (item.filename, len(remaining),
-               "（补图会自动重新插入）" if saved_fillers else ""))
+        if col == 4:
+            qty, ok = QInputDialog.getInt(
+                self, "图稿数量", f"「{item.filename}」共排多少张？修改后需重新排版。",
+                len(indices), 1, 999)
+            if not ok or qty == len(indices):
+                return
+            note = f"「{item.filename}」已调整为 {qty} 张"
+        else:
+            if QMessageBox.question(
+                    self, "移除图稿",
+                    f"从当前批次移除「{item.filename}」共 {len(indices)} 张？\n"
+                    "原文件不会删除，移除后需要重新排版。",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                return
+            qty = 0
+            note = f"已移除「{item.filename}」共 {len(indices)} 张"
+
+        # 保留其它图稿的编号，新增副本沿用批次最大编号往后分配。
+        removed = set(indices[qty:])
+        items = [i for i in scan.items if i.index not in removed]
+        if qty > len(indices):
+            first = max(i.index for i in items) + 1
+            items.extend(self._expand_clones(item, qty - len(indices), first))
+        updated = ScanResult(scan.folder, items, None, note, list(scan.warnings))
+        self._load_scan(updated, f"{scan.folder}（共 {len(items)} 张）", append=True)
+        self.lbl_status.setText(f"{note}，批次共 {len(items)} 张，点击「开始排版」重新排版")
 
     def _show_report_placeholder(self):
         self._set_report_html(
@@ -2714,7 +2814,7 @@ class MainWindow(QMainWindow):
         items = [i for i in scan.items if not i.excluded]
         if not items:
             return
-        qty_dlg = FillerQuantityDialog(items, self)
+        qty_dlg = ArtworkQuantityDialog(items, self, filler=True)
         if qty_dlg.exec_() != QDialog.Accepted:
             return
         quantities = qty_dlg.quantities
