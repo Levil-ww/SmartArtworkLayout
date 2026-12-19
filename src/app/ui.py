@@ -915,52 +915,6 @@ class MismatchDialog(QDialog):
         self.accept()
 
 
-class DetailDialog(QDialog):
-    """完整排版明细（比左侧报表更宽，便于核对）。"""
-
-    def __init__(self, layout: LayoutResult, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("排版明细")
-        self.resize(1180, 640)
-        v = QVBoxLayout(self)
-        tip = QLabel("坐标原点在卷面左上角；尺寸为放置后的含出血尺寸；↻ 表示旋转 90°。")
-        tip.setStyleSheet("color:#5b6676;")
-        v.addWidget(tip)
-        table = QTableWidget(0, 8)
-        table.setHorizontalHeaderLabels(
-            ["编号", "卷", "X(mm)", "Y(mm)", "放置尺寸(mm)", "旋转", "实际尺寸(mm)", "文件名"])
-        table.verticalHeader().setVisible(False)
-        table.setEditTriggers(QTableWidget.NoEditTriggers)
-        table.setSelectionBehavior(QTableWidget.SelectRows)
-        table.setWordWrap(False)
-        rows = []
-        for r in layout.rolls:
-            for p in r.placements_sorted():
-                rows.append((p, r))
-        table.setRowCount(len(rows))
-        widths = [55, 45, 70, 70, 120, 60, 120, 600]
-        for i, w in enumerate(widths):
-            table.setColumnWidth(i, w)
-        for row, (p, r) in enumerate(rows):
-            values = [str(p.item.index), str(r.index), "%.2f" % (p.x_cm * 10), "%.2f" % (p.y_cm * 10),
-                      "%.1f×%.1f" % (p.w_cm * 10, p.h_cm * 10), "90°" if p.rotated else "0°",
-                      "%.1f×%.1f%s" % (p.item.actual_w_cm * 10, p.item.actual_h_cm * 10,
-                                       "（已修正）" if p.item.size_override else ""),
-                      ("[补图] " if p.item.index in layout.filler_indices else "") + p.item.filename]
-            for col, val in enumerate(values):
-                cell = QTableWidgetItem(val)
-                if col == 7:
-                    cell.setToolTip(p.item.filename)
-                table.setItem(row, col, cell)
-        v.addWidget(table, 1)
-        btns = QHBoxLayout()
-        btns.addStretch(1)
-        close = QPushButton("关闭")
-        close.clicked.connect(self.accept)
-        btns.addWidget(close)
-        v.addLayout(btns)
-
-
 class FillerRemoveDialog(QDialog):
     """列出当前排版中的补图，供用户选择性删除。"""
 
@@ -2351,7 +2305,6 @@ class MainWindow(QMainWindow):
         self.btn_select_printed.setChecked(False)
         self.btn_select_printed.setEnabled(False)
         self.btn_export.setEnabled(False)
-        self.btn_detail.setEnabled(False)
         self.chk_combos.setChecked(False)
         self.chk_combos.setEnabled(False)
         self.btn_leftover.setEnabled(False)
@@ -2860,7 +2813,6 @@ class MainWindow(QMainWindow):
         self.btn_select_printed.setChecked(False)
         self.btn_select_printed.setEnabled(bool(layout.packed_count))
         self.btn_export.setEnabled(bool(layout.packed_count))
-        self.btn_detail.setEnabled(True)
         self.chk_combos.setEnabled(bool(layout.packed_count))
         self.btn_leftover.setEnabled(bool(layout.packed_count))
         self.btn_fill.setEnabled(_can_upload_fillers(layout))
@@ -3547,11 +3499,6 @@ class MainWindow(QMainWindow):
         # 自动跳到卷首，让视图正好只显示实际用布的那一段
         self.scroll.verticalScrollBar().setValue(0)
         self.scroll.horizontalScrollBar().setValue(0)
-
-    def show_detail(self):
-        if self.layout_result is None:
-            return
-        DetailDialog(self.layout_result, self).exec_()
 
     def _save_roll_width(self):
         text = self.combo_width.currentText().strip()
