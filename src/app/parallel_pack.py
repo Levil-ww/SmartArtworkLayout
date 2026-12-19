@@ -103,13 +103,19 @@ def _page_budgets(scan, width: float, length: float, cpsat_cutting: bool):
     return (45.0, 80.0, 15.0)
 
 
-def _prepare_rounds(channel, scan, order, width, length, gap, stop):
+def _needs_extra_rounds(saved):
+    # High-utilization repeats usually finish before consuming the extra rounds.
+    return saved is not None and len(saved.rolls) == 1 and saved.overall_utilization < 0.97
+
+
+def _prepare_rounds(channel, scan, order, width, length, gap, stop, extended=False):
     """Only prepare independent shuffles. The main worker still decides when to stop."""
     from .anytime import _round_scan
     ordered = _ordered_scan(scan, order)
     budgets = _page_budgets(ordered, width, length, True)
     build = _make_build_fn(True, True)
-    for index in range(1, 4 if budgets[1] == 20 else 3):
+    count = 3 if budgets[1] == 20 else (4 if extended else 2)
+    for index in range(1, count + 1):
         if stop.is_set():
             break
         try:
@@ -137,6 +143,7 @@ def _ready_round(channel, index, budget, scan, width, length, gap):
 
 # A second application window must not double the extra strip work.
 _strip_slot = threading.Lock()
+_extra_round_slot = threading.Lock()
 
 
 def _strip_variants(scan):
@@ -315,6 +322,7 @@ def run_parallel_best(ctx, scan, width, length, gap, single_roll, page_mode,
             channels = {}
     # Wait until the initial CPU-intensive phase has finished before starting
     # speculative work. Keep these processes under the parent's cancellation scope.
+    extended = False
     round_channels = {}
     helpers = []
     if (page_mode and not single_roll and cpsat_cutting and not ENABLE_DETERMINISTIC
@@ -323,7 +331,7 @@ def run_parallel_best(ctx, scan, width, length, gap, single_roll, page_mode,
         try:
             for order in ORDERS:
                 if order in orders:
-                    round_channels[order] = ctx.Queue(3)
+                    round_channels[order] = ctx.Queue(4)
         except (OSError, RuntimeError, TypeError):
             for channel in round_channels.values():
                 channel.close()
@@ -335,7 +343,12 @@ def run_parallel_best(ctx, scan, width, length, gap, single_roll, page_mode,
             channels['连续长卷'] = ctx.Queue(2)
         except (OSError, RuntimeError, TypeError):
             pass
-    launch_at = time.monotonic() + 120
+    # Four short rounds can take ~90 s. Start in time for the first deep
+    # result, but stagger extra work across windows.
+    saved = getattr(early, 'saved', None)
+    short_rounds = (bool(round_channels) and _needs_extra_rounds(saved)
+                    and _page_budgets(scan, width, length, True)[1] == 15)
+    launch_at = time.monotonic() + (75 if short_rounds else 120)
     # Three 45 s starts and six 20 s passes can still improve the multi-page cut.
     # Preserve that opportunity when prefetch shortens the ordinary searches.
     strip_until = time.monotonic() + 260
@@ -391,18 +404,31 @@ def run_parallel_best(ctx, scan, width, length, gap, single_roll, page_mode,
                         _strip_slot.release()
             if round_channels and time.monotonic() >= launch_at:
                 launch_at = float('inf')
+                # Let at most one window precompute the third and fourth short
+                # rounds. No new processes, and the normal stopping rule still applies.
+                if short_rounds:
+                    extended = _extra_round_slot.acquire(blocking=False)
+                    short_rounds = False
+                    if not extended:
+                        launch_at = time.monotonic() + 45
+                        continue
                 for order, channel in round_channels.items():
                     if parents[orders.index(order)] not in active:
                         continue
                     try:
                         proc = ctx.Process(target=_prepare_rounds,
-                                           args=(channel, scan, order, width, length, gap, mp_stop))
+                                           args=(channel, scan, order, width, length, gap, mp_stop, extended))
                         proc.start()
                         helpers.append(proc)
                     except (OSError, RuntimeError, TypeError):
                         continue
             if early is not None and preview is not None:
-                early.offer(preview)
+                seed = early.preferred(preview)
+                if len(seed.rolls) > 1 and finalists is not None:
+                    ranked = sorted(valid_results.items(), key=lambda pair: quality_key(pair[1], False))
+                    early.offer_pool(scan, seed, ranked[1:])
+                else:
+                    early.offer(seed)
             for parent in wait(list(active), timeout=min(0.2, remaining)):
                 proc = active[parent]
                 try:
@@ -433,6 +459,8 @@ def run_parallel_best(ctx, scan, width, length, gap, single_roll, page_mode,
                     parent.close()
     finally:
         mp_stop.set()
+        if extended:
+            _extra_round_slot.release()
         if strip_worker is not None:
             try:
                 if strip_worker.is_alive():

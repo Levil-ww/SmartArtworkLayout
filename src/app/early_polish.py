@@ -1,5 +1,6 @@
 """Refine independent candidates while automatic layout search runs."""
 import os
+import threading
 import time
 from dataclasses import replace
 
@@ -71,6 +72,40 @@ class HistoryPolish:
         self.proc = self.reader = None
 
 
+# A competing finish uses several processes. Other windows keep the normal
+# final pass when the slot is busy, without queuing behind this window.
+_page_slot = threading.Lock()
+
+
+def _page_key(seed):
+    if seed is None:
+        return None
+    return (seed.rolls, seed.roll_width_cm, seed.roll_length_cm, seed.gap_cm,
+            seed.polish_passes, seed.page_mode, seed.single_roll, seed.pattern_source)
+
+
+class _PageFinish:
+    def __init__(self, scan, seed, finalists):
+        from .parallel_pack import _alternate, polish_competing
+        self.key = (_page_key(seed), _page_key(_alternate(seed, finalists)))
+        self.stop = threading.Event()
+        self.output = None
+
+        def run():
+            try:
+                self.output = polish_competing(scan, seed, self.stop, finalists=finalists)
+            except Exception:
+                # A failed speculative run falls back to the normal final pass.
+                self.output = None
+
+        self.thread = threading.Thread(target=run, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.stop.set()
+        self.thread.join()
+
+
 class EarlyPolish:
     def __init__(self, ctx, gap, seconds, chain):
         self.ctx = ctx
@@ -79,8 +114,69 @@ class EarlyPolish:
         self.chain = chain
         self.seed = self.proc = self.reader = None
         # Leave the CPU-intensive opening rounds alone.
+        self.saved = self.pages = self._last_preview = self._preferred = None
         self.ready_at = time.monotonic() + 90
+        self.pages_at = time.monotonic() + 185
         self.enabled = (os.cpu_count() or 1) >= 16 and not ctx.current_process().daemon
+
+    def preferred(self, preview):
+        from .layout_history import _quality
+        if self.saved is None:
+            return preview
+        if preview is not self._last_preview:
+            self._last_preview = preview
+            self._preferred = self.saved if _quality(self.saved) <= _quality(preview) else preview
+        return self._preferred
+
+    def offer_pool(self, scan, seed, finalists):
+        from .packer import ENABLE_DETERMINISTIC
+        from .parallel_pack import _alternate
+        if (not self.enabled or ENABLE_DETERMINISTIC or time.monotonic() < self.pages_at
+                or seed.unplaced or seed.pattern_source or seed.filler_indices or not seed.page_mode
+                or seed.single_roll or len(seed.rolls) < 2 or seed.packed_count > 180):
+            return
+        if self.pages is not None:
+            if self.pages.key == (_page_key(seed), _page_key(_alternate(seed, finalists))):
+                return
+            self._close_pages()
+        if _page_slot.acquire(blocking=False):
+            try:
+                self.pages = _PageFinish(scan, seed, finalists)
+            except Exception:
+                _page_slot.release()
+                self.pages_at = float('inf')
+
+    def _close_pages(self):
+        if self.pages is not None:
+            try:
+                self.pages.close()
+            finally:
+                self.pages = None
+                _page_slot.release()
+
+    def take_pages(self, scan, winner, stop, finalists):
+        from .layout_history import _valid_complete, _quality
+        from .parallel_pack import _alternate
+        job = self.pages
+        if job is None:
+            return None
+        try:
+            if job.key != (_page_key(winner), _page_key(_alternate(winner, finalists))):
+                return None
+            while job.thread.is_alive() and not stop.is_set():
+                job.thread.join(.1)
+            out = job.output
+            if stop.is_set() or out is None or not _valid_complete(
+                    scan, out, winner.roll_width_cm, winner.roll_length_cm, self.gap):
+                return None
+            if _quality(out) >= _quality(winner):
+                if out.polish_passes > winner.polish_passes and out.rolls == winner.rolls:
+                    return replace(winner, polish_passes=out.polish_passes)
+                return winner
+            return replace(out, elapsed_sec=winner.elapsed_sec,
+                           warnings=list(dict.fromkeys(winner.warnings + out.warnings)))
+        finally:
+            self._close_pages()
 
     def offer(self, seed):
         if not self.enabled or seed is self.seed or time.monotonic() < self.ready_at:
@@ -131,6 +227,7 @@ class EarlyPolish:
             self.close()
 
     def close(self):
+        self._close_pages()
         if self.proc is not None:
             if self.proc.is_alive():
                 self.proc.terminate()

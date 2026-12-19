@@ -167,7 +167,9 @@ def _polish_final(scan: ScanResult, result: LayoutResult, gap_cm: float, stop_ev
             if result.pattern_source or not result.page_mode or result.unplaced:
                 return result
             emit('正在比较候选布局并优化末两页空隙…')
-            polished = polish_competing(scan, result, stop_event, finalists=finalists)
+            polished = early.take_pages(scan, result, stop_event, finalists) if early else None
+            if polished is None:
+                polished = polish_competing(scan, result, stop_event, finalists=finalists)
             if not stop_event.is_set() and not polished.filler_indices:
                 from .page_compact import refine_auto
                 emit('正在压紧图稿，减少页内空白…')
@@ -322,8 +324,11 @@ class ParallelLayoutWorker(QThread):
 
     def __init__(self, scan: ScanResult, width_cm: float, length_cm: float,
                  gap_cm: float, single_roll: bool = False,
-                 page_mode: bool = False, cpsat_cutting: bool = False):
+                 page_mode: bool = False, cpsat_cutting: bool = False, *,
+                 force_search: bool = False):
         super().__init__()
+        self.force_search = force_search
+        self.reused_history = False
         self.scan = scan
         self.width_cm = width_cm
         self.length_cm = length_cm
@@ -348,7 +353,6 @@ class ParallelLayoutWorker(QThread):
         pump = threading.Thread(target=self._pump_progress, daemon=True)
         early = EarlyPolish(self._ctx, self.gap_cm, _POLISH_BUDGET_SEC, _POLISH_CHAIN_BUDGET_SEC)
         history = HistoryPolish(self._ctx)
-        pump.start()
         _diag_log("parallel worker run start")
         try:
             try:
@@ -363,13 +367,20 @@ class ParallelLayoutWorker(QThread):
                 saved = load_complete(self.scan, history_key, self.width_cm,
                                       self.length_cm, self.gap_cm)
                 if saved is not None:
+                    if not self.force_search and saved.overall_utilization >= 0.97:
+                        self.reused_history = True
+                        _diag_log("verified history reused packed=%d" % saved.packed_count)
+                        self.done.emit(saved)
+                        return
                     self.preview.emit(saved)
+                    early.saved = saved
                     history.start(saved)
 
             def preview(layout):
                 if saved is None or _quality(layout) < _quality(saved):
                     self.preview.emit(layout)
 
+            pump.start()
             orders = search_orders(self.scan, self.page_mode, self.single_roll)
             self.progress.emit('%d 种方案并行排版，取较优方案…' % len(orders))
             finalists = []
@@ -407,7 +418,8 @@ class ParallelLayoutWorker(QThread):
             history.close()
             early.close()
             self._pump_stop.set()
-            pump.join(1.0)
+            if pump.is_alive():
+                pump.join(1.0)
 
 
 class ReferenceImportWorker(QThread):
@@ -1716,6 +1728,14 @@ class MainWindow(QMainWindow):
         self.btn_start.setObjectName("primary")
         self.btn_start.setMinimumWidth(96)
         self.btn_start.clicked.connect(self.start_layout)
+        self.btn_optimize = QPushButton("继续优化")
+        self.btn_optimize.setToolTip("重新搜索并与历史方案比较，保留较优结果")
+        self.btn_optimize.clicked.connect(lambda: self.start_layout(force_search=True))
+        self.btn_optimize.hide()
+        for signal in (self.combo_width.currentTextChanged, self.spin_length.valueChanged,
+                       self.spin_gap.valueChanged, self.combo_mode.currentTextChanged,
+                       self.chk_cpsat.toggled, self.combo_budget.currentTextChanged):
+            signal.connect(self.btn_optimize.hide)
         self.btn_export = QPushButton("导出 TIFF…")
         self.btn_export.setMinimumWidth(104)
         self.btn_export.setEnabled(False)
@@ -1724,6 +1744,7 @@ class MainWindow(QMainWindow):
         self.btn_new.setMinimumWidth(82)
         self.btn_new.clicked.connect(self.open_new_window)
         row2.addWidget(self.btn_start)
+        row2.addWidget(self.btn_optimize)
         row2.addWidget(self.btn_export)
         row2.addWidget(self.btn_new)
         root.addLayout(row2)
@@ -2360,7 +2381,13 @@ class MainWindow(QMainWindow):
         QMessageBox.critical(self, "参考模板生成失败", message)
 
     # ---------------- 排版 ----------------
-    def start_layout(self):
+    def _collect_fillers(self):
+        if self.layout_result is not None:
+            filler_ids = set(self.layout_result.filler_indices)
+            self._pending_fillers = [i for i in self.layout_result.items
+                                     if i.index in filler_ids]
+
+    def start_layout(self, *, force_search: bool = False):
         if self.layout_worker is not None and self.layout_worker.isRunning():
             return
         if self.scan_result is None:
@@ -2379,13 +2406,10 @@ class MainWindow(QMainWindow):
             apply_exclusion(self.scan_result, False)
 
         self._layout_started_at = monotonic()
+        self.btn_optimize.hide()
         self.lbl_layout_stat.clear()
         # 重新排版时保留已上传的补图，排版完成后自动重新插入（补图只填空档，不参与重排）。
-        self._pending_fillers = []
-        if self.layout_result is not None and self.layout_result.filler_indices:
-            filler_ids = set(self.layout_result.filler_indices)
-            self._pending_fillers = [i for i in self.layout_result.items
-                                     if i.index in filler_ids]
+        self._collect_fillers()
 
         width = _parse_width_cm(self.combo_width.currentText())
         length = self.spin_length.value() / 10.0
@@ -2424,7 +2448,8 @@ class MainWindow(QMainWindow):
             self.layout_worker = ParallelLayoutWorker(
                 scan, width, length, gap,
                 single_roll=not page_mode, page_mode=page_mode,
-                cpsat_cutting=self.chk_cpsat.isChecked())
+                cpsat_cutting=self.chk_cpsat.isChecked(),
+                force_search=force_search or bool(self._oversized))
         else:
             self.layout_worker = LayoutWorker(scan, width, length, gap, budget,
                                               single_roll=not page_mode, continuous=continuous,
@@ -2461,15 +2486,18 @@ class MainWindow(QMainWindow):
         self._pending_fillers = []
         if not fillers:
             self._layout_done(layout)
-            return
-        next_index = max((i.index for i in layout.items), default=0) + 1
-        for offset, item in enumerate(fillers):
-            item.index = next_index + offset
-        result = add_fillers(layout, fillers, allow_tail=self._fillers_use_tail)
-        self._layout_done(result)
-        self.lbl_status.setText(
-            "排版完成，已重新插入补图 %d/%d 张（卷内空档优先，原图位置未变）"
-            % (result.filler_packed_count, len(fillers)))
+        else:
+            next_index = max((i.index for i in layout.items), default=0) + 1
+            for offset, item in enumerate(fillers):
+                item.index = next_index + offset
+            result = add_fillers(layout, fillers, allow_tail=self._fillers_use_tail)
+            self._layout_done(result)
+            self.lbl_status.setText(
+                "排版完成，已重新插入补图 %d/%d 张（卷内空档优先，原图位置未变）"
+                % (result.filler_packed_count, len(fillers)))
+        if getattr(self.sender(), "reused_history", False):
+            self.btn_optimize.show()
+            self.lbl_status.setText(self.lbl_status.text().replace("排版完成", "已复用历史方案", 1))
 
     def _layout_done(self, layout: LayoutResult, post_checks: bool = True):
         self._set_busy(False)
@@ -3027,6 +3055,7 @@ class MainWindow(QMainWindow):
         self.btn_fill.setEnabled(not busy and _can_upload_fillers(self.layout_result))
         self.btn_remove_fill.setEnabled(not busy and self.layout_result is not None and bool(self.layout_result.filler_indices))
         self.btn_start.setEnabled(not busy)
+        self.btn_optimize.setEnabled(not busy)
         self.btn_reference.setEnabled(not busy and self.scan_result is not None)
         self.btn_select_printed.setEnabled(not busy and self.layout_result is not None and bool(self.layout_result.packed_count))
         if busy:
