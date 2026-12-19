@@ -3618,14 +3618,14 @@ class MainWindow(QMainWindow):
         self.export_worker.start()
 
     def _export_slice_done(self, result: ExportResult):
-        self._export_done(result, "节选导出完成", "选中图稿已导出",
-                          "文件仅包含选中的图稿；未选图稿未写入，所有选中图稿均完整保留。")
+        self._finish_export_dialog(result, "节选导出完成", "选中图稿已导出",
+                                   "文件仅包含选中的图稿；未选图稿未写入，所有选中图稿均完整保留。")
 
     def _export_remaining_done(self, result: ExportResult):
-        self._export_done(result, "剩余图稿导出完成", "剩余图稿已导出",
-                          "文件仅包含未选中的剩余图稿；已选图稿未写入，所有剩余图稿均完整保留。")
+        self._finish_export_dialog(result, "剩余图稿导出完成", "剩余图稿已导出",
+                                   "文件仅包含未选中的剩余图稿；已选图稿未写入，所有剩余图稿均完整保留。")
 
-    def _export_done(self, result, title: str, summary: str, note: str):
+    def _finish_export_dialog(self, result, title: str, summary: str, note: str):
         self._set_busy(False)
         self.progress.setVisible(False)
         self.btn_cancel.setVisible(False)
