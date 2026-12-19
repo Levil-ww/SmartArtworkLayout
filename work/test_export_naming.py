@@ -180,6 +180,29 @@ def test_remaining_group_info_skips_selected_images(tmp_path):
     assert total_mm == pytest.approx(260.0)
 
 
+def test_remaining_export_ignores_selected_images(tmp_path):
+    """已选图稿即使跨在剩余段边界上，导出剩余时也不得误报「图稿跨越」。"""
+    layout = manual_layout(tmp_path)
+    sel = {3}
+    # 图 3（10～20cm）跨越剩余段边界 12cm，导出剩余前必须先剔除它。
+    segments = [(1, 5, 12), (1, 18, 32), (1, 40, 45)]
+    remaining = {p.item.index for r in layout.rolls for p in r.placements
+                 if p.item.index not in sel}
+    assert remaining == {1, 2, 4, 5, 6}
+
+    result = export_layout_bands(
+        layout, segments, tmp_path / 'rest', compression='none',
+        selected_indices=remaining)
+
+    assert len(result.files) == 1
+    exported = result.files[0]
+    assert exported.height_px == (round(7 * PX_PER_CM) + round(14 * PX_PER_CM)
+                                  + round(5 * PX_PER_CM))
+    pixels = tifffile.imread(exported.path)
+    # 已选的图 3（蓝色）不应出现在剩余导出里。
+    assert not ((pixels == [0, 0, 255]).all(axis=2)).any()
+
+
 def test_layout_bands_concatenate_across_pages(tmp_path):
     """跨页导出：各页横带按页序首尾相接成一张连续 TIFF。"""
     layout = layout_for(tmp_path, True, 2)

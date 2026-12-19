@@ -3569,13 +3569,19 @@ class MainWindow(QMainWindow):
         if out_base is None:
             return
         compression = ("lzw", "none", "zip")[self.combo_comp.currentIndex()]
+        # 剩余段边界只按未选图稿的上下缘计算，已选图稿可能正好跨在边界上；
+        # 导出前先剔除已选图稿，否则切缝校验会误报「图稿跨越」。
+        sel = set(self.canvas.selected_printed)
+        remaining = {p.item.index for r in self.layout_result.rolls
+                     for p in r.placements if p.item.index not in sel}
         self._set_busy(True, "正在导出剩余图稿（合并后 %.0f mm）…" % total_mm)
         self.progress.setVisible(True)
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
         self.btn_cancel.setVisible(True)
         self.export_worker = ExportSliceWorker(
-            self.layout_result, segments, out_base, compression)
+            self.layout_result, segments, out_base, compression,
+            selected_indices=remaining)
         self.export_worker.progress.connect(self._export_progress)
         self.export_worker.done.connect(self._export_remaining_done)
         self.export_worker.failed.connect(self._export_failed)
