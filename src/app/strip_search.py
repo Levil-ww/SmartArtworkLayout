@@ -495,18 +495,28 @@ def _rebuild_blocks(seq, width, attempts, seed, expired, wide=False, targeted=Fa
     height = _drop(seq, width)[0]
     measure = _edge_weights if targeted == "edge" else _gap_weights
     weights = measure(seq, width) if targeted else []
+    # Only contiguous, size-sorted removals can be repeated without consuming
+    # random numbers. Track both traversal directions until a layout changes.
+    tried = set()
+    reverse = False
     for step in range(attempts):
         if expired():
             break
         if step % 2:
             seq = seq[::-1]
             weights.reverse()
+            reverse = not reverse
         start = rng.randrange(len(seq))
         size = rng.randint(6, 13) if wide else rng.randint(3, 7)
         if step % 3:
             if weights and sum(weights):
                 center = rng.choices(range(len(seq)), weights)[0]
                 start = max(0, center - rng.randrange(size))
+            if step % 4 and not targeted:
+                key = reverse, start, min(size, len(seq) - start)
+                if key in tried:
+                    continue
+                tried.add(key)
             group = seq[start:start+size]
             base = seq[:start] + seq[start+size:]
         else:
@@ -524,6 +534,7 @@ def _rebuild_blocks(seq, width, attempts, seed, expired, wide=False, targeted=Fa
             if not base:
                 break
         if base:
+            tried.clear()
             seq = base
             if targeted:
                 weights = measure(seq, width)
