@@ -22,7 +22,8 @@ try:
 except ImportError:
     _preload_cp_model = None
 
-from PyQt5.QtCore import QRectF, QSize, Qt, QThread, QTimer, QUrl, QSettings, pyqtSignal
+from PyQt5.QtCore import (QPoint, QRect, QRectF, QSize, Qt, QThread, QTimer,
+                          QUrl, QSettings, pyqtSignal)
 from PyQt5.QtGui import (
     QColor,
     QDesktopServices,
@@ -35,6 +36,7 @@ from PyQt5.QtGui import (
     QPixmap,
 )
 from PyQt5.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -45,6 +47,7 @@ from PyQt5.QtWidgets import (
     QHeaderView,
     QInputDialog,
     QLabel,
+    QLayout,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
@@ -63,6 +66,7 @@ from PyQt5.QtWidgets import (
     QTreeView,
     QVBoxLayout,
     QWidget,
+    QWidgetItem,
 )
 
 from . import __version__
@@ -119,6 +123,138 @@ def _fmt_elapsed(seconds: float) -> str:
 
 def _fmt_util(v: float) -> str:
     return "%.1f%%" % (v * 100)
+
+
+class ToolbarLayout(QLayout):
+    """预览工具条布局：左段按钮左对齐、右段按钮右对齐。
+
+    宽度足够时左右两段排在同一行（右段贴右边）；宽度不足时右段整体
+    折到下一行并保持右对齐，按钮文字始终按完整宽度显示。
+    """
+
+    def __init__(self, parent=None, h_spacing=6, v_spacing=6):
+        super().__init__(parent)
+        self._left = []
+        self._right = []
+        self._h_spacing = h_spacing
+        self._v_spacing = v_spacing
+
+    def addItem(self, item):
+        self._left.append(item)
+
+    def add_right(self, widget):
+        """加入右对齐分组（按加入顺序从左到右排列）。"""
+        self.addChildWidget(widget)
+        self._right.append(QWidgetItem(widget))
+
+    def count(self):
+        return len(self._left) + len(self._right)
+
+    def itemAt(self, index):
+        if 0 <= index < len(self._left):
+            return self._left[index]
+        index -= len(self._left)
+        if 0 <= index < len(self._right):
+            return self._right[index]
+        return None
+
+    def takeAt(self, index):
+        if 0 <= index < len(self._left):
+            return self._left.pop(index)
+        index -= len(self._left)
+        if 0 <= index < len(self._right):
+            return self._right.pop(index)
+        return None
+
+    def expandingDirections(self):
+        return Qt.Orientations(Qt.Orientation(0))
+
+    def hasHeightForWidth(self):
+        return True
+
+    def heightForWidth(self, width):
+        return self._do_layout(QRect(0, 0, width, 0), test_only=True)
+
+    def setGeometry(self, rect):
+        super().setGeometry(rect)
+        self._do_layout(rect, test_only=False)
+
+    def sizeHint(self):
+        margins = self.contentsMargins()
+        items = self._left + self._right
+        spacing = self._h_spacing * max(0, len(items) - 1)
+        width = sum(item.sizeHint().width() for item in items) + spacing
+        height = max((item.sizeHint().height() for item in items), default=0)
+        return QSize(width + margins.left() + margins.right(),
+                     height + margins.top() + margins.bottom())
+
+    def minimumSize(self):
+        size = QSize()
+        for item in self._left + self._right:
+            size = size.expandedTo(item.minimumSize())
+        margins = self.contentsMargins()
+        return size + QSize(margins.left() + margins.right(),
+                            margins.top() + margins.bottom())
+
+    def _wrap_lines(self, items, width):
+        """按可用宽度把一组按钮拆成若干行，返回 [(按钮列表, 行宽), ...]。"""
+        lines = []
+        current, current_w = [], 0
+        for item in items:
+            w = item.sizeHint().width()
+            if current and current_w + self._h_spacing + w > width:
+                lines.append((current, current_w))
+                current, current_w = [], 0
+            current_w += (self._h_spacing if current else 0) + w
+            current.append(item)
+        if current:
+            lines.append((current, current_w))
+        return lines
+
+    def _do_layout(self, rect, test_only):
+        margins = self.contentsMargins()
+        area = rect.adjusted(margins.left(), margins.top(),
+                             -margins.right(), -margins.bottom())
+        width = max(0, area.width())
+        left_lines = self._wrap_lines(self._left, width)
+        right_lines = self._wrap_lines(self._right, width)
+
+        # 左右两段都能各自排成一行且并排放得下时，右段贴右边
+        single_row = (
+            len(left_lines) <= 1 and len(right_lines) <= 1
+            and (not left_lines or not right_lines
+                 or left_lines[0][1] + self._h_spacing + right_lines[0][1] <= width))
+
+        rows = []
+        if single_row:
+            segments = []
+            if left_lines:
+                segments.append((area.x(), left_lines[0][0]))
+            if right_lines:
+                segments.append((area.x() + width - right_lines[0][1], right_lines[0][0]))
+            if segments:
+                rows.append(segments)
+        else:
+            for items, line_w in left_lines:
+                rows.append([(area.x(), items)])
+            for items, line_w in right_lines:
+                rows.append([(max(area.x(), area.x() + width - line_w), items)])
+
+        y = area.y()
+        for segments in rows:
+            row_height = 0
+            for x, items in segments:
+                cursor = x
+                for item in items:
+                    hint = item.sizeHint()
+                    if not test_only:
+                        item.setGeometry(QRect(QPoint(cursor, y), hint))
+                    cursor += hint.width() + self._h_spacing
+                    row_height = max(row_height, hint.height())
+            y += row_height + self._v_spacing
+        if rows:
+            y -= self._v_spacing
+        return y - rect.y() + margins.bottom()
 
 
 def _cluster_bands(hits):
@@ -976,7 +1112,6 @@ class ArtworkQuantityDialog(QDialog):
     def __init__(self, items: List[ImageItem], parent=None, *, filler=False):
         super().__init__(parent)
         self.setWindowTitle("补图数量" if filler else "图稿数量")
-        self.resize(580, 360)
         self._spins: List[QSpinBox] = []
         v = QVBoxLayout(self)
         tip = QLabel("每个文件可设置 1～999 张。"
@@ -1024,6 +1159,31 @@ class ArtworkQuantityDialog(QDialog):
         btns.addWidget(b_cancel)
         btns.addWidget(b_ok)
         v.addLayout(btns)
+        self._fit_to_content(table, items)
+
+    def _fit_to_content(self, table: QTableWidget, items: List[ImageItem]):
+        """按文件名长度与行数自适应窗口大小：内容完整显示，行少时不留大片空白。"""
+        metrics = QFontMetrics(table.font())
+        name_w = max((metrics.horizontalAdvance(it.filename) for it in items), default=0) + 28
+        margins = self.layout().contentsMargins()
+        screen = QApplication.primaryScreen().availableGeometry()
+
+        # 文件名列按内容加宽（上限 640px，超长名称仍可通过悬停查看完整路径）
+        fixed_w = 110 + 90 + 80
+        chrome_w = 2 * table.frameWidth() + 4
+        max_table_w = int(screen.width() * 0.9) - margins.left() - margins.right()
+        name_w = min(max(name_w, 220), 640, max(220, max_table_w - fixed_w - chrome_w))
+
+        # 高度按实际行数计算，行数过多时限制在屏幕内并显示滚动条
+        row_h = table.verticalHeader().defaultSectionSize()
+        content_h = max(table.horizontalHeader().height(), 28) + row_h * len(items) \
+            + 2 * table.frameWidth()
+        max_table_h = max(160, int(screen.height() * 0.55))
+        scroll_w = table.verticalScrollBar().sizeHint().width() if content_h > max_table_h else 0
+
+        table.setMinimumWidth(name_w + fixed_w + chrome_w + scroll_w)
+        table.setFixedHeight(min(content_h, max_table_h))
+        self.adjustSize()
 
     @property
     def quantities(self) -> List[int]:
@@ -2021,59 +2181,62 @@ class MainWindow(QMainWindow):
         card_layout.setContentsMargins(6, 6, 6, 6)
         card_layout.setSpacing(6)
 
-        zoom_row = QHBoxLayout()
-        zoom_row.setSpacing(6)
+        # 预览工具条：左侧「选区 / 导出」按钮左对齐，
+        # 右侧「尾料节选 / 组合分段 / 适应窗口」靠右；变窄时右组折到下一行
+        toolbar = QFrame()
+        toolbar.setObjectName("previewToolbar")
+        toolbar.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
+        toolbar_layout = ToolbarLayout(toolbar, h_spacing=6, v_spacing=6)
+        toolbar_layout.setContentsMargins(8, 6, 8, 6)
+
         self.btn_select_printed = QPushButton('选择图稿')
         self.btn_select_printed.setObjectName('selectMode')
         self.btn_select_printed.setToolTip('选择已打印图稿：开启后在预览中拖动可一次框选多张图稿；单击可切换单张')
         self.btn_select_printed.setCheckable(True)
         self.btn_select_printed.setEnabled(False)
         self.btn_select_printed.toggled.connect(self._select_printed_mode)
-        zoom_row.addWidget(self.btn_select_printed)
+        toolbar_layout.addWidget(self.btn_select_printed)
         self.btn_remove_printed = QPushButton('删除图稿（0）')
         self.btn_remove_printed.setToolTip('删除本次排版中选中的已打印图稿')
         self.btn_remove_printed.setEnabled(False)
         self.btn_remove_printed.clicked.connect(self.remove_printed)
-        zoom_row.addWidget(self.btn_remove_printed)
-        self.btn_export_sel = QPushButton('导出选中图稿…')
+        toolbar_layout.addWidget(self.btn_remove_printed)
+        self.btn_export_sel = QPushButton('导出选中…')
         self.btn_export_sel.setToolTip(
             '只把框选的图稿导出为 TIFF，未选图稿不会写入；'
             '选中的多段图稿会按顺序合并成一张，中间未选区域被跳过，每张选中图稿均完整导出')
         self.btn_export_sel.setEnabled(False)
         self.btn_export_sel.clicked.connect(self.export_selected_group)
-        zoom_row.addWidget(self.btn_export_sel)
-        self.btn_export_rest = QPushButton('导出剩余图稿…')
+        toolbar_layout.addWidget(self.btn_export_sel)
+        self.btn_export_rest = QPushButton('导出剩余…')
         self.btn_export_rest.setToolTip(
             '把未选中的图稿按顺序合并成一张连续 TIFF（跨页也按页序拼接），'
             '打印到新的一整卷布上；已选图稿不会写入')
         self.btn_export_rest.setEnabled(False)
         self.btn_export_rest.clicked.connect(self.export_remaining_artworks)
-        zoom_row.addWidget(self.btn_export_rest)
-        zoom_row.addStretch(1)
-        self.btn_fit = QPushButton("适应窗口")
-        self.btn_fit.setToolTip("按实际用布长度适应视图（卷尾未用空白不计入）")
-        self.btn_fit.clicked.connect(self._fit_preview)
-        zoom_row.addWidget(self.btn_fit)
-        self.btn_detail = QPushButton("明细…")
-        self.btn_detail.setToolTip("查看每张图稿的放置坐标与尺寸")
-        self.btn_detail.setEnabled(False)
-        self.btn_detail.clicked.connect(self.show_detail)
-        zoom_row.addWidget(self.btn_detail)
-        self.chk_combos = QCheckBox("组合分段")
-        self.chk_combos.setToolTip(
-            "在预览中显示可整幅横切的组合分界线和每个组合的用布长度；"
-            "组合之间可以裁开，单独打印")
-        self.chk_combos.setEnabled(False)
-        self.chk_combos.toggled.connect(self._toggle_combinations)
-        zoom_row.addWidget(self.chk_combos)
+        toolbar_layout.addWidget(self.btn_export_rest)
         self.btn_leftover = QPushButton("尾料节选…")
         self.btn_leftover.setToolTip(
             "勾选任意组合（可不连续），按所选总长合并成一张 TIFF，"
             "用来打印到卷尾或其他批次剩余的尾料上")
         self.btn_leftover.setEnabled(False)
         self.btn_leftover.clicked.connect(self.open_leftover_dialog)
-        zoom_row.addWidget(self.btn_leftover)
-        card_layout.addLayout(zoom_row)
+        toolbar_layout.add_right(self.btn_leftover)
+        self.chk_combos = QPushButton("组合分段")
+        self.chk_combos.setObjectName("toolToggle")
+        self.chk_combos.setToolTip(
+            "在预览中显示可整幅横切的组合分界线和每个组合的用布长度；"
+            "组合之间可以裁开，单独打印")
+        self.chk_combos.setCheckable(True)
+        self.chk_combos.setEnabled(False)
+        self.chk_combos.toggled.connect(self._toggle_combinations)
+        toolbar_layout.add_right(self.chk_combos)
+        self.btn_fit = QPushButton("适应窗口")
+        self.btn_fit.setToolTip("按实际用布长度适应视图（卷尾未用空白不计入）")
+        self.btn_fit.clicked.connect(self._fit_preview)
+        toolbar_layout.add_right(self.btn_fit)
+
+        card_layout.addWidget(toolbar)
 
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(False)
@@ -2160,6 +2323,12 @@ class MainWindow(QMainWindow):
                                border-bottom:1px solid #dfe4ec; padding:5px 6px; font-weight:bold; }
         QTextBrowser { background:#ffffff; border:1px solid #e0e5ec; border-radius:6px; padding:6px 8px; }
         QFrame#previewCard { background:#ffffff; border:1px solid #e0e5ec; border-radius:6px; }
+        QFrame#previewToolbar { background:#f7f9fc; border:1px solid #e8edf5; border-radius:6px; }
+        QFrame#previewToolbar QPushButton { padding:4px 12px; min-height:22px; }
+        QFrame#previewToolbar QPushButton#toolToggle:checked { background:#e8f0fe;
+                                                              border-color:#9bb8e4; color:#1d4ed8;
+                                                              font-weight:bold; }
+        QFrame#previewToolbar QPushButton#toolToggle:checked:hover { background:#dbe8fb; }
         QLineEdit { background:#ffffff; border:1px solid #cfd6e0; border-radius:4px; padding:5px 8px; }
         QComboBox, QDoubleSpinBox { background:#ffffff; border:1px solid #cfd6e0; border-radius:4px;
                                     padding:3px 6px; min-height:22px; }
@@ -3267,18 +3436,9 @@ class MainWindow(QMainWindow):
         info = self._selection_group_info()
         span_ok = bool(info) and info[0] != "multi"
         self._sel_export_span = (info[0], info[1]) if span_ok else None
-        if span_ok:
-            length_mm = sum(b - a for a, b in info[1]) * 10.0
-            self.btn_export_sel.setText('导出选中（用布 %.0f mm）…' % length_mm)
-        else:
-            self.btn_export_sel.setText('导出选中图稿…')
         self.btn_export_sel.setEnabled(bool(span_ok) and self.canvas.select_printed_mode)
         rest = self._remaining_group_info()
         self._rest_export_info = rest
-        if rest:
-            self.btn_export_rest.setText('导出剩余（用布 %.0f mm）…' % rest[2])
-        else:
-            self.btn_export_rest.setText('导出剩余图稿…')
         self.btn_export_rest.setEnabled(bool(rest) and self.canvas.select_printed_mode)
         if self.canvas.select_printed_mode:
             self._update_select_hint()

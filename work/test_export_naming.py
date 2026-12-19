@@ -121,7 +121,7 @@ def test_manual_selection_exports_only_selected_images_and_full_length(tmp_path)
     window._update_select_hint = lambda: None
     MainWindow._printed_selection_changed(window, 1)
     assert window.btn_export_sel.enabled
-    assert '100 mm' in window.btn_export_sel.text
+    assert '合并导出长 100 mm' in window.lbl_status.text
     assert '仅导出选中图稿' in window.lbl_status.text
 
     result = export_roll_bands(
