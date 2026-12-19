@@ -368,45 +368,125 @@ def _plan_range_segments(roll: RollLayout, s0: int, s1: int,
     return segs
 
 
-def export_roll_slice(layout: LayoutResult, roll_index: int,
-                      start_cm: float, end_cm: float, out_base: Path,
+def _stack_bands(bands):
+    """把若干横带按给定顺序首尾相接，返回 (合成卷, 总行数)。
+
+    bands 为 [(卷, 起点 cm, 终点 cm), ...]，可来自不同卷/页（卷宽须一致）；
+    图稿保持原横向位置，纵向坐标按各带依次上移；带内宽高仍按
+    round(尺寸×PX) 直接换算，避免两段相减产生非等比误差。
+    """
+    first = bands[0][0]
+    pieces: List[Placement] = []
+    total_rows = 0
+    for roll, start_cm, end_cm in bands:
+        if abs(roll.width_cm - first.width_cm) > 0.01:
+            raise ValueError("多卷/多页的卷宽不一致，无法合并导出。")
+        band_rows = max(1, int(round((end_cm - start_cm) * PX_PER_CM)))
+        picked = []
+        for p in roll.placements:
+            if p.bottom_cm <= start_cm + 1e-6 or p.y_cm >= end_cm - 1e-6:
+                continue
+            y_rel = max(0, int(round((p.y_cm - start_cm) * PX_PER_CM)))
+            th = int(round(p.h_cm * PX_PER_CM))
+            picked.append((p, y_rel, th))
+            band_rows = max(band_rows, y_rel + th)
+        for p, y_rel, th in picked:
+            pieces.append(Placement(
+                item=p.item, x_cm=p.x_cm,
+                y_cm=(total_rows + y_rel) / PX_PER_CM,
+                w_cm=p.w_cm, h_cm=th / PX_PER_CM, rotated=p.rotated))
+        total_rows += band_rows
+    stacked = RollLayout(first.index, first.width_cm, first.max_length_cm, pieces,
+                         used_length_cm=total_rows / PX_PER_CM)
+    return stacked, total_rows
+
+
+def _resolve_bands(layout: LayoutResult, bands, selected_indices):
+    """把 [(卷号, 起点 cm, 终点 cm), ...] 解析为 [(卷, 起点, 终点), ...]。
+
+    selected_indices 指定时先剔除未选图稿再校验切缝——未选图稿不输出，
+    即使跨越边界也不影响导出。
+    """
+    filtered: dict = {}
+    resolved = []
+    for roll_index, start_cm, end_cm in bands:
+        start_cm = float(start_cm)
+        end_cm = float(end_cm)
+        if end_cm - start_cm <= 1e-6:
+            continue
+        if roll_index not in filtered:
+            roll = next((r for r in layout.rolls if r.index == roll_index), None)
+            if roll is None:
+                raise ValueError("找不到第 %d 卷，无法节选导出。" % roll_index)
+            kept = [p for p in roll.placements
+                    if selected_indices is None or p.item.index in selected_indices]
+            if not kept:
+                raise ValueError("第 %d 卷没有可导出的图稿。" % roll_index)
+            filtered[roll_index] = RollLayout(
+                roll.index, roll.width_cm, roll.max_length_cm, kept,
+                used_length_cm=roll.used_length_cm)
+        roll = filtered[roll_index]
+        # 用原始厘米坐标校验切缝：像素行换算会带来 <0.01mm 的往返误差，
+        # 不能拿换算后的 y 去和 1e-6 cm 的容差比较。
+        for cut_cm in (start_cm, end_cm):
+            for p in roll.placements:
+                if p.y_cm + 1e-4 < cut_cm < p.bottom_cm - 1e-4:
+                    raise ValueError(
+                        "节选边界 %.1f mm 处有图稿跨越，不能截断图稿，请重新选择导出范围。"
+                        % (cut_cm * 10.0))
+        resolved.append((roll, start_cm, end_cm))
+    if not resolved:
+        raise ValueError("节选长度过短，无法导出。")
+    return resolved
+
+
+def export_roll_bands(layout: LayoutResult, roll_index: int,
+                      bands: List[Tuple[float, float]], out_base: Path,
                       compression: str = "lzw",
                       max_file_bytes: int = MAX_FILE_BYTES,
                       progress: Optional[Callable[[float, str], None]] = None,
                       cancel: Optional[Callable[[], bool]] = None,
                       selected_indices: Optional[Set[int]] = None) -> ExportResult:
-    """只导出某一卷 [start_cm, end_cm) 这一段（尾料节选打印）。
+    """把某一卷的若干横带按顺序拼成一张 TIFF 导出。
 
-    selected_indices 指定时仅渲染这些图稿，未选图稿一律留白；图稿保持原
-    横向位置与相对纵向位置。文件过大需要分段时同样只允许在空档处切开。
-    横向仍按整卷宽输出。
+    bands 为 [(start_cm, end_cm), ...]，按输出顺序首尾相接，横带之间可以
+    跳过未选区域（例如只想要第 1、4 个组合，中间两段不导出）。用于尾料
+    节选的多组合拼版和自由框选多段图稿合并导出；文件过大需要分段时同样
+    只允许在不压图稿的空档处切开，横向仍按整卷宽输出。
     """
-    roll = next((r for r in layout.rolls if r.index == roll_index), None)
-    if roll is None:
-        raise ValueError("找不到第 %d 卷，无法节选导出。" % roll_index)
-    if selected_indices is not None:
-        roll = RollLayout(
-            roll.index, roll.width_cm, roll.max_length_cm,
-            [p for p in roll.placements if p.item.index in selected_indices],
-            used_length_cm=roll.used_length_cm)
-    if not roll.placements:
-        raise ValueError("第 %d 卷没有可导出的图稿。" % roll_index)
+    resolved = _resolve_bands(
+        layout, [(roll_index, a, b) for a, b in bands], selected_indices)
+    return _export_resolved(resolved, out_base, compression, max_file_bytes,
+                            progress, cancel)
 
+
+def export_layout_bands(layout: LayoutResult, bands, out_base: Path,
+                        compression: str = "lzw",
+                        max_file_bytes: int = MAX_FILE_BYTES,
+                        progress: Optional[Callable[[float, str], None]] = None,
+                        cancel: Optional[Callable[[], bool]] = None,
+                        selected_indices: Optional[Set[int]] = None) -> ExportResult:
+    """把多卷/多页的横带按顺序拼成一张 TIFF 导出。
+
+    bands 为 [(roll_index, start_cm, end_cm), ...]；用于「导出剩余图稿」：
+    未选图稿按卷/页顺序、纵向连续段合并成一张连续 TIFF。各卷卷宽须一致。
+    """
+    resolved = _resolve_bands(layout, bands, selected_indices)
+    return _export_resolved(resolved, out_base, compression, max_file_bytes,
+                            progress, cancel)
+
+
+def _export_resolved(bands, out_base: Path, compression: str,
+                     max_file_bytes: int,
+                     progress: Optional[Callable[[float, str], None]],
+                     cancel: Optional[Callable[[], bool]]) -> ExportResult:
+    """把已解析的横带拼接后流式写入 TIFF（含单文件大小分段）。"""
+    roll, used_rows = _stack_bands(bands)
     width_px = int(round(roll.width_cm * PX_PER_CM))
-    used_rows = _roll_used_rows(roll)
-    s0 = max(0, int(round(start_cm * PX_PER_CM)))
-    # 终点向上取整，避免分别换算图稿宽高时的舍入误差裁掉最后一行。
-    s1 = min(used_rows, int(math.ceil(end_cm * PX_PER_CM)))
+    s0 = 0
+    s1 = used_rows
     if s1 - s0 < 1:
         raise ValueError("节选长度过短，无法导出。")
-    # 用原始厘米坐标校验切缝：像素行换算会带来 <0.01mm 的往返误差，
-    # 不能拿换算后的 y 去和 1e-6 cm 的容差比较。
-    for cut_cm in (start_cm, end_cm):
-        for p in roll.placements:
-            if p.y_cm + 1e-4 < cut_cm < p.bottom_cm - 1e-4:
-                raise ValueError(
-                    "节选边界 %.1f mm 处有图稿跨越，不能截断图稿，请重新选择导出范围。"
-                    % (cut_cm * 10.0))
 
     row_bytes = width_px * 3
     max_rows = max(1, int((max_file_bytes - 2_000_000) // row_bytes))
@@ -421,8 +501,7 @@ def export_roll_slice(layout: LayoutResult, roll_index: int,
         out_base = out_base.with_suffix("")
     out_base.parent.mkdir(parents=True, exist_ok=True)
 
-    slice_placements = [p for p in roll.placements
-                        if p.bottom_cm > start_cm + 1e-6 and p.y_cm < end_cm - 1e-6]
+    slice_placements = list(roll.placements)
     missing: List[str] = []
     for p in slice_placements:
         if not p.item.content_sha256:
@@ -487,6 +566,24 @@ def export_roll_slice(layout: LayoutResult, roll_index: int,
             progress(min(done_rows / total_rows if total_rows else 1.0, 1.0),
                      "已完成节选第 %d 段" % si)
     return ExportResult(files=files, segments=segments, warnings=warnings)
+
+
+def export_roll_slice(layout: LayoutResult, roll_index: int,
+                      start_cm: float, end_cm: float, out_base: Path,
+                      compression: str = "lzw",
+                      max_file_bytes: int = MAX_FILE_BYTES,
+                      progress: Optional[Callable[[float, str], None]] = None,
+                      cancel: Optional[Callable[[], bool]] = None,
+                      selected_indices: Optional[Set[int]] = None) -> ExportResult:
+    """只导出某一卷 [start_cm, end_cm) 这一段（尾料节选打印）。
+
+    selected_indices 指定时仅渲染这些图稿，未选图稿一律留白；图稿保持原
+    横向位置与相对纵向位置。需要跨过未选区域拼接多段时用 export_roll_bands。
+    """
+    return export_roll_bands(layout, roll_index, [(start_cm, end_cm)], out_base,
+                             compression=compression, max_file_bytes=max_file_bytes,
+                             progress=progress, cancel=cancel,
+                             selected_indices=selected_indices)
 
 
 def export_layout(layout: LayoutResult, out_base: Path,

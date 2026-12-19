@@ -66,7 +66,8 @@ from PyQt5.QtWidgets import (
 )
 
 from . import __version__
-from .exporter import ExportCancelled, export_layout, export_roll_slice, image_to_srgb
+from .exporter import (ExportCancelled, export_layout, export_layout_bands,
+                       export_roll_bands, image_to_srgb)
 
 
 def _diag_log(msg: str) -> None:
@@ -118,6 +119,18 @@ def _fmt_elapsed(seconds: float) -> str:
 
 def _fmt_util(v: float) -> str:
     return "%.1f%%" % (v * 100)
+
+
+def _cluster_bands(hits):
+    """把图稿按纵向连续性合并成横带 [(起 cm, 止 cm), ...]。"""
+    hits = sorted(hits, key=lambda p: (p.y_cm, p.x_cm))
+    bands: List[List[float]] = []
+    for p in hits:
+        if bands and p.y_cm <= bands[-1][1] + 1e-6:
+            bands[-1][1] = max(bands[-1][1], p.bottom_cm)
+        else:
+            bands.append([p.y_cm, p.bottom_cm])
+    return [(a, b) for a, b in bands]
 
 
 def _parse_width_cm(text: str) -> float:
@@ -487,21 +500,19 @@ class ExportWorker(QThread):
 
 
 class ExportSliceWorker(QThread):
-    """后台导出某一卷的一段组合（尾料节选），避免界面卡死。"""
+    """后台导出若干横带合并后的 TIFF（尾料节选/框选组合/剩余图稿），避免界面卡死。"""
 
     progress = pyqtSignal(int, str)
     done = pyqtSignal(object)
     failed = pyqtSignal(str)
     cancelled = pyqtSignal()
 
-    def __init__(self, layout: LayoutResult, roll_index: int,
-                 start_cm: float, end_cm: float, out_base: Path,
+    def __init__(self, layout: LayoutResult, segments, out_base: Path,
                  compression: str, selected_indices=None):
         super().__init__()
         self.layout = layout
-        self.roll_index = roll_index
-        self.start_cm = start_cm
-        self.end_cm = end_cm
+        # segments: [(卷号, 起点 cm, 终点 cm), ...] 按输出顺序首尾相接
+        self.segments = [(int(r), float(a), float(b)) for r, a, b in segments]
         self.out_base = out_base
         self.compression = compression
         self.selected_indices = (set(selected_indices)
@@ -510,8 +521,8 @@ class ExportSliceWorker(QThread):
 
     def run(self):
         try:
-            result = export_roll_slice(
-                self.layout, self.roll_index, self.start_cm, self.end_cm,
+            result = export_layout_bands(
+                self.layout, self.segments,
                 self.out_base, compression=self.compression,
                 progress=lambda f, m: self.progress.emit(int(f * 100), m),
                 cancel=self.cancel_event.is_set,
@@ -528,17 +539,18 @@ class ExportSliceWorker(QThread):
 
 
 class LeftoverDialog(QDialog):
-    """尾料节选：把整版按整幅切缝拆成组合，选连续几段单独导出打印。
+    """尾料节选：把整版按整幅切缝拆成组合，勾选任意组合合并成一张 TIFF。
 
-    典型用法：30m 卷排一批用了 24m，还剩 6m；从下一批排版里选一段 6m
-    以内的组合，直接打印到余料上，不必为尾料另开一整卷。
+    典型用法：30m 卷排一批用了 24m，还剩 6m；从下一批排版里挑若干组合，
+    总长不超过 6m，合并后直接打印到余料上，不必为尾料另开一整卷。尾料
+    可以来自本卷，也可以是其他批次剩余下来的布料。
     """
 
     def __init__(self, layout: LayoutResult, canvas=None, batch_name: str = "",
                  default_dir: Optional[Path] = None, parent=None):
         super().__init__(parent)
         self.setWindowTitle("尾料节选（按组合裁切打印）")
-        self.resize(760, 580)
+        self.resize(780, 600)
         self.layout = layout
         self.canvas = canvas
         self.batch_name = batch_name or "排版"
@@ -548,8 +560,10 @@ class LeftoverDialog(QDialog):
 
         root = QVBoxLayout(self)
         tip = QLabel(
-            "整版已按「可整幅横切」的缝隙拆成若干组合。选择连续的组合，"
-            "即可把这一段单独导出，打印到卷尾剩下的布料上；组合边界不会剪断图稿。")
+            "整版已按「可整幅横切」的缝隙拆成若干组合。勾选任意组合（可以不连续），"
+            "所选组合会按顺序合并成一张 TIFF，用来打印到卷尾或其他批次剩余的尾料上；"
+            "未勾选的组合不导出，组合边界不会剪断图稿。剩下的组合可用「导出剩余组合…」"
+            "一键合并成另一张连续的 TIFF。")
         tip.setWordWrap(True)
         root.addWidget(tip)
 
@@ -610,6 +624,12 @@ class LeftoverDialog(QDialog):
         self.btn_close = QPushButton("关闭")
         self.btn_close.clicked.connect(self.reject)
         btns.addWidget(self.btn_close)
+        self.btn_export_rest = QPushButton("导出剩余组合…")
+        self.btn_export_rest.setToolTip(
+            "把未勾选的组合按顺序合并成一张连续的 TIFF，用来打印到新的一整卷布上")
+        self.btn_export_rest.setEnabled(False)
+        self.btn_export_rest.clicked.connect(self._export_rest)
+        btns.addWidget(self.btn_export_rest)
         self.btn_export = QPushButton("导出选中组合…")
         self.btn_export.setObjectName("primary")
         self.btn_export.clicked.connect(self._export)
@@ -634,6 +654,7 @@ class LeftoverDialog(QDialog):
         if not self._combos:
             self.lbl_summary.setText("这一卷没有可裁切的组合。")
             self.btn_export.setEnabled(False)
+            self.btn_export_rest.setEnabled(False)
             return
         # 默认选中从卷头开始、累计长度不超过可用余料的组合
         avail_mm = self.spin_available.value()
@@ -658,39 +679,47 @@ class LeftoverDialog(QDialog):
         return sorted({idx.row() for idx in model.selectedRows()})
 
     def _selection(self):
+        """返回 (rows, bands)：所选组合行号与对应的横带 [(起, 止), ...]。"""
         rows = self._selected_rows()
         if not rows or not self._combos:
             return None
-        contiguous = rows == list(range(rows[0], rows[-1] + 1))
-        start_cm = self._combos[rows[0]].start_cm
-        end_cm = self._combos[rows[-1]].end_cm
-        return rows, contiguous, start_cm, end_cm
+        bands = [(self._combos[i].start_cm, self._combos[i].end_cm) for i in rows]
+        return rows, bands
+
+    @staticmethod
+    def _segment_count(rows: List[int]) -> int:
+        """所选组合被拆成了几段连续组合。"""
+        count = 0
+        prev = None
+        for i in rows:
+            if prev is None or i != prev + 1:
+                count += 1
+            prev = i
+        return count
 
     def _update_summary(self):
         if not self._combos:
             self.lbl_summary.setText("这一卷没有可裁切的组合。")
             self.btn_export.setEnabled(False)
+            self.btn_export_rest.setEnabled(False)
             return
         sel = self._selection()
         avail_mm = self.spin_available.value()
+        self.btn_export_rest.setEnabled(
+            self.worker is None or not self.worker.isRunning())
         if sel is None:
-            self.lbl_summary.setText("请选择要打印的组合（按住 Shift 或拖动可连续多选）。")
+            self.lbl_summary.setText(
+                "请勾选要打印的组合：拖动可连续多选，按住 Ctrl 可点选不连续的组合。")
             self.btn_export.setEnabled(False)
             self._apply_highlight(None)
             return
-        rows, contiguous, start_cm, end_cm = sel
-        length_mm = (end_cm - start_cm) * 10.0
+        rows, bands = sel
+        length_mm = sum(b - a for a, b in bands) * 10.0
         count = sum(self._combos[i].count for i in rows)
-        self._apply_highlight((start_cm, end_cm))
-        if not contiguous:
-            self.lbl_summary.setText(
-                "已选组合不连续（共 %d 段）。尾料打印需要一段连续排版，请重新选择。"
-                % len(rows))
-            self.btn_export.setEnabled(False)
-            return
-        head = "已选 组合 %d～%d：用布 %.0f mm（%d 张）　可用余料 %.0f mm" % (
-            self._combos[rows[0]].index, self._combos[rows[-1]].index,
-            length_mm, count, avail_mm)
+        segments = self._segment_count(rows)
+        self._apply_highlight(bands)
+        head = "已选 %d 个组合（%d 段）：合并用布 %.0f mm（%d 张）　可用余料 %.0f mm" % (
+            len(rows), segments, length_mm, count, avail_mm)
         if length_mm > avail_mm + 1e-6:
             self.lbl_summary.setText(
                 "%s　超出 %.0f mm，请减少组合或调大可用余料。" % (head, length_mm - avail_mm))
@@ -699,30 +728,56 @@ class LeftoverDialog(QDialog):
             self.lbl_summary.setText("%s　剩余 %.0f mm，可直接导出打印。" % (head, avail_mm - length_mm))
             self.btn_export.setEnabled(True)
 
-    def _apply_highlight(self, span):
+    def _apply_highlight(self, bands):
         if self.canvas is None:
             return
         roll_index = self.combo_roll.currentData()
-        if span is None or roll_index is None:
+        if not bands or roll_index is None:
             self.canvas.set_highlight(None)
         else:
-            self.canvas.set_highlight(roll_index, span[0], span[1])
+            self.canvas.set_highlight(roll_index, spans=bands)
 
     def _clear_highlight(self):
         if self.canvas is not None:
             self.canvas.set_highlight(None)
 
     # ---------- 导出 ----------
+    def _suggest_name(self, prefix: str, rows: List[int], bands) -> str:
+        """按所选组合生成默认文件名：连续则用起止，多段则用段数与总长。"""
+        if self._segment_count(rows) <= 1:
+            return "%s-%s-%.0f~%.0fmm.tif" % (
+                self.batch_name, prefix, bands[0][0] * 10.0, bands[-1][1] * 10.0)
+        total_mm = sum(b - a for a, b in bands) * 10.0
+        return "%s-%s-%d段-%.0fmm.tif" % (
+            self.batch_name, prefix, self._segment_count(rows), total_mm)
     def _export(self):
         sel = self._selection()
         if sel is None:
             return
-        _rows, contiguous, start_cm, end_cm = sel
-        if not contiguous or self.worker is not None and self.worker.isRunning():
+        rows, bands = sel
+        self._start_export(bands, self._suggest_name("尾料", rows, bands))
+
+    def _export_rest(self):
+        """把未勾选的组合按顺序合并成一张 TIFF（打印到新的整卷布上）。
+
+        剩余组合首尾相接后同样是一段连续排版，总长等于各自长度之和，
+        不做可用余料校验——它通常比尾料长，用于新开一整卷打印。
+        """
+        if not self._combos:
+            return
+        selected = set(self._selected_rows())
+        rows = [i for i in range(len(self._combos)) if i not in selected]
+        if not rows:
+            QMessageBox.information(
+                self, "没有剩余组合", "已勾选全部组合，没有可导出的剩余组合。")
+            return
+        bands = [(self._combos[i].start_cm, self._combos[i].end_cm) for i in rows]
+        self._start_export(bands, self._suggest_name("剩余", rows, bands))
+
+    def _start_export(self, bands, default_name: str):
+        if self.worker is not None and self.worker.isRunning():
             return
         roll_index = self.combo_roll.currentData()
-        default_name = "%s-尾料-%.0f~%.0fmm.tif" % (
-            self.batch_name, start_cm * 10.0, end_cm * 10.0)
         path, _ = QFileDialog.getSaveFileName(
             self, "导出尾料节选 TIFF", str(self.default_dir / default_name),
             "TIFF 图像 (*.tif *.tiff)", options=QFileDialog.DontConfirmOverwrite)
@@ -739,9 +794,11 @@ class LeftoverDialog(QDialog):
         self.progress.setVisible(True)
         self.progress.setValue(0)
         self.btn_export.setEnabled(False)
+        self.btn_export_rest.setEnabled(False)
         self.btn_close.setEnabled(False)
-        self.worker = ExportSliceWorker(self.layout, roll_index, start_cm, end_cm,
-                                        out_base, compression)
+        self.worker = ExportSliceWorker(
+            self.layout, [(roll_index, a, b) for a, b in bands],
+            out_base, compression)
         self.worker.progress.connect(self._on_progress)
         self.worker.done.connect(self._on_done)
         self.worker.failed.connect(self._on_failed)
@@ -1246,7 +1303,7 @@ class PreviewCanvas(QWidget):
         self.select_printed_mode = False
         self.selected_printed = set()
         self.show_combinations = False          # 显示组合分界线与每段用布长
-        self.highlight_range = None             # (卷序号, 起点 cm, 终点 cm)
+        self.highlight_ranges = None            # (卷序号, [(起点 cm, 终点 cm), ...])
         self._rubber_origin = None   # 框选起点（画布坐标）
         self._rubber_current = None  # 框选终点（画布坐标）
         self._rubber_subtract = False
@@ -1319,13 +1376,17 @@ class PreviewCanvas(QWidget):
         self.show_combinations = bool(enabled)
         self.update()
 
-    def set_highlight(self, roll_index=None, start_cm=None, end_cm=None):
-        """高亮尾料节选将要导出的那一段。"""
-        if (roll_index is None or start_cm is None or end_cm is None
-                or end_cm <= start_cm):
-            self.highlight_range = None
+    def set_highlight(self, roll_index=None, start_cm=None, end_cm=None, spans=None):
+        """高亮尾料节选将要导出的组合（可多段，跳过未选区域）。"""
+        ranges: List[Tuple[float, float]] = []
+        if spans is not None:
+            ranges = [(float(a), float(b)) for a, b in spans if b - a > 1e-6]
+        elif start_cm is not None and end_cm is not None and end_cm > start_cm:
+            ranges = [(float(start_cm), float(end_cm))]
+        if roll_index is None or not ranges:
+            self.highlight_ranges = None
         else:
-            self.highlight_range = (int(roll_index), float(start_cm), float(end_cm))
+            self.highlight_ranges = (int(roll_index), ranges)
         self.update()
 
     # ---------- 缩放与平移 ----------
@@ -1536,11 +1597,11 @@ class PreviewCanvas(QWidget):
             p.fillRect(QRectF(x0, top, roll_w, used_h), QColor("#f0f4fb"))
 
             # 尾料节选高亮（先铺底色，图稿仍画在上面，避免遮挡花型判断）
-            if self.highlight_range and self.highlight_range[0] == roll.index:
-                _, hs, he = self.highlight_range
-                p.fillRect(QRectF(x0, top + hs * self.scale, roll_w,
-                                  max(1.0, (he - hs) * self.scale)),
-                           QColor(37, 99, 235, 38))
+            if self.highlight_ranges and self.highlight_ranges[0] == roll.index:
+                for hs, he in self.highlight_ranges[1]:
+                    p.fillRect(QRectF(x0, top + hs * self.scale, roll_w,
+                                      max(1.0, (he - hs) * self.scale)),
+                               QColor(37, 99, 235, 38))
 
             # 每 1m（1000mm）刻度：沿卷长方向竖向排布，文字放在右侧留白
             p.setFont(font_small)
@@ -1654,13 +1715,13 @@ class PreviewCanvas(QWidget):
                     p.setBrush(Qt.NoBrush)
                     p.setPen(QColor("#b91c1c"))
                     p.drawText(badge, Qt.AlignCenter, label)
-            if self.highlight_range and self.highlight_range[0] == roll.index:
-                _, hs, he = self.highlight_range
-                hr = QRectF(x0, top + hs * self.scale, roll_w,
-                            max(1.0, (he - hs) * self.scale))
+            if self.highlight_ranges and self.highlight_ranges[0] == roll.index:
                 p.setPen(QPen(QColor("#2563eb"), 2))
                 p.setBrush(Qt.NoBrush)
-                p.drawRect(hr)
+                for hs, he in self.highlight_ranges[1]:
+                    hr = QRectF(x0, top + hs * self.scale, roll_w,
+                                max(1.0, (he - hs) * self.scale))
+                    p.drawRect(hr)
 
             y = top + roll_h + self.ROLL_GAP
 
@@ -1779,7 +1840,8 @@ class MainWindow(QMainWindow):
         self._pending_fillers: List[ImageItem] = []
         self._oversized: List[ImageItem] = []
         self._fillers_use_tail = False
-        self._sel_export_span = None      # 当前框选可整段导出的 (卷号, 起点 cm, 终点 cm)
+        self._sel_export_span = None      # 当前框选可导出的 (卷号, [(起点 cm, 终点 cm), ...])
+        self._rest_export_info = None     # 未选图稿的合并导出信息 (segments, 张数, 总长 mm)
 
         self.setWindowTitle("图稿自动智能排版 v%s" % __version__)
         self.resize(1420, 920)
@@ -2022,10 +2084,17 @@ class MainWindow(QMainWindow):
         self.btn_export_sel = QPushButton('导出选中图稿…')
         self.btn_export_sel.setToolTip(
             '只把框选的图稿导出为 TIFF，未选图稿不会写入；'
-            '保留原横向位置和相对纵向位置，每张选中图稿均完整导出')
+            '选中的多段图稿会按顺序合并成一张，中间未选区域被跳过，每张选中图稿均完整导出')
         self.btn_export_sel.setEnabled(False)
         self.btn_export_sel.clicked.connect(self.export_selected_group)
         zoom_row.addWidget(self.btn_export_sel)
+        self.btn_export_rest = QPushButton('导出剩余图稿…')
+        self.btn_export_rest.setToolTip(
+            '把未选中的图稿按顺序合并成一张连续 TIFF（跨页也按页序拼接），'
+            '打印到新的一整卷布上；已选图稿不会写入')
+        self.btn_export_rest.setEnabled(False)
+        self.btn_export_rest.clicked.connect(self.export_remaining_artworks)
+        zoom_row.addWidget(self.btn_export_rest)
         zoom_row.addStretch(1)
         self.btn_fit = QPushButton("适应窗口")
         self.btn_fit.setToolTip("按实际用布长度适应视图（卷尾未用空白不计入）")
@@ -2045,7 +2114,8 @@ class MainWindow(QMainWindow):
         zoom_row.addWidget(self.chk_combos)
         self.btn_leftover = QPushButton("尾料节选…")
         self.btn_leftover.setToolTip(
-            "选择连续组合，按可用余料长度导出这一段 TIFF，用来打印到卷尾剩下的布料上")
+            "勾选任意组合（可不连续），按所选总长合并成一张 TIFF，"
+            "用来打印到卷尾或其他批次剩余的尾料上")
         self.btn_leftover.setEnabled(False)
         self.btn_leftover.clicked.connect(self.open_leftover_dialog)
         zoom_row.addWidget(self.btn_leftover)
@@ -3185,17 +3255,21 @@ class MainWindow(QMainWindow):
                 % len(self.canvas.selected_printed))
         info = self._selection_group_info()
         if info and info[0] != "multi":
-            _, y0, y1, _n = info
-            text += '　导出长 %.0f mm（仅含选中图稿）' % ((y1 - y0) * 10.0)
+            _, bands, _n = info
+            text += '　导出长 %.0f mm' % (sum(b - a for a, b in bands) * 10.0)
+            if len(bands) > 1:
+                text += '（%d 段合并）' % len(bands)
+            text += '（仅含选中图稿）'
         elif info:
             text += '　（跨卷/多页，无法整段导出）'
         self.select_hint.setText(text)
         self.select_hint.adjustSize()
 
     def _selection_group_info(self):
-        """按选中图稿计算导出段：卷号、最上缘、最下缘、选中张数。
+        """按选中图稿计算导出横带：卷号、[(起, 止), ...]、选中张数。
 
-        未选图稿不影响导出范围，也不会写入 TIFF。
+        纵向首尾相接的选中图稿合成一段；中间隔开未选图稿的部分单独成段，
+        导出时按顺序拼接，未选区域不写入 TIFF。
         返回 ("multi",) 表示选中图稿分布在不同卷/页，无法整段导出。
         """
         sel = self.canvas.selected_printed
@@ -3211,37 +3285,77 @@ class MainWindow(QMainWindow):
         if len(groups) > 1:
             return ("multi",)
         roll, hits = groups[0]
-        y0 = min(p.y_cm for p in hits)
-        y1 = max(p.bottom_cm for p in hits)
-        return roll.index, y0, y1, len(hits)
+        return roll.index, _cluster_bands(hits), len(hits)
+
+    def _remaining_group_info(self):
+        """未选图稿按卷/页顺序、纵向连续段合并后的导出信息。
+
+        返回 (segments, 张数, 总长 mm)，segments 为 [(卷号, 起 cm, 止 cm), ...]；
+        没有剩余图稿时返回 None。跨页时按页序拼接成一张连续 TIFF。
+        """
+        if self.layout_result is None:
+            return None
+        sel = self.canvas.selected_printed
+        segments = []
+        count = 0
+        for roll in self.layout_result.rolls:
+            hits = [p for p in roll.placements if p.item.index not in sel]
+            if not hits:
+                continue
+            count += len(hits)
+            segments.extend((roll.index, a, b) for a, b in _cluster_bands(hits))
+        if not segments:
+            return None
+        total_mm = sum(b - a for _, a, b in segments) * 10.0
+        return segments, count, total_mm
 
     def _printed_selection_changed(self, count: int):
         self.btn_remove_printed.setText('删除图稿（%d）' % count)
         self.btn_remove_printed.setEnabled(bool(count) and self.canvas.select_printed_mode)
         info = self._selection_group_info()
         span_ok = bool(info) and info[0] != "multi"
-        self._sel_export_span = (info[0], info[1], info[2]) if span_ok else None
+        self._sel_export_span = (info[0], info[1]) if span_ok else None
         if span_ok:
-            length_mm = (info[2] - info[1]) * 10.0
+            length_mm = sum(b - a for a, b in info[1]) * 10.0
             self.btn_export_sel.setText('导出选中（用布 %.0f mm）…' % length_mm)
         else:
             self.btn_export_sel.setText('导出选中图稿…')
         self.btn_export_sel.setEnabled(bool(span_ok) and self.canvas.select_printed_mode)
+        rest = self._remaining_group_info()
+        self._rest_export_info = rest
+        if rest:
+            self.btn_export_rest.setText('导出剩余（用布 %.0f mm）…' % rest[2])
+        else:
+            self.btn_export_rest.setText('导出剩余图稿…')
+        self.btn_export_rest.setEnabled(bool(rest) and self.canvas.select_printed_mode)
         if self.canvas.select_printed_mode:
             self._update_select_hint()
         if count and self.canvas.select_printed_mode:
             if span_ok:
+                _, bands, n = info
+                length_mm = sum(b - a for a, b in bands) * 10.0
+                merged = ('，%d 段合并成一张' % len(bands)) if len(bands) > 1 else ''
                 self.lbl_status.setText(
-                    '已选 %d 张，实际导出长 %.0f mm（%.0f～%.0f mm）；'
-                    '仅导出选中图稿，未选图稿不会包含。'
-                    % (info[3], (info[2] - info[1]) * 10.0,
-                       info[1] * 10.0, info[2] * 10.0))
+                    '已选 %d 张，合并导出长 %.0f mm%s；仅导出选中图稿，未选图稿不会包含。'
+                    % (n, length_mm, merged))
             elif info and info[0] == "multi":
                 self.lbl_status.setText(
                     '选中图稿分布在多卷/多页，无法整段导出；请只选同一卷内的一组图。')
 
+    def _ask_export_path(self, title: str, default_name: str):
+        default_path = self._default_output_dir() / default_name
+        path, _ = QFileDialog.getSaveFileName(
+            self, title, str(default_path),
+            "TIFF 图像 (*.tif *.tiff)", options=QFileDialog.DontConfirmOverwrite)
+        if not path:
+            return None
+        out_base = Path(path)
+        if out_base.suffix.lower() in (".tif", ".tiff"):
+            out_base = out_base.with_suffix("")
+        return out_base
+
     def export_selected_group(self):
-        """把框选的一组图稿按实际用布长度整幅导出，用于尾料打印。"""
+        """把框选的一组图稿按实际用布长度导出，多段时合并成一张 TIFF。"""
         if self.layout_result is None or self.scan_result is None:
             return
         if self.export_worker is not None and self.export_worker.isRunning():
@@ -3249,27 +3363,27 @@ class MainWindow(QMainWindow):
         info = self._selection_group_info()
         if not info or info[0] == "multi":
             return
-        roll_index, y0, y1, _count = info
+        roll_index, bands, _count = info
         selected_indices = self.canvas.selected_printed.copy()
+        total_mm = sum(b - a for a, b in bands) * 10.0
         batch_name = export_batch_name(self.scan_result.folder.name)
-        default_path = self._default_output_dir() / (
-            "%s-节选-%.0f~%.0fmm.tif" % (batch_name, y0 * 10.0, y1 * 10.0))
-        path, _ = QFileDialog.getSaveFileName(
-            self, "导出选中图稿 TIFF", str(default_path),
-            "TIFF 图像 (*.tif *.tiff)", options=QFileDialog.DontConfirmOverwrite)
-        if not path:
+        if len(bands) > 1:
+            default_name = "%s-节选-%d段-%.0fmm.tif" % (batch_name, len(bands), total_mm)
+        else:
+            default_name = "%s-节选-%.0f~%.0fmm.tif" % (
+                batch_name, bands[0][0] * 10.0, bands[0][1] * 10.0)
+        out_base = self._ask_export_path("导出选中图稿 TIFF", default_name)
+        if out_base is None:
             return
-        out_base = Path(path)
-        if out_base.suffix.lower() in (".tif", ".tiff"):
-            out_base = out_base.with_suffix("")
         compression = ("lzw", "none", "zip")[self.combo_comp.currentIndex()]
-        self._set_busy(True, "正在导出选中图稿（用布 %.0f mm）…" % ((y1 - y0) * 10.0))
+        self._set_busy(True, "正在导出选中图稿（合并后 %.0f mm）…" % total_mm)
         self.progress.setVisible(True)
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
         self.btn_cancel.setVisible(True)
         self.export_worker = ExportSliceWorker(
-            self.layout_result, roll_index, y0, y1, out_base, compression,
+            self.layout_result, [(roll_index, a, b) for a, b in bands],
+            out_base, compression,
             selected_indices=selected_indices)
         self.export_worker.progress.connect(self._export_progress)
         self.export_worker.done.connect(self._export_slice_done)
@@ -3277,7 +3391,50 @@ class MainWindow(QMainWindow):
         self.export_worker.cancelled.connect(self._export_cancelled)
         self.export_worker.start()
 
+    def export_remaining_artworks(self):
+        """把未选图稿按纵向连续段合并成一张连续 TIFF（跨页按页序拼接）。"""
+        if self.layout_result is None or self.scan_result is None:
+            return
+        if self.export_worker is not None and self.export_worker.isRunning():
+            return
+        info = self._remaining_group_info()
+        if not info:
+            return
+        segments, _count, total_mm = info
+        batch_name = export_batch_name(self.scan_result.folder.name)
+        if len(segments) == 1:
+            _, a, b = segments[0]
+            default_name = "%s-剩余-%.0f~%.0fmm.tif" % (
+                batch_name, a * 10.0, b * 10.0)
+        else:
+            default_name = "%s-剩余-%d段-%.0fmm.tif" % (
+                batch_name, len(segments), total_mm)
+        out_base = self._ask_export_path("导出剩余图稿 TIFF", default_name)
+        if out_base is None:
+            return
+        compression = ("lzw", "none", "zip")[self.combo_comp.currentIndex()]
+        self._set_busy(True, "正在导出剩余图稿（合并后 %.0f mm）…" % total_mm)
+        self.progress.setVisible(True)
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        self.btn_cancel.setVisible(True)
+        self.export_worker = ExportSliceWorker(
+            self.layout_result, segments, out_base, compression)
+        self.export_worker.progress.connect(self._export_progress)
+        self.export_worker.done.connect(self._export_remaining_done)
+        self.export_worker.failed.connect(self._export_failed)
+        self.export_worker.cancelled.connect(self._export_cancelled)
+        self.export_worker.start()
+
     def _export_slice_done(self, result: ExportResult):
+        self._export_done(result, "节选导出完成", "选中图稿已导出",
+                          "文件仅包含选中的图稿；未选图稿未写入，所有选中图稿均完整保留。")
+
+    def _export_remaining_done(self, result: ExportResult):
+        self._export_done(result, "剩余图稿导出完成", "剩余图稿已导出",
+                          "文件仅包含未选中的剩余图稿；已选图稿未写入，所有剩余图稿均完整保留。")
+
+    def _export_done(self, result, title: str, summary: str, note: str):
         self._set_busy(False)
         self.progress.setVisible(False)
         self.btn_cancel.setVisible(False)
@@ -3288,13 +3445,13 @@ class MainWindow(QMainWindow):
                          % (f.path.name, f.width_px, f.height_px,
                             f.height_px / 5.90551))
         lines.append("")
-        lines.append("文件仅包含选中的图稿；未选图稿未写入，所有选中图稿均完整保留。")
+        lines.append(note)
         lines.extend(result.warnings)
-        self.lbl_status.setText("节选导出完成：%d 个文件" % len(result.files))
+        self.lbl_status.setText("%s：%d 个文件" % (title, len(result.files)))
         box = QMessageBox(self)
-        box.setWindowTitle("节选导出完成")
+        box.setWindowTitle(title)
         box.setIcon(QMessageBox.Information)
-        box.setText("选中图稿已导出")
+        box.setText(summary)
         box.setInformativeText("\n".join(lines))
         open_btn = box.addButton("打开输出文件夹", QMessageBox.ActionRole)
         box.addButton("关闭", QMessageBox.AcceptRole)
@@ -3348,6 +3505,9 @@ class MainWindow(QMainWindow):
             and bool(self.layout_result.packed_count))
         self.btn_export_sel.setEnabled(
             (not busy) and self._sel_export_span is not None
+            and self.canvas.select_printed_mode)
+        self.btn_export_rest.setEnabled(
+            (not busy) and self._rest_export_info is not None
             and self.canvas.select_printed_mode)
         self.btn_new.setEnabled(True)
         self.combo_width.setEnabled(not busy)
