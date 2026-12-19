@@ -41,7 +41,7 @@ class ImageItem:
     warnings: List[str] = field(default_factory=list)
     mismatch: bool = False
     mismatch_detail: str = ""
-    size_override: bool = False              # 手动修正过排版尺寸（导出等比缩放+居中裁切，不拉伸）
+    size_override: bool = False              # 手动修正过排版尺寸（图案按该尺寸贴满输出）
     excluded: bool = False
     exclude_reason: str = ""
     content_sha256: str = ""
