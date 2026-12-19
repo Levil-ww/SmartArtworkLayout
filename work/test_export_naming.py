@@ -12,7 +12,8 @@ from app.exporter import (
     PX_PER_CM,
     _plan_range_segments,
     export_layout,
-    export_roll_slice,
+    export_layout_bands,
+    export_roll_bands,
 )
 from app.models import ImageItem, Placement, RollLayout, LayoutResult
 from app.naming import export_batch_name
@@ -101,7 +102,7 @@ def test_manual_selection_exports_only_selected_images_and_full_length(tmp_path)
     info = MainWindow._selection_group_info(window)
 
     # 未选图稿即使跨越上下边界，也不扩大选中图 3 的 10～20cm 范围。
-    assert info == (1, 10, 20, 1)
+    assert info == (1, [(10, 20)], 1)
 
     class Control:
         def setText(self, text):
@@ -112,17 +113,19 @@ def test_manual_selection_exports_only_selected_images_and_full_length(tmp_path)
 
     window.btn_remove_printed = Control()
     window.btn_export_sel = Control()
+    window.btn_export_rest = Control()
     window.lbl_status = Control()
     window.canvas.select_printed_mode = True
     window._selection_group_info = lambda: info
+    window._remaining_group_info = lambda: None
     window._update_select_hint = lambda: None
     MainWindow._printed_selection_changed(window, 1)
     assert window.btn_export_sel.enabled
     assert '100 mm' in window.btn_export_sel.text
     assert '仅导出选中图稿' in window.lbl_status.text
 
-    result = export_roll_slice(
-        layout, info[0], info[1], info[2], tmp_path / 'manual',
+    result = export_roll_bands(
+        layout, info[0], info[1], tmp_path / 'manual',
         compression='none', selected_indices={3})
 
     assert len(result.files) == 1
@@ -134,6 +137,61 @@ def test_manual_selection_exports_only_selected_images_and_full_length(tmp_path)
     assert pixels[-1, 0].tolist() == [0, 0, 255]
     # 右半卷原本有其他图稿，选中导出后必须全部留白。
     assert (pixels[:, -1] == 255).all()
+
+
+def test_manual_non_contiguous_selection_merges_bands(tmp_path):
+    """不连续的选中组合按顺序拼接为一张 TIFF，中间未选区域整段跳过。"""
+    from app.ui import MainWindow
+
+    layout = manual_layout(tmp_path)
+    window = SimpleNamespace(
+        canvas=SimpleNamespace(selected_printed={1, 6}), layout_result=layout)
+    info = MainWindow._selection_group_info(window)
+
+    # 图 1 在 8～12cm、图 6 在 40～45cm，中间 28cm 未选区域不导出。
+    assert info == (1, [(8, 12), (40, 45)], 2)
+
+    result = export_roll_bands(
+        layout, 1, info[1], tmp_path / 'merged',
+        compression='none', selected_indices={1, 6})
+
+    assert len(result.files) == 1
+    exported = result.files[0]
+    assert exported.height_px == round(4 * PX_PER_CM) + round(5 * PX_PER_CM)
+    pixels = tifffile.imread(exported.path)
+    # 两段上下相接：顶部是图 1（红），底部是图 6（青）。
+    assert pixels[0, 100].tolist() == [255, 0, 0]
+    assert pixels[-1, 100].tolist() == [0, 255, 255]
+
+
+def test_remaining_group_info_skips_selected_images(tmp_path):
+    """未选图稿按纵向连续段合并，被选图稿所在的区域不进入导出段。"""
+    from app.ui import MainWindow
+
+    layout = manual_layout(tmp_path)
+    window = SimpleNamespace(
+        canvas=SimpleNamespace(selected_printed={3}), layout_result=layout)
+    segments, count, total_mm = MainWindow._remaining_group_info(window)
+
+    # 图 2+1 相接成 5～12cm，图 4+5 相接成 18～32cm，图 6 单独 40～45cm；
+    # 选中图 3 的 10～20cm 不参与，剩余总长 26cm。
+    assert segments == [(1, 5, 12), (1, 18, 32), (1, 40, 45)]
+    assert count == 5
+    assert total_mm == pytest.approx(260.0)
+
+
+def test_layout_bands_concatenate_across_pages(tmp_path):
+    """跨页导出：各页横带按页序首尾相接成一张连续 TIFF。"""
+    layout = layout_for(tmp_path, True, 2)
+    result = export_layout_bands(
+        layout, [(1, 0, .3), (2, 0, .3)], tmp_path / 'rest', compression='none')
+
+    assert len(result.files) == 1
+    exported = result.files[0]
+    assert exported.height_px == round(.3 * PX_PER_CM) * 2
+    pixels = tifffile.imread(exported.path)
+    assert pixels[0, 0].tolist() == [255, 0, 0]
+    assert pixels[-1, 0].tolist() == [255, 0, 0]
 
 
 def test_manual_slice_size_split_never_cuts_an_image(tmp_path):
